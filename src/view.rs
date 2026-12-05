@@ -1688,10 +1688,13 @@ fn draw(app: &mut App, stdout: &mut std::io::Stdout) -> Result<(), String> {
             app.loaded.chip.as_deref(),
             &app.view_opts(),
         );
-        scene.band_rows = Some(if app.band_hidden {
+        // A banner adds a header row and an open prompt adds footer rows;
+        // the band gives way to both rather than take graph rows.
+        let banner_rows = usize::from(app.loaded.banner.is_some());
+        scene.band_rows = Some(if app.band_hidden || !matches!(app.mode, Mode::Normal) {
             0
         } else {
-            band_budget(h.saturating_sub(1), app.details_open)
+            band_budget(h.saturating_sub(1 + banner_rows), app.details_open)
         });
         render::compose_with_inspector(
             &render::FrameInput {
