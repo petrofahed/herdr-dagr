@@ -615,7 +615,8 @@ pub fn prepare_alert(run_path: &Path, doc: &Doc, items: &[AlertItem]) -> Result<
         .filter(|id| !id.is_empty())
         .ok_or_else(|| "run.id is missing".to_string())?;
     let destination = orchestrator_destination(doc)?;
-    if items.iter().any(|i| i.pane == destination.target()) {
+    let own = crate::alert::orchestrator_panes(doc);
+    if items.iter().any(|i| i.pane == destination.target() || own.contains(&i.pane)) {
         return Err(format!(
             "refused: alert target {} is a watched session, not the orchestrator",
             destination.target()

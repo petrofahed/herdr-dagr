@@ -133,6 +133,22 @@ fn orchestrator_pane(doc: &Doc) -> Option<String> {
     doc.run.as_ref()?.orchestrator.as_ref().and_then(|o| nonblank(&o.pane))
 }
 
+/// Panes that belong to the orchestrator: `run.orchestrator.pane`, and the
+/// pane of every member the Phase 3 rule says coordinates (the member on
+/// that pane, else a role with the word "lead" — this covers an
+/// orchestrator named by agent only). Never a subject, never a target.
+pub fn orchestrator_panes(doc: &Doc) -> Vec<String> {
+    let mut panes: Vec<String> = orchestrator_pane(doc).into_iter().collect();
+    for m in team::members(doc) {
+        if let Some(pane) = nonblank(&m.pane).filter(|_| team::coordinates(doc, &m)) {
+            if !panes.contains(&pane) {
+                panes.push(pane);
+            }
+        }
+    }
+    panes
+}
+
 /// The latest record activity for an attempt, in seconds since epoch.
 fn attempt_activity(doc: &Doc, attempt_id: &str) -> Option<i64> {
     let tasks = doc.tasks.as_deref().unwrap_or(&[]);
@@ -157,8 +173,8 @@ fn attempt_activity(doc: &Doc, attempt_id: &str) -> Option<i64> {
 /// attempt on a member's pane joins that member instead of adding a second
 /// subject. The orchestrator's pane is never a subject.
 pub fn subjects(doc: &Doc, agents: &Agents) -> Vec<Subject> {
-    let orch = orchestrator_pane(doc);
-    let is_orch = |pane: &str| orch.as_deref() == Some(pane);
+    let orch = orchestrator_panes(doc);
+    let is_orch = |pane: &str| orch.iter().any(|p| p == pane);
     let mut out: Vec<Subject> = Vec::new();
     let members = team::members(doc);
     let live = team::Live { agents: Some(agents.clone()), ..team::Live::default() };
@@ -231,10 +247,10 @@ pub fn subjects(doc: &Doc, agents: &Agents) -> Vec<Subject> {
 /// Whether the record has a working attempt on a pane outside the team, so
 /// Herdr must be read even when no team member has a pane.
 pub fn needs_attempt_panes(doc: &Doc) -> bool {
-    let orch = orchestrator_pane(doc);
+    let orch = orchestrator_panes(doc);
     doc.tasks.as_deref().unwrap_or(&[]).iter().flat_map(|t| t.attempts.iter()).any(|a| {
         a.state.as_deref() == Some("working")
-            && a.locator.as_ref().and_then(|l| nonblank(&l.pane)).is_some_and(|p| Some(&p) != orch.as_ref())
+            && a.locator.as_ref().and_then(|l| nonblank(&l.pane)).is_some_and(|p| !orch.contains(&p))
     })
 }
 
@@ -307,6 +323,7 @@ pub struct Alerts {
     note: Option<String>,
     orchestrator: bool,
     live: bool,
+    run_id: Option<String>,
 }
 
 impl Alerts {
@@ -334,11 +351,17 @@ impl Alerts {
             note: None,
             orchestrator: true,
             live: false,
+            run_id: run_id.map(str::to_string),
         }
     }
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// The run id the journal was read for.
+    pub fn run_id(&self) -> Option<&str> {
+        self.run_id.as_deref()
     }
 
     /// Look at the record and the live Herdr states once. `agents: None`
@@ -382,7 +405,16 @@ impl Alerts {
                 ),
                 (Condition::Waiting, status == "blocked"),
                 // "record says working" is the stopped alert; never both.
-                (Condition::OutOfStep, s.flag.is_some() && !stopped),
+                // "not in record" does not hold when a working attempt
+                // sits on the pane (matched by locator, not by actor).
+                (
+                    Condition::OutOfStep,
+                    match s.flag {
+                        Some(team::FLAG_NOT_IN_RECORD) => !s.record_working,
+                        Some(_) => !stopped,
+                        None => false,
+                    },
+                ),
             ];
             for (condition, on) in conditions {
                 if !on {
@@ -665,9 +697,51 @@ mod tests {
         // A working attempt on a member's pane joins that member.
         let mut raw = run_doc();
         raw["tasks"][1]["attempts"][0]["locator"]["pane"] = serde_json::json!("w1:p3");
-        let s = subjects(&doc(raw), &agents(WORKERS_WORKING));
+        let s = subjects(&doc(raw), &agents(&[("w1:p2", "working"), ("w1:p3", "working")]));
         assert_eq!(s.iter().map(|s| s.pane.as_str()).collect::<Vec<_>>(), ["w1:p2", "w1:p3"]);
         assert_eq!((s[1].task.as_deref(), s[1].attempt.as_deref(), s[1].record_working), (Some("SIDE"), Some("s1"), true));
+        assert_eq!(s[1].flag, Some(team::FLAG_NOT_IN_RECORD), "Phase 3 matches by actor only");
+    }
+
+    #[test]
+    fn a_working_attempt_on_the_pane_is_not_out_of_step() {
+        let mut raw = run_doc();
+        raw["tasks"][1]["attempts"][0]["locator"]["pane"] = serde_json::json!("w1:p3");
+        // recent output, so the session is not silent either
+        raw["tasks"][1]["attempts"][0]["liveness"] = serde_json::json!({"last_output_at": "2026-12-05T22:09:30Z"});
+        let path = temp_run("merged", &raw);
+        let d = doc(raw);
+        let mut a = engine(&path, quick());
+        let states: &[(&str, &str)] = &[("w1:p3", "working")];
+        let steps: Vec<(u64, Option<&[(&str, &str)]>)> = (0..=300).step_by(30).map(|s| (s, Some(states))).collect();
+        assert!(drive(&mut a, &d, &steps).is_empty(), "the record has work on w1:p3");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn an_orchestrator_named_by_agent_never_hears_about_itself() {
+        let mut raw = run_doc();
+        raw["run"]["orchestrator"] = serde_json::json!({"agent": "pl-lead"});
+        let path = temp_run("agent-orch", &raw);
+        let d = doc(raw.clone());
+        let s = subjects(&d, &agents(&[("w1:p1", "done")]));
+        assert!(s.iter().all(|s| s.pane != "w1:p1"), "the Lead's own attempt is not a subject: {s:?}");
+        assert!(!needs_attempt_panes(&doc(serde_json::json!({
+            "run": {"id": "r", "orchestrator": {"agent": "pl-lead"}},
+            "tasks": [{"id": "LEAD", "attempts": [{"id": "l1", "state": "working", "locator": {"pane": "w1:p1"}}]}],
+            "team": [{"role": "Lead", "pane": "w1:p1"}]
+        }))));
+        let mut a = engine(&path, quick());
+        for secs in (0..=600).step_by(30) {
+            if let Some(sub) = a.tick(&d, Some(&agents(&[("w1:p1", "done")])), at(secs)) {
+                panic!("an alert about the Lead itself: {sub:?}");
+            }
+        }
+        // A forged alert about the Lead's pane is refused before journaling.
+        let forged = AlertItem { key: "k|1".into(), pane: "w1:p1".into(), condition: "stopped", line: "dagr alert: x".into() };
+        assert!(message::prepare_alert(&path, &d, &[forged]).unwrap_err().contains("refused"));
+        assert!(!message::journal_path(&path).exists());
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
     #[test]

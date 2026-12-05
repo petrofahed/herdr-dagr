@@ -327,13 +327,14 @@ impl App {
     fn tick_alerts(&mut self) {
         let Some(settings) = self.alert_settings else { return };
         let path = std::path::Path::new(&self.path);
-        if self.alerts.as_ref().is_some_and(|a| a.path() != path) {
-            // the picker switched runs: start over on the new run's journal
+        let run_id = self.loaded.doc.run.as_ref().and_then(|r| r.id.as_deref());
+        if self.alerts.as_ref().is_some_and(|a| a.path() != path || a.run_id() != run_id) {
+            // another run (the picker, or a run file that appeared or was
+            // replaced): start over on that run's journal entries
             self.alerts = None;
             self.alert_rx = None;
         }
         if self.alerts.is_none() {
-            let run_id = self.loaded.doc.run.as_ref().and_then(|r| r.id.as_deref());
             self.alerts = Some(alert::Alerts::new(settings, path, run_id));
         }
         let now = SystemTime::now();
