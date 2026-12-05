@@ -1,0 +1,70 @@
+{
+  "dagr": 3,
+  "run": {
+    "id": "run-purpose-v01",
+    "title": "example: purpose, phase sentences and team",
+    "purpose": "We add saved searches to the app so people find their reports again in one click.\nThe API lands first, then the UI, then one gate ships both.",
+    "started_at": "2026-08-18T09:00:00Z",
+    "orchestrator": {"pane": "w2:p1"}
+  },
+  "generated_at": "2026-08-18T09:20:00Z",
+  "projects": [
+    {
+      "id": "API", "title": "Phase 1: API",
+      "description": "We store saved searches and serve them to the app.",
+      "owner": "lead"
+    },
+    {
+      "id": "UI", "title": "Phase 2: UI",
+      "description": "We show saved searches in the sidebar and let people pin one.",
+      "owner": "lead"
+    }
+  ],
+  "tasks": [
+    {
+      "id": "A1", "title": "impl: saved-search store", "kind": "impl",
+      "description": "We add the table and the endpoints that save and list searches.",
+      "owner": "api-writer", "project": "API", "state": "queued",
+      "deps": [], "attempts": []
+    },
+    {
+      "id": "A2", "title": "review: saved-search store", "kind": "review",
+      "description": "We check the store change on its own before the UI builds on it.",
+      "owner": "reviewer", "project": "API", "state": "queued",
+      "deps": ["A1"], "attempts": []
+    },
+    {
+      "id": "U1", "title": "impl: sidebar list", "kind": "impl",
+      "description": "We list saved searches in the sidebar with a pin button.",
+      "owner": "ui-writer", "project": "UI", "state": "queued",
+      "deps": ["A2"], "attempts": []
+    },
+    {
+      "id": "SHIP", "title": "gate: ship saved searches", "kind": "gate",
+      "description": "We ship once the store and the sidebar both pass review.",
+      "owner": "lead", "state": "queued",
+      "criteria": "store reviewed and sidebar merged",
+      "deps": ["A2", "U1"], "attempts": []
+    }
+  ],
+  "team": [
+    {
+      "role": "Lead", "agent": "lead-1", "pane": "w2:p1",
+      "goal": "Coordinate the run and keep this record current.",
+      "doing": "Dispatching the API writer",
+      "worktree": "/work/app", "branch": "main"
+    },
+    {
+      "role": "Writer", "agent": "api-writer", "pane": "w2:p2",
+      "goal": "Build the saved-search store.",
+      "doing": "Reading the brief", "task": "A1",
+      "worktree": "/work/app-a1", "branch": "feat/saved-search-store"
+    },
+    {
+      "role": "Reviewer", "agent": "reviewer",
+      "goal": "Review each change on its own, read-only.",
+      "doing": "Waiting for A1"
+    }
+  ],
+  "events": []
+}

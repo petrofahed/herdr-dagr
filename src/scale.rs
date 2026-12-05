@@ -7,6 +7,9 @@ use std::io::Read;
 pub const MAX_SOURCE_BYTES: u64 = 16 * 1024 * 1024;
 pub const MAX_GRAPH_ITEMS: usize = 4096;
 pub const MAX_EVENTS: usize = 32_768;
+/// A team is the sessions of one run, shown one row each; far fewer than
+/// the graph it works on.
+pub const MAX_TEAM_MEMBERS: usize = 256;
 pub const MAX_FRAME_WIDTH: usize = 4096;
 
 pub fn read_limited(path: &str) -> Result<String, String> {
@@ -52,6 +55,14 @@ pub fn enforce_document(doc: &Doc) -> Result<(), String> {
             doc.events.len()
         ));
     }
+    if let Some(serde_json::Value::Array(team)) = &doc.team {
+        if team.len() > MAX_TEAM_MEMBERS {
+            return Err(format!(
+                "document has {} team members; limit is {MAX_TEAM_MEMBERS}",
+                team.len()
+            ));
+        }
+    }
     Ok(())
 }
 
@@ -74,5 +85,18 @@ mod tests {
             .map(|_| serde_json::from_str("{}").unwrap())
             .collect();
         assert!(enforce_document(&events).unwrap_err().contains("events"));
+    }
+
+    #[test]
+    fn team_size_is_bounded() {
+        let member = serde_json::json!({"role": "writer"});
+        let mut team: Doc = serde_json::from_str(r#"{"tasks":[]}"#).unwrap();
+        team.team = Some(serde_json::Value::Array(vec![member.clone(); MAX_TEAM_MEMBERS]));
+        assert!(enforce_document(&team).is_ok());
+        team.team = Some(serde_json::Value::Array(vec![member; MAX_TEAM_MEMBERS + 1]));
+        assert!(enforce_document(&team).unwrap_err().contains("team members"));
+        // A team of the wrong shape is a check finding, not an admission error.
+        team.team = Some(serde_json::json!({}));
+        assert!(enforce_document(&team).is_ok());
     }
 }

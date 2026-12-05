@@ -49,6 +49,21 @@ fn is_iso(ts: &str) -> bool {
     crate::model::parse_min(ts).is_some()
 }
 
+/// `run.purpose` is one or two plain lines: two rows of a 140-column pane.
+pub const MAX_PURPOSE_CHARS: usize = 280;
+pub const MAX_PURPOSE_LINES: usize = 2;
+
+fn json_kind(v: &serde_json::Value) -> &'static str {
+    match v {
+        serde_json::Value::Null => "null",
+        serde_json::Value::Bool(_) => "a boolean",
+        serde_json::Value::Number(_) => "a number",
+        serde_json::Value::String(_) => "a string",
+        serde_json::Value::Array(_) => "an array",
+        serde_json::Value::Object(_) => "an object",
+    }
+}
+
 fn project_lca<'a>(
     a: Option<&'a str>,
     b: Option<&'a str>,
@@ -132,6 +147,39 @@ pub fn check(doc: &Doc) -> Report {
             f.push(Finding { level: Level::Warning, code: $code, path: $path.to_string(), msg: format!($($msg)*) })
         };
     }
+    // A descriptive string field kept as raw JSON (see contract.rs): absent
+    // or null reads as None, a string as Some, any other type is E194.
+    macro_rules! string_field {
+        ($val:expr, $path:expr) => {{
+            let path: String = $path.to_string();
+            match $val {
+                None | Some(serde_json::Value::Null) => None,
+                Some(serde_json::Value::String(s)) => Some(s.as_str()),
+                Some(other) => {
+                    err!("E194", &path, "{path} must be a string, not {}", json_kind(other));
+                    None
+                }
+            }
+        }};
+    }
+    // Display text: like titles it is escaped at the display boundary, but
+    // control and bidi characters would show as escapes, so W103 names them.
+    // `purpose` may hold a line break, `\n` or `\r\n` (it is one or two lines);
+    // a lone `\r` is still flagged.
+    macro_rules! prose {
+        ($val:expr, $path:expr, $allow_newline:expr) => {{
+            let path: String = $path.to_string();
+            let text = string_field!($val, &path);
+            if text.is_some_and(|s: &str| {
+                let s = if $allow_newline { s.replace("\r\n", "\n") } else { s.to_string() };
+                s.chars()
+                    .any(|c| crate::style::terminal_active(c) && !($allow_newline && c == '\n'))
+            }) {
+                warn!("W103", &path, "{path} has control or bidi characters — they will show escaped");
+            }
+            text
+        }};
+    }
     macro_rules! ts {
         ($val:expr, $path:expr) => {
             if let Some(t) = $val {
@@ -157,6 +205,21 @@ pub fn check(doc: &Doc) -> Report {
                 err!("E101", "run.id", "run.id must be nonblank and terminal-safe");
             }
             ts!(&r.started_at, "run.started_at");
+            if let Some(purpose) = prose!(r.purpose.as_ref(), "run.purpose", true) {
+                // line breaks (`\n` or `\r\n`) separate lines; they do not
+                // count as characters
+                let purpose = purpose.replace("\r\n", "\n");
+                let text = purpose.trim_end_matches('\n');
+                let lines = text.split('\n').count();
+                let chars = text.chars().filter(|c| *c != '\n').count();
+                if lines > MAX_PURPOSE_LINES || chars > MAX_PURPOSE_CHARS {
+                    warn!(
+                        "W101",
+                        "run.purpose",
+                        "run.purpose is {lines} lines and {chars} characters — keep it to {MAX_PURPOSE_LINES} plain lines of at most {MAX_PURPOSE_CHARS} characters"
+                    );
+                }
+            }
             if let Some(loc) = &r.orchestrator {
                 if loc.pane.as_deref().unwrap_or("").is_empty()
                     && loc.agent.as_deref().unwrap_or("").is_empty()
@@ -184,6 +247,7 @@ pub fn check(doc: &Doc) -> Report {
     let mut project_parent: HashMap<&str, Option<&str>> = HashMap::new();
     for (pi, p) in doc.projects.iter().enumerate() {
         let pp = format!("projects[{pi}]");
+        prose!(p.description.as_ref(), format!("{pp}.description"), false);
         let Some(id) = p.id.as_deref().filter(|id| crate::contract::valid_identity(id)) else {
             err!("E104", &pp, "project id must be nonblank and terminal-safe");
             continue;
@@ -416,6 +480,7 @@ pub fn check(doc: &Doc) -> Report {
         if t.title.as_deref().unwrap_or("").is_empty() {
             err!("E111", format!("{tp}.title"), "task {tid} missing title");
         }
+        prose!(t.description.as_ref(), format!("{tp}.description"), false);
         if t.kind.as_deref().unwrap_or("").is_empty() {
             err!("E111", format!("{tp}.kind"), "task {tid} missing kind");
         }
@@ -711,6 +776,49 @@ pub fn check(doc: &Doc) -> Report {
                 }
             }
         }
+    }
+
+    // ── team: who is on the run ──────────────────────────────────────
+    match &doc.team {
+        None => {}
+        Some(serde_json::Value::Array(members)) => {
+            let mut panes: HashMap<&str, usize> = HashMap::new();
+            for (mi, m) in members.iter().enumerate() {
+                let mp = format!("team[{mi}]");
+                let Some(member) = m.as_object() else {
+                    err!("E191", &mp, "team member must be an object, not {}", json_kind(m));
+                    continue;
+                };
+                let role = prose!(member.get("role"), format!("{mp}.role"), false);
+                let role_given = role.is_some_and(|r| !r.trim().is_empty());
+                let role_wrong_type = member.get("role").is_some_and(|v| !v.is_string() && !v.is_null());
+                if !role_given && !role_wrong_type {
+                    err!("E192", format!("{mp}.role"), "team member has no role — say what this session does");
+                }
+                for key in ["agent", "goal", "doing", "worktree", "branch"] {
+                    prose!(member.get(key), format!("{mp}.{key}"), false);
+                }
+                if let Some(pane) = string_field!(member.get("pane"), format!("{mp}.pane")) {
+                    if !crate::contract::valid_identity(pane) {
+                        err!("E195", format!("{mp}.pane"), "team pane must be a nonblank terminal-safe Herdr pane id");
+                    } else if let Some(first) = panes.get(pane) {
+                        warn!(
+                            "W102",
+                            format!("{mp}.pane"),
+                            "pane {pane:?} is also team[{first}]'s — one pane runs one session"
+                        );
+                    } else {
+                        panes.insert(pane, mi);
+                    }
+                }
+                if let Some(task) = string_field!(member.get("task"), format!("{mp}.task")) {
+                    if !task_ids.contains(task) {
+                        err!("E193", format!("{mp}.task"), "team member names unknown task {:?}", task);
+                    }
+                }
+            }
+        }
+        Some(other) => err!("E190", "team", "team must be an array of member objects, not {}", json_kind(other)),
     }
 
     // ── events ───────────────────────────────────────────────────────
