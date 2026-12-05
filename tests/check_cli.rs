@@ -746,6 +746,24 @@ fn snapshot_renders_empty_doc() {
 }
 
 #[test]
+fn snapshot_draws_purpose_and_phase_band_under_the_title() {
+    let doc = include_str!("../skills/dagr-producer/examples/09-purpose-phases-and-team.json");
+    let (code, out) = run_snapshot(doc, &["--width", "72"]);
+    assert_eq!(code, 0);
+    let lines: Vec<String> = strip_ansi(&out).lines().map(|l| l.trim_end().to_string()).collect();
+    assert!(lines[0].contains("example: purpose, phase sentences and team"), "{out}");
+    assert!(lines[1].starts_with(" We add saved searches to the app"), "{:?}", lines[1]);
+    assert!(lines[1].ends_with('…'), "a long purpose line is cut to the pane: {:?}", lines[1]);
+    assert_eq!(lines[2], " The API lands first, then the UI, then one gate ships both.");
+    assert!(lines[3].starts_with(" 1. CURRENT   Phase 1: API — We store"), "{:?}", lines[3]);
+    assert!(lines[4].starts_with(" 2. WAITING   Phase 2: UI · after 1 — We show"), "{:?}", lines[4]);
+    assert_eq!(lines[5], "");
+    for line in &lines[1..5] {
+        assert!(line.chars().count() <= 71, "band line overruns 72 columns: {line:?}");
+    }
+}
+
+#[test]
 fn snapshot_survives_tiny_and_huge_widths() {
     let doc = base().to_string();
     for w in ["1", "20", "40", "300"] {

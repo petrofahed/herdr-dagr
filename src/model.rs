@@ -139,6 +139,15 @@ pub struct Scene {
     pub selected_task: Option<String>,
     /// Present while the trace is re-rooted at one branch.
     pub zoom: Option<ZoomNote>,
+    /// `run.purpose` as at most two display lines, drawn under the title.
+    /// Empty unless the record opts in to the summary band.
+    pub purpose: Vec<String>,
+    /// One entry per top-level project in record order, drawn as the
+    /// summary band. Empty unless the record opts in (see `phase_summary`).
+    pub phase_summary: Vec<PhaseSummary>,
+    /// Rows the summary band may use. `None` is unbounded (snapshots);
+    /// the interactive view sets it from the pane height after `build`.
+    pub band_rows: Option<usize>,
 }
 
 /// Zoom state the renderer surfaces: which row the trace is re-rooted at,
@@ -1074,13 +1083,7 @@ fn project_row(ix: &Ix, pi: usize, rail: &str) -> Row {
     // collapsed organizational scope reports its health, so it must not
     // turn failures, lost attempts, or unverified settlements into the
     // reassuring word "settled".
-    let mut counts = [0usize; SIGNAL_KINDS];
-    for ti in 0..ix.tasks.len() {
-        if !ix.project_is_within(ix.task_project(ti), pi) {
-            continue;
-        }
-        tally_signal(ix.task_signal(ti), &mut counts);
-    }
+    let counts = project_counts(ix, pi);
     let specs = [
         (0, "blocked", style::BLOCKED),
         (1, "lost", style::BLOCKED),
@@ -1110,7 +1113,31 @@ fn project_row(ix: &Ix, pi: usize, rail: &str) -> Row {
             ));
         }
     }
-    let strongest = if counts[0] > 0 {
+    let strongest = strongest_signal(&counts);
+    row.state = strongest.into();
+    row.glyph_color = style::state_color(strongest);
+    row.hot = signal_is_hot(strongest);
+    row
+}
+
+/// The task-signal tally over every task inside project `pi` (nested
+/// projects included). One tally feeds the project row and the summary band.
+fn project_counts(ix: &Ix, pi: usize) -> [usize; SIGNAL_KINDS] {
+    let mut counts = [0usize; SIGNAL_KINDS];
+    for ti in 0..ix.tasks.len() {
+        if !ix.project_is_within(ix.task_project(ti), pi) {
+            continue;
+        }
+        tally_signal(ix.task_signal(ti), &mut counts);
+    }
+    counts
+}
+
+/// The strongest signal in a tally: attention first, then activity, then
+/// readiness, then settled history. An all-zero tally reads as `done`, so
+/// callers that care about empty scopes check the total first.
+fn strongest_signal(counts: &[usize; SIGNAL_KINDS]) -> &'static str {
+    if counts[0] > 0 {
         "blocked"
     } else if counts[1] > 0 {
         "lost"
@@ -1134,14 +1161,193 @@ fn project_row(ix: &Ix, pi: usize, rail: &str) -> Row {
         "canceled"
     } else {
         "done"
-    };
-    row.state = strongest.into();
-    row.glyph_color = style::state_color(strongest);
-    row.hot = matches!(
-        strongest,
+    }
+}
+
+fn signal_is_hot(signal: &str) -> bool {
+    matches!(
+        signal,
         "blocked" | "lost" | "review" | "needs_answer" | "settled_unverified" | "failed"
-    );
-    row
+    )
+}
+
+// ── summary band: run purpose and one line per phase ────────────────
+
+/// Where a top-level project (a "phase") stands, in the vocabulary of the
+/// ProjectLoop overview pane. Derived from the same signal tally as the
+/// project row; there is no second state machine.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PhaseState {
+    /// Every task is done, or a mix of done and canceled.
+    Complete,
+    /// Every task was canceled.
+    Retired,
+    /// Something is moving or needs attention, or work can start now.
+    Current,
+    /// Nothing is moving and the phase waits on unfinished work elsewhere:
+    /// a prerequisite phase, or every open task waits on a dependency.
+    Waiting,
+    /// No task lives in the phase.
+    Empty,
+}
+
+impl PhaseState {
+    pub fn label(self) -> &'static str {
+        match self {
+            PhaseState::Complete => "COMPLETE",
+            PhaseState::Retired => "RETIRED",
+            PhaseState::Current => "CURRENT",
+            PhaseState::Waiting => "WAITING",
+            PhaseState::Empty => "EMPTY",
+        }
+    }
+}
+
+/// One line of the summary band: a top-level project in record order.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PhaseSummary {
+    /// 1-based position among the top-level projects, in record order.
+    pub number: usize,
+    pub title: String,
+    pub state: PhaseState,
+    /// The project row's strongest signal (`project_row(..).state`); a
+    /// CURRENT phase takes its colour from it, so a blocked phase reads red.
+    pub signal: &'static str,
+    pub hot: bool,
+    /// `projects[].description` on one line (line breaks become spaces).
+    pub description: Option<String>,
+    /// Numbers of the other phases this phase's tasks depend on.
+    pub after: Vec<usize>,
+}
+
+/// `run.purpose` as at most two display lines. `str::lines` splits on both
+/// `\n` and `\r\n`; blank lines are skipped, and a third line marks the
+/// second with `…`. Control characters stay in the text and are escaped at
+/// the paint boundary, exactly like titles.
+fn purpose_lines(text: &str) -> Vec<String> {
+    let mut lines = text.lines().map(str::trim).filter(|l| !l.is_empty());
+    let mut out: Vec<String> = lines.by_ref().take(2).map(str::to_string).collect();
+    if lines.next().is_some() {
+        if let Some(last) = out.last_mut() {
+            last.push('…');
+        }
+    }
+    out
+}
+
+/// A description shown inline on one row: whitespace runs, line breaks
+/// included, collapse to one space. Empty reads as absent.
+fn one_line(text: &str) -> Option<String> {
+    let joined = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    (!joined.is_empty()).then_some(joined)
+}
+
+/// The top-level ancestor of project `pi`; `None` on a malformed parent
+/// cycle, which has no top.
+fn top_project(ix: &Ix, pi: usize) -> Option<usize> {
+    let mut cur = pi;
+    let mut seen = std::collections::HashSet::new();
+    while let Some(parent) = ix.project_parent(cur) {
+        if !seen.insert(cur) {
+            return None;
+        }
+        cur = parent;
+    }
+    Some(cur)
+}
+
+/// The summary band's phases, or nothing when the record does not opt in.
+/// A record opts in by carrying `run.purpose` or a `description` on a
+/// top-level project; records without them render exactly as before.
+///
+/// State mapping, over the project's task-signal tally (`project_counts`,
+/// the tally behind `project_row(..).state`):
+/// - no tasks → EMPTY (the tally alone would read `done`);
+/// - every task canceled → RETIRED;
+/// - every task done or canceled → COMPLETE (`project_row` says `done`, or
+///   `canceled` for a mix);
+/// - any blocked / lost / review / needs-answer / unverified / failed /
+///   working task → CURRENT, coloured by the strongest signal;
+/// - a prerequisite phase is not finished → WAITING;
+/// - no task is ready or unassigned (everything open waits) → WAITING;
+/// - otherwise (work is ready to start) → CURRENT.
+fn phase_summary(ix: &Ix) -> Vec<PhaseSummary> {
+    let tops: Vec<usize> = (0..ix.projects.len())
+        .filter(|&pi| ix.project_parent(pi).is_none())
+        .collect();
+    let number: std::collections::HashMap<usize, usize> =
+        tops.iter().enumerate().map(|(i, &pi)| (pi, i + 1)).collect();
+    let task_top: Vec<Option<usize>> = (0..ix.tasks.len())
+        .map(|ti| ix.task_project(ti).and_then(|pi| top_project(ix, pi)))
+        .collect();
+    let counts: Vec<[usize; SIGNAL_KINDS]> = tops.iter().map(|&pi| project_counts(ix, pi)).collect();
+    let finished: Vec<bool> = counts
+        .iter()
+        .map(|c| {
+            let total: usize = c.iter().sum();
+            total > 0 && c[10] + c[11] == total
+        })
+        .collect();
+    tops.iter()
+        .enumerate()
+        .map(|(i, &pi)| {
+            let project = &ix.projects[pi];
+            let c = &counts[i];
+            let total: usize = c.iter().sum();
+            let signal = strongest_signal(c);
+            // Phases this phase's tasks depend on, in record order. Gates
+            // read their declared inputs, like readiness does.
+            let mut after_idx: Vec<usize> = Vec::new();
+            for (ti, task) in ix.tasks.iter().enumerate() {
+                if task_top[ti] != Some(pi) {
+                    continue;
+                }
+                let deps = if task.kind.as_deref() == Some("gate") {
+                    task.inputs.as_deref().unwrap_or(&task.deps)
+                } else {
+                    &task.deps
+                };
+                for dep in deps {
+                    let Some(&di) = ix.task_by_id.get(dep.as_str()) else { continue };
+                    if let Some(other) = task_top[di].filter(|&o| o != pi) {
+                        if let Some(&n) = number.get(&other) {
+                            if !after_idx.contains(&(n - 1)) {
+                                after_idx.push(n - 1);
+                            }
+                        }
+                    }
+                }
+            }
+            after_idx.sort_unstable();
+            let active = c[0..=5].iter().sum::<usize>() + c[9] > 0;
+            let state = if total == 0 {
+                PhaseState::Empty
+            } else if c[10] == total {
+                PhaseState::Retired
+            } else if c[10] + c[11] == total {
+                PhaseState::Complete
+            } else if active {
+                PhaseState::Current
+            } else if after_idx.iter().any(|&o| !finished[o]) || c[7] + c[8] == 0 {
+                PhaseState::Waiting
+            } else {
+                PhaseState::Current
+            };
+            PhaseSummary {
+                number: i + 1,
+                title: project
+                    .title
+                    .clone()
+                    .or_else(|| project.id.clone())
+                    .unwrap_or_else(|| "?".into()),
+                state,
+                signal,
+                hot: state == PhaseState::Current && signal_is_hot(signal),
+                description: project.description_text().and_then(one_line),
+                after: after_idx.into_iter().map(|o| o + 1).collect(),
+            }
+        })
+        .collect()
 }
 
 /// `flow_chip` is the precomputed `stats::header_chip` for this doc —
@@ -1728,7 +1934,37 @@ pub fn build(
         })
     });
 
-    Scene { rows, queue, run_title, run_meta, selected_task, zoom }
+    // summary band: opt-in through run.purpose or a top-level description
+    let purpose = doc
+        .run
+        .as_ref()
+        .and_then(|r| r.purpose_text())
+        .map(purpose_lines)
+        .unwrap_or_default();
+    let described = ix
+        .projects
+        .iter()
+        .enumerate()
+        .any(|(pi, p)| {
+            ix.project_parent(pi).is_none() && p.description_text().and_then(one_line).is_some()
+        });
+    let phase_summary = if purpose.is_empty() && !described {
+        Vec::new()
+    } else {
+        phase_summary(&ix)
+    };
+
+    Scene {
+        rows,
+        queue,
+        run_title,
+        run_meta,
+        selected_task,
+        zoom,
+        purpose,
+        phase_summary,
+        band_rows: None,
+    }
 }
 
 // ── row constructors ────────────────────────────────────────────────
@@ -3128,5 +3364,148 @@ mod tests {
         let scene = build(&doc, None, None, None, &ViewOpts::default());
         assert_eq!(scene.rows.iter().filter(|row| row.project).count(), 2);
         assert_eq!(scene.rows.iter().filter(|row| row.task_id == "T").count(), 1);
+    }
+
+    fn phase_doc() -> Doc {
+        let task = |id: &str, project: &str, state: &str, deps: &[&str]| {
+            serde_json::json!({"id": id, "title": id, "kind": "impl", "owner": "dev",
+                               "project": project, "state": state, "deps": deps,
+                               "attempts": []})
+        };
+        serde_json::from_value(serde_json::json!({
+            "dagr": 3,
+            "run": {"id": "phases", "title": "Phases"},
+            "projects": [
+                {"id": "P1", "title": "Done", "description": "All\r\nfinished."},
+                {"id": "P2", "title": "Dropped"},
+                {"id": "P3", "title": "Building"},
+                {"id": "P4", "title": "Next"},
+                {"id": "P5", "title": "Nothing yet"},
+                {"id": "P6", "title": "Mixed"},
+                {"id": "P7", "title": "Stuck"},
+                {"id": "P8", "title": "Parent"},
+                {"id": "P8a", "title": "Child", "parent": "P8",
+                 "description": "nested descriptions do not count"}
+            ],
+            "tasks": [
+                task("D1", "P1", "done", &[]),
+                task("C1", "P2", "canceled", &[]),
+                task("C2", "P2", "canceled", &[]),
+                task("W1", "P3", "working", &[]),
+                task("Q1", "P4", "queued", &["W1"]),
+                task("M1", "P6", "done", &[]),
+                task("M2", "P6", "canceled", &[]),
+                task("B1", "P7", "blocked", &["D1"]),
+                task("N1", "P8a", "done", &[])
+            ]
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn phase_summary_maps_the_project_tally_to_phase_states() {
+        let scene = build(&phase_doc(), None, None, None, &ViewOpts::default());
+        assert!(scene.purpose.is_empty(), "no run.purpose");
+        let got: Vec<(usize, &str, PhaseState)> = scene
+            .phase_summary
+            .iter()
+            .map(|p| (p.number, p.title.as_str(), p.state))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                (1, "Done", PhaseState::Complete),
+                (2, "Dropped", PhaseState::Retired),
+                (3, "Building", PhaseState::Current),
+                (4, "Next", PhaseState::Waiting),
+                (5, "Nothing yet", PhaseState::Empty),
+                (6, "Mixed", PhaseState::Complete),
+                (7, "Stuck", PhaseState::Current),
+                (8, "Parent", PhaseState::Complete),
+            ],
+            "top-level projects only, in record order; nested tasks count for their top"
+        );
+        let p = &scene.phase_summary;
+        assert_eq!(p[0].description.as_deref(), Some("All finished."), "CRLF joins to one line");
+        assert_eq!(p[3].after, vec![3], "Next waits on Building");
+        assert!(p[6].hot && p[6].signal == "blocked", "a blocked phase keeps its alarm");
+        assert!(!p[2].hot && p[2].signal == "working");
+        assert_eq!(p[6].after, vec![1], "B1 depends on D1 in phase 1");
+        // the phase state rides the same tally as the project row
+        let row_state = |id: &str| {
+            scene
+                .rows
+                .iter()
+                .find(|r| r.key == format!("project:{id}"))
+                .map(|r| r.state.clone())
+        };
+        assert_eq!(row_state("P2").as_deref(), Some("canceled"));
+        assert_eq!(row_state("P6").as_deref(), Some("canceled"), "mix reads canceled on the row");
+        assert_eq!(row_state("P4").as_deref(), Some("waiting"));
+    }
+
+    #[test]
+    fn phase_summary_waits_on_prerequisite_phases_not_on_inner_deps() {
+        let raw = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/skills/dagr-producer/examples/09-purpose-phases-and-team.json"
+        ))
+        .expect("example 09");
+        let doc: Doc = serde_json::from_str(&raw).expect("example parses");
+        let scene = build(&doc, None, None, None, &ViewOpts::default());
+        assert_eq!(
+            scene.purpose,
+            vec![
+                "We add saved searches to the app so people find their reports again in one click."
+                    .to_string(),
+                "The API lands first, then the UI, then one gate ships both.".to_string(),
+            ]
+        );
+        let p = &scene.phase_summary;
+        assert_eq!(p.len(), 2);
+        // A1 is ready and A2 waits on A1 inside the phase: the phase can start.
+        assert_eq!(p[0].state, PhaseState::Current);
+        assert!(p[0].after.is_empty());
+        // U1 waits on A2 in phase 1.
+        assert_eq!(p[1].state, PhaseState::Waiting);
+        assert_eq!(p[1].after, vec![1]);
+        assert_eq!(
+            p[1].description.as_deref(),
+            Some("We show saved searches in the sidebar and let people pin one.")
+        );
+    }
+
+    #[test]
+    fn purpose_splits_on_lf_and_crlf_and_keeps_two_lines() {
+        assert_eq!(purpose_lines("one line"), vec!["one line"]);
+        assert_eq!(purpose_lines("first\r\nsecond"), vec!["first", "second"]);
+        assert_eq!(purpose_lines("first\n\n  second  \n"), vec!["first", "second"]);
+        assert_eq!(purpose_lines("a\nb\nc"), vec!["a", "b…"]);
+        assert!(purpose_lines(" \r\n ").is_empty());
+        // control characters stay for the paint boundary to escape
+        assert_eq!(purpose_lines("x\u{1b}[31my"), vec!["x\u{1b}[31my"]);
+    }
+
+    #[test]
+    fn records_without_the_descriptive_fields_have_no_band() {
+        let mut doc = phase_doc();
+        for p in &mut doc.projects {
+            p.description = None;
+        }
+        let scene = build(&doc, None, None, None, &ViewOpts::default());
+        assert!(scene.purpose.is_empty() && scene.phase_summary.is_empty());
+        assert_eq!(scene.band_rows, None);
+
+        // a nested description alone does not opt in
+        doc.projects[8].description = Some(serde_json::json!("child only"));
+        let scene = build(&doc, None, None, None, &ViewOpts::default());
+        assert!(scene.phase_summary.is_empty());
+
+        // run.purpose alone opts in, and lists every phase
+        doc.run.as_mut().unwrap().purpose = Some(serde_json::json!("Why we run."));
+        let scene = build(&doc, None, None, None, &ViewOpts::default());
+        assert_eq!(scene.purpose, vec!["Why we run."]);
+        assert_eq!(scene.phase_summary.len(), 8);
+        assert!(scene.phase_summary.iter().all(|p| p.description.is_none()));
     }
 }
