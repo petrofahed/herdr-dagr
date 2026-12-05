@@ -346,6 +346,38 @@ the member; never for the orchestrator, the member on
 Like every Herdr hint, these never change task state. A missing `branch` is
 read from git for the member's `worktree` (or Herdr's folder for its pane).
 
+**Alerts to the Lead (opt-in).** `dagr view --alert-lead` (or
+`DAGR_ALERT_LEAD=1`) makes the view a read-only PM for the orchestrator. It
+watches each team member with a pane that is not the orchestrator, plus each
+working attempt whose `locator.pane` is not the orchestrator's, and tells
+`run.orchestrator` when one of them:
+
+- **stopped**: the record says working (no result) while Herdr says idle or
+  done, for at least the grace (`--alert-grace SECS`, default 60);
+- **silent**: the record says working, Herdr says working or unknown, and
+  nothing moved for `--alert-silent SECS` (default 600). Activity is the
+  latest of the attempt's `liveness.last_output_at`, its `started_at` and
+  events, and the last Herdr state change the view saw for that pane;
+- **waiting**: Herdr says blocked for at least the grace;
+- **out of step**: the `⚠ not in record` flag holds for at least the grace
+  (`⚠ record says working` is the stopped alert, never a second one).
+
+Ages use the wall clock, never `generated_at`, and only live Herdr state
+counts: in the record-only fallback nothing is judged. Each alert is one
+plain line starting `dagr alert`; alerts due together go as one message,
+one message at a time, through the same channel as `m`. Before sending,
+each alert is appended to the adjacent `messages.jsonl` as `alert_queued`
+with `key` = `pane|task/attempt|condition|onset_ms`, followed by the usual
+`message_delivered` / `message_delivery_failed` receipt. The same unbroken
+condition is sent once, also across a restart of the view (the journal is
+read on start); once it clears, its return is a new alert. A failed delivery
+retries after 30 s and 60 s, three tries in all, then shows the failure.
+Without `run.orchestrator` nothing is sent and the team heading says
+`alerts: no orchestrator`; otherwise it shows `alerts on · N sent · last …`.
+Delivery refuses any target other than the record's current orchestrator,
+alerts never reach a worker, and the run file is never written.
+`--snapshot` never sends.
+
 **v1/v2 migration:** none required for reading. Write `"dagr": 3` for new
 documents. Add `run.orchestrator` to enable messages, and omit legacy
 top-level `actions`; the pane never executes them in any readable version.
