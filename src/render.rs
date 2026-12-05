@@ -8,6 +8,7 @@
 use crate::contract::{Attempt, Doc, Task};
 use crate::model::{parse_min, GateJoin, PhaseState, PhaseSummary, Row, Scene, Seg};
 use crate::style::{self, paint, trunc, Line, Style};
+use crate::team::{MemberView, TeamView};
 use unicode_width::UnicodeWidthStr;
 
 /// Sidecar needs its left panel to keep the full column grammar (≥96
@@ -1642,6 +1643,181 @@ pub fn queue_panel(scene: &Scene, qw: usize) -> Vec<String> {
     lines
 }
 
+// ── team section ────────────────────────────────────────────────────
+
+/// What the team section draws at a given height.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TeamForm {
+    /// Every member in record order: active ones on up to three rows
+    /// (head, goal, folder · branch), the others on one.
+    Full,
+    /// Active members in full; the inactive ones folded into one row.
+    Collapsed,
+    /// The head row of the first `n` active members, then one row naming
+    /// everyone not shown.
+    Heads(usize),
+    /// The heading alone, with its counts.
+    Header,
+    Hidden,
+}
+
+/// The team's height ladder: inactive members collapse first, then active
+/// members keep only their head row, then only the heading is left.
+pub(crate) fn team_plan(members: &[MemberView], budget: usize) -> TeamForm {
+    let active: Vec<&MemberView> = members.iter().filter(|m| m.active).collect();
+    let idle = members.len() - active.len();
+    if members.is_empty() || budget == 0 {
+        return TeamForm::Hidden;
+    }
+    if 1 + members.iter().map(MemberView::rows).sum::<usize>() <= budget {
+        return TeamForm::Full;
+    }
+    if idle > 0 && 1 + active.iter().map(|m| m.rows()).sum::<usize>() + 1 <= budget {
+        return TeamForm::Collapsed;
+    }
+    if 1 + active.len() + usize::from(idle > 0) <= budget {
+        return TeamForm::Heads(active.len());
+    }
+    if budget >= 3 && !active.is_empty() {
+        return TeamForm::Heads(budget - 2);
+    }
+    TeamForm::Header
+}
+
+fn team_state_style(state: &str) -> Style {
+    match state {
+        "working" => Style::bold(style::WORKING),
+        "blocked" => Style::bold(style::BLOCKED),
+        "done" => Style::fg(style::DONE),
+        "unknown" => Style::fg(style::REVIEW),
+        _ => Style::dim(style::MUTED),
+    }
+}
+
+fn team_heading(team: &TeamView, w: usize) -> String {
+    let limit = w.saturating_sub(1);
+    let mut l = Line::new(w);
+    let n = team.members.len();
+    let active = team.members.iter().filter(|m| m.active).count();
+    let mut segs = vec![
+        Seg("team".into(), Style::bold(style::ACCENT)),
+        Seg(format!("  {n} session{}", if n == 1 { "" } else { "s" }), Style::dim(style::MUTED)),
+    ];
+    if active > 0 {
+        segs.push(Seg(format!(" · {active} active"), Style::dim(style::MUTED)));
+    }
+    if team.record_only {
+        segs.push(Seg(" · team from record only".into(), Style::dim(style::REVIEW)));
+    }
+    seg_put(&mut l, 1, &segs, limit);
+    l.render(None, false)
+}
+
+/// `role  agent  STATE  work flag`. The flag keeps its cells: the work text
+/// is cut first. Nothing is written into the terminal's final cell.
+fn team_head(m: &MemberView, w: usize) -> String {
+    let limit = w.saturating_sub(1);
+    let mut l = Line::new(w);
+    let mut segs = vec![Seg(m.role.clone(), Style::bold(style::TEXT))];
+    if !m.agent.is_empty() {
+        segs.push(Seg("  ".into(), Style::plain()));
+        segs.push(Seg(m.agent.clone(), Style::dim(style::MUTED)));
+    }
+    segs.push(Seg("  ".into(), Style::plain()));
+    segs.push(Seg(m.state.to_uppercase(), team_state_style(m.state)));
+    let mut x = seg_put(&mut l, 1, &segs, limit);
+    let reserve = m.flag.map_or(0, |f| f.width() + 1);
+    let room = limit.saturating_sub(x + 2 + reserve);
+    let mut gap = 2;
+    if !m.work.is_empty() && room >= 2 {
+        let work_style = if m.active { Style::fg(style::TEXT) } else { Style::dim(style::MUTED) };
+        x = l.put(x + 2, &trunc(&m.work, room), work_style);
+        gap = 1;
+    }
+    if let Some(flag) = m.flag {
+        seg_put(&mut l, x + gap, &[Seg(flag.into(), Style::bold(style::REVIEW))], limit);
+    }
+    l.render(None, false)
+}
+
+fn team_detail(label: Option<&str>, text: &str, w: usize) -> String {
+    let limit = w.saturating_sub(1);
+    let mut l = Line::new(w);
+    let mut segs = Vec::new();
+    if let Some(label) = label {
+        segs.push(Seg(label.into(), Style::dim(style::MUTED)));
+    }
+    segs.push(Seg(text.into(), Style::dim(style::MUTED)));
+    seg_put(&mut l, 5, &segs, limit);
+    l.render(None, false)
+}
+
+fn team_member_lines(m: &MemberView, w: usize) -> Vec<String> {
+    let mut out = vec![team_head(m, w)];
+    if m.active {
+        if let Some(goal) = &m.goal {
+            out.push(team_detail(Some("Goal: "), goal, w));
+        }
+        if let Some(place) = &m.place {
+            out.push(team_detail(None, place, w));
+        }
+    }
+    out
+}
+
+fn team_rest(hidden: &[&MemberView], word: &str, w: usize) -> String {
+    let limit = w.saturating_sub(1);
+    let mut l = Line::new(w);
+    let roles = hidden.iter().map(|m| m.role.as_str()).collect::<Vec<_>>().join(", ");
+    seg_put(
+        &mut l,
+        1,
+        &[Seg(format!("+{} {word}: {roles}", hidden.len()), Style::dim(style::MUTED))],
+        limit,
+    );
+    l.render(None, false)
+}
+
+/// The team section, at most `budget` rows (see [`team_plan`]).
+pub(crate) fn team_section(team: &TeamView, w: usize, budget: usize) -> Vec<String> {
+    let form = team_plan(&team.members, budget);
+    if form == TeamForm::Hidden {
+        return Vec::new();
+    }
+    let mut out = vec![team_heading(team, w)];
+    let active: Vec<&MemberView> = team.members.iter().filter(|m| m.active).collect();
+    match form {
+        TeamForm::Full => {
+            for m in &team.members {
+                out.extend(team_member_lines(m, w));
+            }
+        }
+        TeamForm::Collapsed => {
+            for m in &active {
+                out.extend(team_member_lines(m, w));
+            }
+            let idle: Vec<&MemberView> = team.members.iter().filter(|m| !m.active).collect();
+            out.push(team_rest(&idle, "idle", w));
+        }
+        TeamForm::Heads(shown) => {
+            for m in active.iter().take(shown) {
+                out.push(team_head(m, w));
+            }
+            let hidden: Vec<&MemberView> = team
+                .members
+                .iter()
+                .filter(|m| !active.iter().take(shown).any(|a| std::ptr::eq(*a, *m)))
+                .collect();
+            if !hidden.is_empty() {
+                let word = if shown == active.len() { "idle" } else { "more" };
+                out.push(team_rest(&hidden, word, w));
+            }
+        }
+        TeamForm::Header | TeamForm::Hidden => {}
+    }
+    out
+}
+
 // ── frame composition ───────────────────────────────────────────────
 
 pub struct FrameInput<'a> {
@@ -1707,8 +1883,11 @@ pub struct Frame {
     pub graph_end: usize,
     /// End of the detail dock and start of the fixed footer. Together with
     /// `graph_end`, this makes the frame's vertical regions explicit:
-    /// graph | selected-item detail | footer.
+    /// graph | team | selected-item detail | footer.
     pub detail_end: usize,
+    /// End of the cockpit's team section, which docks between the graph
+    /// and the detail dock (`graph_end` when there is none).
+    pub team_end: usize,
     /// Clickable regions of this frame (mouse support).
     pub hits: Vec<Hit>,
 }
@@ -1747,6 +1926,18 @@ pub(crate) fn band_plan(purpose: usize, phases: usize, budget: usize) -> (usize,
             p + rows <= budget
         })
         .unwrap_or((0, PhaseRows::Hidden))
+}
+
+/// Rows the summary band draws for `scene` within `scene.band_rows`.
+pub(crate) fn band_height(scene: &Scene) -> usize {
+    let budget = scene.band_rows.unwrap_or(usize::MAX);
+    let (purpose, form) = band_plan(scene.purpose.len(), scene.phase_summary.len(), budget);
+    purpose
+        + match form {
+            PhaseRows::Lines => scene.phase_summary.len(),
+            PhaseRows::Compact => 1,
+            PhaseRows::Hidden => 0,
+        }
 }
 
 fn phase_color(p: &PhaseSummary) -> u8 {
@@ -1902,7 +2093,15 @@ pub fn compose_with_inspector(input: &FrameInput, w: usize, inspector: Inspector
         // docked across the full frame after the graph in both layouts.
         let right_w = QUEUE_W;
         let left_w = w - right_w - 2;
-        let right: Vec<String> = queue_panel(scene, right_w);
+        let mut right: Vec<String> = queue_panel(scene, right_w);
+        // The team panel stacks under the queue and scrolls with it.
+        if let Some(team) = &scene.team {
+            let lines = team_section(team, right_w, scene.team_rows.unwrap_or(usize::MAX));
+            if !lines.is_empty() {
+                right.push(String::new());
+                right.extend(lines);
+            }
+        }
         let left: Vec<(String, Option<(usize, usize)>)> = scene
             .rows
             .iter()
@@ -1977,6 +2176,14 @@ pub fn compose_with_inspector(input: &FrameInput, w: usize, inspector: Inspector
     // never renegotiate the graph viewport. Full/focus modes retain complete
     // wrapped detail for snapshots and explicit drill-down respectively.
     let graph_end = out.len();
+    // Cockpit: the team section docks between the graph and the detail
+    // dock. Focus mode gives the screen to the selected item instead.
+    if inspector != InspectorMode::Focus && w < FOLD_WIDTH {
+        if let Some(team) = &scene.team {
+            out.extend(team_section(team, w, scene.team_rows.unwrap_or(usize::MAX)));
+        }
+    }
+    let team_end = out.len();
     let card_w = w.saturating_sub(1);
     if inspector == InspectorMode::Compact {
         let detail_start = out.len();
@@ -2092,7 +2299,7 @@ pub fn compose_with_inspector(input: &FrameInput, w: usize, inspector: Inspector
         }
         out.push(l.render(None, false));
     }
-    Frame { lines: out, sel_line, graph_end, detail_end, hits }
+    Frame { lines: out, sel_line, graph_end, team_end, detail_end, hits }
 }
 
 pub fn help_lines() -> Vec<String> {
@@ -2113,6 +2320,7 @@ pub fn help_lines() -> Vec<String> {
         ("y", "copy the selected row id to the clipboard"),
         ("r", "reload the run file now"),
         ("p", "hide or show the run purpose and phase band under the title"),
+        ("t", "hide or show the team (role, agent, live state, work, goal, branch)"),
         ("mouse", "click selects · click inspector opens details · wheel moves/scrolls detail"),
         ("drag", "select text · copied to the clipboard when you let go"),
         ("?", "toggle this help"),
@@ -2962,5 +3170,307 @@ mod tests {
         // positive control: one description opts the same record in
         doc.projects[0].description = Some(serde_json::json!("Now described."));
         assert_ne!(band_lines(&doc, 120, None), band_lines(&doc, 120, Some(0)));
+    }
+
+    // ── team section ────────────────────────────────────────────────
+
+    use crate::team::{self, Live, MemberView, TeamView};
+
+    fn team_doc() -> Doc {
+        serde_json::from_value(team::tests::team_doc()).unwrap()
+    }
+
+    fn team_live(states: &[(&str, &str)]) -> Live {
+        Live { agents: Some(team::tests::agents(states)), ..Live::default() }
+    }
+
+    fn team_frame(doc: &Doc, live: &Live, w: usize, inspector: InspectorMode, rows: Option<usize>) -> Frame {
+        let mut scene = model::build(doc, None, None, None, &model::ViewOpts::default());
+        scene.team = team::view(doc, live);
+        scene.team_rows = rows;
+        compose_with_inspector(
+            &FrameInput {
+                doc,
+                scene: &scene,
+                selected: None,
+                banner: None,
+                flash: None,
+                stale_min: None,
+                watching: false,
+                herdr: None,
+                prompt: None,
+                messages: &[],
+            },
+            w,
+            inspector,
+        )
+    }
+
+    /// The cockpit's team section as plain text.
+    fn team_plain(frame: &Frame) -> Vec<String> {
+        plain_lines(&frame.lines[frame.graph_end..frame.team_end])
+    }
+
+    #[test]
+    fn team_shows_full_blocks_for_active_members_and_one_line_for_idle() {
+        let doc = team_doc();
+        let mut live = team_live(&[("w1:p1", "working"), ("w1:p2", "working")]);
+        live.branches.insert("F:/cwd/w1:p1".into(), Some("main".into()));
+        let f = team_frame(&doc, &live, 81, InspectorMode::Compact, None);
+        assert_eq!(
+            team_plain(&f),
+            vec![
+                " team  3 sessions · 2 active",
+                " Lead  pl-lead  WORKING  Coordinating",
+                "     Goal: Ship the change.",
+                "     F:/cwd/w1:p1 · main",
+                " Writer  pl-writer  WORKING  Implementing the change",
+                "     Goal: Build the change.",
+                "     F:/work/writer · claude/writer",
+                " Verifier  IDLE  Check the change end to end.",
+            ]
+        );
+        let writer = &f.lines[f.graph_end + 4];
+        assert!(writer.contains("\x1b[1m\x1b[38;5;81mWORKING"), "WORKING in the working hue: {writer:?}");
+        let verifier = &f.lines[f.graph_end + 7];
+        assert!(verifier.contains("\x1b[2m\x1b[38;5;245mIDLE"), "IDLE muted: {verifier:?}");
+
+        // Without Herdr the record alone decides: the writer's attempt is
+        // working, the others are idle.
+        let f = team_frame(&doc, &Live::default(), 81, InspectorMode::Compact, None);
+        let plain = team_plain(&f);
+        assert_eq!(plain[0], " team  3 sessions · 1 active");
+        assert_eq!(plain[1], " Lead  pl-lead  IDLE  Coordinating");
+        assert_eq!(plain[2], " Writer  pl-writer  WORKING  Implementing the change");
+        assert_eq!(plain[3], "     Goal: Build the change.");
+        assert!(plain.iter().all(|l| !l.contains('⚠')));
+
+        let blocked = team_frame(&doc, &team_live(&[("w1:p1", "blocked")]), 81, InspectorMode::Compact, None);
+        assert!(blocked.lines[blocked.graph_end + 1].contains("\x1b[1m\x1b[38;5;203mBLOCKED"));
+
+        // Two failed reads: the heading says the team is from the record.
+        let failed = Live { record_only: true, ..Live::default() };
+        let f = team_frame(&doc, &failed, 81, InspectorMode::Compact, None);
+        assert_eq!(team_plain(&f)[0], " team  3 sessions · 1 active · team from record only");
+    }
+
+    #[test]
+    fn team_flags_mismatches_and_keeps_the_flag_when_the_work_is_cut() {
+        let doc = team_doc();
+        let live = team_live(&[("w1:p1", "idle"), ("w1:p2", "idle")]);
+        let plain = team_plain(&team_frame(&doc, &live, 81, InspectorMode::Compact, None));
+        assert!(plain.contains(&" Writer  pl-writer  IDLE  Implementing the change ⚠ record says working".to_string()), "{plain:#?}");
+        assert!(plain.contains(&" Lead  pl-lead  IDLE  Coordinating".to_string()), "{plain:#?}");
+
+        let plain = team_plain(&team_frame(&doc, &live, 60, InspectorMode::Compact, None));
+        assert!(
+            plain.contains(&" Writer  pl-writer  IDLE  Implementi… ⚠ record says working".to_string()),
+            "the work text is cut before the flag: {plain:#?}"
+        );
+        let plain = team_plain(&team_frame(&doc, &live, 50, InspectorMode::Compact, None));
+        assert!(plain.contains(&" Writer  pl-writer  IDLE  ⚠ record says working".to_string()), "{plain:#?}");
+
+        let mut raw = team::tests::team_doc();
+        raw["team"][2]["pane"] = serde_json::json!("w1:p3");
+        let doc: Doc = serde_json::from_value(raw).unwrap();
+        let live = team_live(&[("w1:p1", "working"), ("w1:p3", "working")]);
+        let plain = team_plain(&team_frame(&doc, &live, 81, InspectorMode::Compact, None));
+        assert!(plain.contains(&" Verifier  WORKING  ⚠ not in record".to_string()), "{plain:#?}");
+        assert!(plain.contains(&" Lead  pl-lead  WORKING  Coordinating".to_string()), "the lead coordinates: {plain:#?}");
+    }
+
+    #[test]
+    fn team_never_writes_the_last_cell_with_wide_text_at_any_width() {
+        let mut raw = team::tests::team_doc();
+        raw["team"][1]["doing"] = serde_json::json!("Implementing the 仪表板 change across several files ".repeat(3));
+        raw["team"][1]["goal"] = serde_json::json!("Build the change so the owner can see every session ".repeat(2));
+        raw["team"][1]["worktree"] = serde_json::json!("F:/source/petrofahed/ProjectLoop-369-团队-section-with-a-long-name");
+        raw["team"][2]["role"] = serde_json::json!("検証担当の非常に長い役割名");
+        let doc: Doc = serde_json::from_value(raw).unwrap();
+        let live = team_live(&[("w1:p1", "idle"), ("w1:p2", "working")]);
+        let view = team::view(&doc, &live).unwrap();
+        for w in 0..20 {
+            for line in team_section(&view, w, usize::MAX) {
+                let cells = crate::select::plain(&line).trim_end().width();
+                assert!(cells < w.max(1), "w={w}: team line writes the last cell ({cells}): {line:?}");
+            }
+        }
+        for w in 20..=200 {
+            for inspector in [InspectorMode::Compact, InspectorMode::Full] {
+                let f = team_frame(&doc, &live, w, inspector, None);
+                let sidecar = w >= FOLD_WIDTH;
+                let range = if sidecar { 0..f.graph_end } else { f.graph_end..f.team_end };
+                if !sidecar {
+                    assert!(f.team_end > f.graph_end, "w={w}: the cockpit draws the team");
+                }
+                for line in &f.lines[range] {
+                    let cells = crate::select::plain(line).trim_end().width();
+                    assert!(cells < w.max(1), "w={w}: team line writes the last cell ({cells}): {line:?}");
+                }
+            }
+        }
+        let wide = plain_lines(&team_frame(&doc, &live, 50, InspectorMode::Compact, None).lines);
+        let writer = wide.iter().find(|l| l.starts_with(" Writer")).unwrap();
+        assert!(writer.ends_with('…'), "{writer:?}");
+    }
+
+    fn member(role: &str, active: bool) -> MemberView {
+        MemberView {
+            role: role.into(),
+            agent: String::new(),
+            state: if active { "working" } else { "idle" },
+            active,
+            work: "w".into(),
+            flag: None,
+            goal: active.then(|| "g".to_string()),
+            place: active.then(|| "f · b".to_string()),
+        }
+    }
+
+    #[test]
+    fn team_height_ladder_collapses_inactive_members_first() {
+        use TeamForm::*;
+        let members = vec![member("A", true), member("C", false), member("B", true), member("D", false)];
+        let plan = |budget| team_plan(&members, budget);
+        assert_eq!(plan(usize::MAX), Full);
+        assert_eq!(plan(9), Full, "heading + 3 + 1 + 3 + 1");
+        assert_eq!(plan(8), Collapsed);
+        for budget in 4..=7 {
+            assert_eq!(plan(budget), Heads(2), "budget {budget}");
+        }
+        assert_eq!(plan(3), Heads(1));
+        assert_eq!(plan(2), Header);
+        assert_eq!(plan(1), Header);
+        assert_eq!(plan(0), Hidden);
+        assert_eq!(team_plan(&[], 9), Hidden);
+        assert_eq!(team_plan(&[member("C", false), member("D", false)], 2), Collapsed);
+        assert_eq!(team_plan(&[member("C", false), member("D", false)], 1), Header);
+        assert_eq!(team_plan(&[member("C", false), member("D", false)], 3), Full);
+
+        let view = TeamView { members, record_only: false };
+        let at = |budget| plain_lines(&team_section(&view, 60, budget));
+        assert_eq!(at(9).len(), 9);
+        assert_eq!(
+            at(8),
+            vec![
+                " team  4 sessions · 2 active", " A  WORKING  w", "     Goal: g", "     f · b",
+                " B  WORKING  w", "     Goal: g", "     f · b", " +2 idle: C, D",
+            ]
+        );
+        assert_eq!(at(5), vec![" team  4 sessions · 2 active", " A  WORKING  w", " B  WORKING  w", " +2 idle: C, D"]);
+        assert_eq!(at(3), vec![" team  4 sessions · 2 active", " A  WORKING  w", " +3 more: C, B, D"]);
+        assert_eq!(at(2), vec![" team  4 sessions · 2 active"]);
+        assert!(at(0).is_empty());
+    }
+
+    #[test]
+    fn sidecar_stacks_the_team_panel_under_the_queue() {
+        let doc = team_doc();
+        let live = team_live(&[("w1:p1", "working"), ("w1:p2", "working")]);
+        let w = 160;
+        let with = team_frame(&doc, &live, w, InspectorMode::Compact, None);
+        assert_eq!(with.team_end, with.graph_end, "no cockpit section in the sidecar");
+        let plain = plain_lines(&with.lines);
+        let right: Vec<String> = plain[..with.graph_end]
+            .iter()
+            .map(|l| crate::select::slice(l, w - QUEUE_W, w).trim_end().to_string())
+            .collect();
+        let attention = right.iter().position(|l| l.starts_with(" attention")).expect("queue heading");
+        let heading = right.iter().position(|l| l == " team  3 sessions · 2 active").expect("team heading");
+        assert!(heading > attention + 1, "{right:#?}");
+        assert_eq!(right[heading - 1], "", "a blank row separates the queue and the team");
+        assert_eq!(right[heading + 1], " Lead  pl-lead  WORKING  Coordinating");
+        assert_eq!(right[heading + 2], "     Goal: Ship the change.");
+
+        // The team adds rows and no click targets.
+        let mut bare = doc;
+        bare.team = None;
+        let without = team_frame(&bare, &live, w, InspectorMode::Compact, None);
+        assert_eq!(with.hits.len(), without.hits.len());
+        // Focus mode gives the screen to the selected item.
+        let focus = team_frame(&team_doc(), &live, 120, InspectorMode::Focus, None);
+        assert_eq!(focus.team_end, focus.graph_end);
+        assert!(plain_lines(&focus.lines).iter().all(|l| !l.contains("team  3 sessions")));
+    }
+
+    #[test]
+    fn records_without_a_team_render_exactly_as_before() {
+        let mut doc = team_doc();
+        let live = team_live(&[("w1:p1", "working")]);
+        let drawn = team_frame(&doc, &live, 81, InspectorMode::Full, None);
+        doc.team = None;
+        let bare = |w, inspector| {
+            let scene = model::build(&doc, None, None, None, &model::ViewOpts::default());
+            compose_with_inspector(
+                &FrameInput {
+                    doc: &doc,
+                    scene: &scene,
+                    selected: None,
+                    banner: None,
+                    flash: None,
+                    stale_min: None,
+                    watching: false,
+                    herdr: None,
+                    prompt: None,
+                    messages: &[],
+                },
+                w,
+                inspector,
+            )
+            .lines
+        };
+        for w in [40usize, 81, 120, 160] {
+            for inspector in [InspectorMode::Full, InspectorMode::Compact] {
+                let f = team_frame(&doc, &live, w, inspector, None);
+                assert_eq!(f.lines, bare(w, inspector), "w={w}");
+                assert_eq!(f.team_end, f.graph_end);
+            }
+        }
+        // positive control: the same record with its team gains exactly
+        // the team section
+        let mut expected = bare(81, InspectorMode::Full);
+        let section = drawn.lines[drawn.graph_end..drawn.team_end].to_vec();
+        assert_eq!(section.len(), 8, "heading, Lead (3 rows), Writer (3 rows), Verifier");
+        expected.splice(drawn.graph_end..drawn.graph_end, section);
+        assert_eq!(drawn.lines, expected);
+        let sample = sample();
+        assert_eq!(team::view(&sample, &live), None);
+    }
+
+    #[test]
+    fn example_09_shows_its_team_from_the_record_and_from_herdr() {
+        let raw = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/skills/dagr-producer/examples/09-purpose-phases-and-team.json"
+        ))
+        .unwrap();
+        let doc: Doc = serde_json::from_str(&raw).unwrap();
+        let record = team_frame(&doc, &Live::default(), 72, InspectorMode::Full, None);
+        assert_eq!(
+            team_plain(&record),
+            vec![
+                " team  3 sessions",
+                " Lead  lead-1  IDLE  Dispatching the API writer",
+                " Writer  api-writer  IDLE  Reading the brief",
+                " Reviewer  reviewer  IDLE  Waiting for A1",
+            ]
+        );
+        // Herdr says both panes are working; A1 is still queued, so the
+        // writer is not in the record, while the lead is the orchestrator.
+        let live = team_live(&[("w2:p1", "working"), ("w2:p2", "working")]);
+        let f = team_frame(&doc, &live, 72, InspectorMode::Full, None);
+        assert_eq!(
+            team_plain(&f),
+            vec![
+                " team  3 sessions · 2 active",
+                " Lead  lead-1  WORKING  Dispatching the API writer",
+                "     Goal: Coordinate the run and keep this record current.",
+                "     /work/app · main",
+                " Writer  api-writer  WORKING  Reading the brief ⚠ not in record",
+                "     Goal: Build the saved-search store.",
+                "     /work/app-a1 · feat/saved-search-store",
+                " Reviewer  reviewer  IDLE  Waiting for A1",
+            ]
+        );
     }
 }

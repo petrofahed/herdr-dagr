@@ -200,6 +200,33 @@ canceled), CURRENT (something moving, needing attention, or ready), WAITING
 purpose goes first, then the phases fold into one line, then the band goes,
 before the graph loses a row. `p` hides or shows it.
 
+A run that lists its `team` gets a team section: one block per session, in
+record order. An active member (Herdr says working or blocked, or the record
+has a working or review task or attempt for it) shows `role  agent  STATE
+doing`, then `Goal: …`, then `worktree · branch`; the others take one line
+with what they are doing (or their task's description or title). STATE is
+WORKING, BLOCKED, IDLE, DONE or UNKNOWN, from the member's `pane` in Herdr;
+without a live match the record decides. `⚠ record says working` marks a
+member the record shows working while Herdr says idle or done; `⚠ not in
+record` marks a pane Herdr shows working with no working or review task for
+it (never the orchestrator: the member on `run.orchestrator.pane`, else a
+role with the word "lead"). When a member names no `branch`, dagr asks git
+for the branch of its worktree (or of the folder Herdr reports), on its own
+thread, every ten seconds at most. At wide widths the team is a panel under
+the attention queue; in the narrower cockpit it docks above the inspector,
+takes at most a third of the pane, and folds idle members first, then keeps
+one line per active member. It gives way to the detail view and an open
+prompt. `t` hides or shows it. Runs without `team` render as before and
+start no threads.
+
+Live team state comes from Herdr's socket link where it is connected (unix).
+On Windows, and whenever the link is down, dagr runs `herdr agent list`
+(`$HERDR_BIN_PATH`, else `herdr` on PATH) every 0.4 s with a 0.35 s limit
+per call; inside a Herdr pane the CLI reaches the pane's own session, and
+`--herdr-session NAME` names another. One failed read keeps the last states;
+two in a row leave the team to the record, and the team heading says `team
+from record only`. A fresh state reaches the screen in under a second.
+
 Press `d` for a focus-plus-context view of the selected node's
 direct inputs and outputs; the complete detail body scrolls independently below
 it. Press `d` or `esc` to return to the exact graph position.
@@ -229,7 +256,8 @@ The basics: `j/k` move (`g/G` jump to the ends, `ctrl-d/u` half-page),
 `tab` cycles the attention queue, `enter` focuses the selected
 attempt's herdr pane, `d` opens its causal neighborhood and full scrollable
 detail card, `m` opens the orchestrator message composer,
-`r` reloads, `p` hides or shows the purpose and phase band, `?` opens help,
+`r` reloads, `p` hides or shows the purpose and phase band, `t` hides or
+shows the team, `?` opens help,
 and `q` quits. In the composer, `tab` cycles
 Use judgment / Get guidance / Snooze, `ctrl-t` changes authority, and all
 text remains editable. An adjacent `actions.json` can replace or add a few
@@ -279,10 +307,11 @@ Windows support follows Herdr's current preview boundary. Use the
 `open-dagr-windows` action (or the side-specific `-down-windows`,
 `-up-windows`, `-left-windows`, and `-right-windows` ids). Rendering,
 navigation, folding, search, and orchestrator messages use the Windows
-binary and Herdr CLI transport. Herdr's
-live pane-liveness overlay and Enter-to-focus link currently use Unix sockets,
-so those two conveniences are unavailable on Windows until Herdr exposes an
-equivalent named-pipe link.
+binary and Herdr CLI transport. The team section's live state also works on
+Windows, through a `herdr agent list` poller. Herdr's
+live pane-liveness overlay on attempts and the Enter-to-focus link currently
+use Unix sockets, so those two conveniences are unavailable on Windows until
+Herdr exposes an equivalent named-pipe link.
 
 Or from a clone, `herdr plugin link .` at the repo root.
 

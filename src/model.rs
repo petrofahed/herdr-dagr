@@ -148,6 +148,13 @@ pub struct Scene {
     /// Rows the summary band may use. `None` is unbounded (snapshots);
     /// the interactive view sets it from the pane height after `build`.
     pub band_rows: Option<usize>,
+    /// The run's team as drawn (see `team.rs`). `build` leaves it `None`;
+    /// the view and snapshots fill it, so records without a team draw as
+    /// before.
+    pub team: Option<crate::team::TeamView>,
+    /// Rows the team section may use in the cockpit layout. `None` is
+    /// unbounded (snapshots, and the sidecar panel, which scrolls).
+    pub team_rows: Option<usize>,
 }
 
 /// Zoom state the renderer surfaces: which row the trace is re-rooted at,
@@ -1964,6 +1971,8 @@ pub fn build(
         purpose,
         phase_summary,
         band_rows: None,
+        team: None,
+        team_rows: None,
     }
 }
 

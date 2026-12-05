@@ -4,14 +4,14 @@
 //! reference. The renderer never crashes on bad input: contract errors
 //! become a banner, and the last good scene stays up.
 
-use crate::{check, contract::Doc, herdr, message, model, picker, render, select, stats, style};
+use crate::{check, contract::Doc, herdr, message, model, picker, render, select, stats, style, team};
 use crossterm::{
     cursor, event, execute, queue,
     terminal::{self, ClearType},
 };
 use std::io::Write;
 use std::process::ExitCode;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 pub struct ViewArgs {
     pub path: String,
@@ -22,6 +22,9 @@ pub struct ViewArgs {
     pub compact_snapshot: bool,
     pub width: Option<usize>,
     pub select: Option<String>,
+    /// `--herdr-session NAME`: read the team's live state from this Herdr
+    /// session instead of the pane's own.
+    pub herdr_session: Option<String>,
 }
 
 struct Loaded {
@@ -123,8 +126,10 @@ fn snapshot(args: &ViewArgs) -> ExitCode {
     // underflowed layout math (a resize can momentarily report tiny sizes).
     let w = args.width.unwrap_or(120).max(20);
     let selected = args.select.as_deref();
-    let scene =
+    let mut scene =
         model::build(&loaded.doc, selected, None, loaded.chip.as_deref(), &model::ViewOpts::default());
+    // The team from the record alone: live state is a live concern.
+    scene.team = team::view(&loaded.doc, &team::Live::default());
     let input = render::FrameInput {
         doc: &loaded.doc,
         scene: &scene,
@@ -214,6 +219,12 @@ struct App {
     last_click: Option<(std::time::Instant, usize)>,
     /// `p` hides the summary band (run purpose and phases) for this session.
     band_hidden: bool,
+    /// `t` hides the team section for this session.
+    team_hidden: bool,
+    /// The team's live Herdr and git reader; `None` for runs without a team
+    /// member that has a pane or a folder without a branch.
+    team_live: Option<team::TeamLive>,
+    herdr_session: Option<String>,
 }
 
 impl App {
@@ -255,7 +266,63 @@ impl App {
                 }
             }
         }
+        // the team's panes, for the team section's live state
+        for m in team::members(&self.loaded.doc) {
+            if let Some(p) = m.pane.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
+                panes.push(p.to_string());
+            }
+        }
         link.set_watch(panes);
+    }
+
+    /// Start, update or stop the team's live reader to match the record.
+    fn follow_team(&mut self) {
+        let members = team::members(&self.loaded.doc);
+        if !team::needs_live(&members) {
+            self.team_live = None;
+            return;
+        }
+        match &self.team_live {
+            Some(live) => live.set_team(members),
+            None => self.team_live = Some(team::TeamLive::start(members, self.herdr_session.clone())),
+        }
+    }
+
+    /// Whether the unix socket link has the team's live states. A named
+    /// `--herdr-session` always goes through the CLI poller.
+    fn socket_live(&self, hints: Option<&herdr::Hints>) -> bool {
+        self.herdr_session.is_none() && hints.is_some_and(|h| h.connected)
+    }
+
+    /// Tell the poller whether the socket link already has the states.
+    fn sync_team_source(&self) {
+        if let Some(live) = &self.team_live {
+            live.set_paused(self.socket_live(self.hints().as_ref()));
+        }
+    }
+
+    fn team_generation(&self) -> u64 {
+        self.team_live.as_ref().map_or(0, team::TeamLive::generation)
+    }
+
+    /// The live state the team section draws from: the socket link's pane
+    /// states while it is connected, else the CLI poller's.
+    fn team_state(&self, hints: Option<&herdr::Hints>) -> team::Live {
+        let polled = self.team_live.as_ref().map(team::TeamLive::state).unwrap_or_default();
+        match hints {
+            Some(h) if self.socket_live(Some(h)) => {
+                let agents = team::members(&self.loaded.doc)
+                    .iter()
+                    .filter_map(|m| {
+                        let pane = m.pane.as_deref()?.trim();
+                        let status = h.pane_status.get(pane)?;
+                        Some((pane.to_string(), team::Seen { status: status.clone(), cwd: None }))
+                    })
+                    .collect();
+                team::Live { agents: Some(agents), branches: polled.branches, record_only: false }
+            }
+            _ => polled,
+        }
     }
 
     fn selectable_keys(&self) -> Vec<String> {
@@ -960,6 +1027,7 @@ impl App {
                     self.flash = Some(("details closed: selected row changed on reload".into(), 10));
                 }
                 self.update_watch();
+                self.follow_team();
             }
             Err(e) => self.flash = Some((e, 20)),
         }
@@ -1012,8 +1080,12 @@ fn interactive(args: &ViewArgs) -> Result<(), String> {
         search_matches: 0,
         last_click: None,
         band_hidden: false,
+        team_hidden: false,
+        team_live: None,
+        herdr_session: args.herdr_session.clone(),
     };
     app.update_watch();
+    app.follow_team();
     app.auto_select();
 
     let mut stdout = std::io::stdout();
@@ -1056,8 +1128,9 @@ fn event_loop(app: &mut App, stdout: &mut std::io::Stdout) -> Result<(), String>
     loop {
         app.poll_bg();
         app.poll_picker();
+        app.sync_team_source();
         draw(app, stdout)?;
-        if event::poll(Duration::from_millis(300)).map_err(|e| e.to_string())? {
+        if wait_for_input(app, stdout)? {
             match event::read().map_err(|e| e.to_string())? {
                 event::Event::Key(k) if k.kind != event::KeyEventKind::Release => {
                     use event::KeyCode::*;
@@ -1179,6 +1252,11 @@ fn event_loop(app: &mut App, stdout: &mut std::io::Stdout) -> Result<(), String>
                             app.band_hidden = !app.band_hidden;
                             let word = if app.band_hidden { "hidden" } else { "shown" };
                             app.flash = Some((format!("phase band {word}"), 6));
+                        }
+                        Char('t') => {
+                            app.team_hidden = !app.team_hidden;
+                            let word = if app.team_hidden { "hidden" } else { "shown" };
+                            app.flash = Some((format!("team {word}"), 6));
                         }
                         _ => {}
                     }
@@ -1332,6 +1410,39 @@ fn event_loop(app: &mut App, stdout: &mut std::io::Stdout) -> Result<(), String>
             } else {
                 *ttl -= 1;
             }
+        }
+    }
+}
+
+/// The event loop's tick: input, file watches and flash lifetimes run at
+/// this cadence.
+const TICK: Duration = Duration::from_millis(300);
+
+/// Wait one tick for input. Without a live team this is one plain poll, as
+/// before. With one, the wait is sliced into [`team::WAKE_SLICE`] polls and
+/// a fresh live result is drawn as soon as it is published, without ending
+/// the tick (flash lifetimes and file watches keep their cadence). Worst
+/// case from a Herdr state change to the screen on the CLI poller: the wait
+/// for the next read (0.4 s), the read (at most 0.35 s, else it counts as a
+/// failed read) and one slice (0.05 s) plus the draw, about 0.8 s.
+fn wait_for_input(app: &mut App, stdout: &mut std::io::Stdout) -> Result<bool, String> {
+    if app.team_live.is_none() {
+        return event::poll(TICK).map_err(|e| e.to_string());
+    }
+    let deadline = Instant::now() + TICK;
+    let mut seen = app.team_generation();
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Ok(false);
+        }
+        if event::poll(left.min(team::WAKE_SLICE)).map_err(|e| e.to_string())? {
+            return Ok(true);
+        }
+        let now = app.team_generation();
+        if now != seen {
+            seen = now;
+            draw(app, stdout)?;
         }
     }
 }
@@ -1555,6 +1666,14 @@ fn band_budget(visible: usize, details_open: bool) -> usize {
     (visible / 3).min(visible.saturating_sub(reserved))
 }
 
+/// Rows the cockpit's team section may take on a pane with `visible` rows
+/// once the band has `band` rows: at most a third of the pane, and never
+/// the title, spacer, `MIN_GRAPH_ROWS` graph rows, the four-row inspector
+/// or the key footer.
+fn team_budget(visible: usize, band: usize) -> usize {
+    (visible / 3).min(visible.saturating_sub(2 + band + MIN_GRAPH_ROWS + 4 + 1))
+}
+
 fn screen_frame_mode(
     frame: &render::Frame,
     visible: usize,
@@ -1576,24 +1695,29 @@ fn screen_frame_mode(
     }
 
     let graph_end = frame.graph_end.min(frame.lines.len());
-    let detail_end = frame.detail_end.clamp(graph_end, frame.lines.len());
+    let team_end = frame.team_end.clamp(graph_end, frame.lines.len());
+    let detail_end = frame.detail_end.clamp(team_end, frame.lines.len());
     let footer_len = frame.lines.len().saturating_sub(detail_end);
     let footer_take = footer_len.min(visible);
     let footer_start = frame.lines.len().saturating_sub(footer_take);
     let remaining = visible.saturating_sub(footer_take);
 
-    let detail_len = detail_end.saturating_sub(graph_end);
-    let (graph_rows, detail_take) = if details_open {
+    let detail_len = detail_end.saturating_sub(team_end);
+    let team_len = team_end.saturating_sub(graph_end);
+    let (graph_rows, team_take, detail_take) = if details_open {
         // Focus mode makes one deliberate, terminal-sized transition. Its
         // boundary is independent of content length and selection.
         let min_detail = 5.min(remaining);
         let graph_rows = graph_end.min(remaining.saturating_sub(min_detail));
-        (graph_rows, remaining.saturating_sub(graph_rows))
+        (graph_rows, 0, remaining.saturating_sub(graph_rows))
     } else {
+        // The team section docks above the detail dock with what the graph
+        // reserve and the inspector leave; the view budgets it to fit.
         let graph_reserve = graph_end.min(MIN_GRAPH_ROWS).min(remaining);
         let detail_budget = remaining.saturating_sub(graph_reserve);
         let detail_take = detail_len.min(detail_budget);
-        (remaining.saturating_sub(detail_take), detail_take)
+        let team_take = team_len.min(detail_budget - detail_take);
+        (remaining.saturating_sub(detail_take + team_take), team_take, detail_take)
     };
     let graph_start = if details_open {
         // The causal lens is the final six graph rows. On very short panes,
@@ -1614,10 +1738,11 @@ fn screen_frame_mode(
     while planned.len() < graph_rows {
         planned.push(ScreenLine::Generated(String::new()));
     }
+    planned.extend((graph_end..team_end).take(team_take).map(ScreenLine::Frame));
     let (detail_lines, detail_scroll, detail_scroll_max, detail_page_rows) = if details_open {
-        scroll_detail(frame, graph_end, detail_end, detail_take, width, detail_scroll)
+        scroll_detail(frame, team_end, detail_end, detail_take, width, detail_scroll)
     } else {
-        (fit_detail(graph_end, detail_end, detail_take, width), 0, 0, 0)
+        (fit_detail(team_end, detail_end, detail_take, width), 0, 0, 0)
     };
     planned.extend(detail_lines);
     planned.extend((footer_start..frame.lines.len()).map(ScreenLine::Frame));
@@ -1665,6 +1790,7 @@ fn draw(app: &mut App, stdout: &mut std::io::Stdout) -> Result<(), String> {
         let lines = render::help_lines();
         render::Frame {
             graph_end: lines.len(),
+            team_end: lines.len(),
             detail_end: lines.len(),
             lines,
             sel_line: None,
@@ -1674,6 +1800,7 @@ fn draw(app: &mut App, stdout: &mut std::io::Stdout) -> Result<(), String> {
         let (lines, sel) = picker::lines(st, w);
         render::Frame {
             graph_end: lines.len(),
+            team_end: lines.len(),
             detail_end: lines.len(),
             lines,
             sel_line: sel,
@@ -1691,11 +1818,25 @@ fn draw(app: &mut App, stdout: &mut std::io::Stdout) -> Result<(), String> {
         // A banner adds a header row and an open prompt adds footer rows;
         // the band gives way to both rather than take graph rows.
         let banner_rows = usize::from(app.loaded.banner.is_some());
+        let pane_rows = h.saturating_sub(1 + banner_rows);
         scene.band_rows = Some(if app.band_hidden || !matches!(app.mode, Mode::Normal) {
             0
         } else {
-            band_budget(h.saturating_sub(1 + banner_rows), app.details_open)
+            band_budget(pane_rows, app.details_open)
         });
+        // The team: a panel under the queue in the sidecar (it scrolls with
+        // the trace), a bounded section above the inspector in the cockpit
+        // that gives way to an open prompt or the detail view.
+        if !app.team_hidden {
+            scene.team = team::view(&app.loaded.doc, &app.team_state(hints.as_ref()));
+        }
+        scene.team_rows = if w >= render::FOLD_WIDTH && !app.details_open {
+            None
+        } else if app.details_open || !matches!(app.mode, Mode::Normal) {
+            Some(0)
+        } else {
+            Some(team_budget(pane_rows, render::band_height(&scene)))
+        };
         render::compose_with_inspector(
             &render::FrameInput {
                 doc: &app.loaded.doc,
@@ -1848,6 +1989,9 @@ mod tests {
             search_matches: 0,
             last_click: None,
             band_hidden: false,
+            team_hidden: false,
+            team_live: None,
+            herdr_session: None,
         }
     }
 
@@ -2349,5 +2493,116 @@ mod tests {
                 "visible={visible}: title, band and the six-row lens all fit"
             );
         }
+    }
+
+    fn team_doc() -> Doc {
+        // the reference team over a trace long enough to need scrolling
+        let mut raw = crate::team::tests::team_doc();
+        let tasks = raw["tasks"].as_array_mut().unwrap();
+        for i in 0..30 {
+            tasks.push(serde_json::json!({"id": format!("T{i:02}"), "title": format!("task {i:02}"),
+                "kind": "impl", "owner": "dev", "state": "queued", "deps": [], "attempts": []}));
+        }
+        serde_json::from_value(raw).unwrap()
+    }
+
+    fn team_screen(doc: &Doc, visible: usize, w: usize) -> (render::Frame, ScreenFrame) {
+        let mut scene = model::build(doc, Some("T00"), None, None, &model::ViewOpts::default());
+        scene.band_rows = Some(band_budget(visible, false));
+        let live = crate::team::Live {
+            agents: Some(crate::team::tests::agents(&[("w1:p1", "working"), ("w1:p2", "working")])),
+            ..crate::team::Live::default()
+        };
+        scene.team = crate::team::view(doc, &live);
+        scene.team_rows = Some(team_budget(visible, render::band_height(&scene)));
+        let frame = render::compose_with_inspector(
+            &render::FrameInput {
+                doc,
+                scene: &scene,
+                selected: Some("T00"),
+                banner: None,
+                flash: None,
+                stale_min: None,
+                watching: false,
+                herdr: None,
+                prompt: None,
+                messages: &[],
+            },
+            w,
+            render::InspectorMode::Compact,
+        );
+        let screen = screen_frame_mode(&frame, visible, w, 0, false, 0);
+        (frame, screen)
+    }
+
+    #[test]
+    fn cockpit_docks_a_bounded_team_above_the_inspector() {
+        assert_eq!(team_budget(10, 0), 0, "title, spacer, 3 graph rows, inspector, footer");
+        assert_eq!(team_budget(13, 0), 3);
+        assert_eq!(team_budget(30, 0), 10, "a third of the pane");
+        assert_eq!(team_budget(30, 4), 10);
+        assert_eq!(team_budget(20, 6), 4, "the band's rows come first");
+
+        let doc = team_doc();
+        for visible in 8..=40 {
+            let (frame, screen) = team_screen(&doc, visible, 80);
+            let team_rows = frame.team_end - frame.graph_end;
+            assert!(team_rows <= visible / 3, "visible={visible}: team {team_rows} over a third");
+            assert_eq!(screen.lines.len(), visible, "visible={visible}");
+            let plain = screen.lines.iter().map(|l| select::plain(l)).collect::<Vec<_>>();
+            // inspector and footer stay docked at the bottom
+            assert!(plain[visible - 1].contains("d details"), "visible={visible}: {plain:#?}");
+            if visible >= 13 {
+                assert!(screen.graph_rows >= 2 + MIN_GRAPH_ROWS, "visible={visible}: {}", screen.graph_rows);
+                // the team sits directly above the four inspector rows
+                let heading = visible - 1 - 4 - team_rows;
+                assert!(plain[heading].starts_with(" team  3 sessions"), "visible={visible}: {plain:#?}");
+                assert!(plain.iter().any(|l| l.contains("T00")), "visible={visible}: selection on screen");
+            }
+        }
+        // a tall pane shows every member in full
+        let (frame, _) = team_screen(&doc, 40, 80);
+        assert_eq!(frame.team_end - frame.graph_end, 8);
+        // a short one collapses: heading + head rows, idle folded
+        let (frame, screen) = team_screen(&doc, 16, 80);
+        let section = frame.lines[frame.graph_end..frame.team_end]
+            .iter()
+            .map(|l| select::plain(l).trim_end().to_string())
+            .collect::<Vec<_>>();
+        assert_eq!(team_budget(16, 0), 5);
+        assert_eq!(
+            section,
+            vec![
+                " team  3 sessions · 2 active",
+                " Lead  pl-lead  WORKING  Coordinating",
+                " Writer  pl-writer  WORKING  Implementing the change",
+                " +1 idle: Verifier",
+            ]
+        );
+        assert_eq!(screen.lines.len(), 16);
+    }
+
+    #[test]
+    fn the_team_reader_starts_only_for_a_team_with_panes_or_folders() {
+        let mut app = message_test_app();
+        app.follow_team();
+        assert!(app.team_live.is_none(), "no team, no thread");
+        app.loaded.doc = serde_json::from_value(serde_json::json!({
+            "dagr": 3, "run": {"id": "r"}, "tasks": [],
+            "team": [{"role": "Lead", "branch": "main"}, {"agent": "no role", "pane": "w1:p9"}]
+        }))
+        .unwrap();
+        app.follow_team();
+        assert!(app.team_live.is_none(), "roles without panes or folders need no reader");
+        app.loaded.doc = serde_json::from_value(serde_json::json!({
+            "dagr": 3, "run": {"id": "r"}, "tasks": [],
+            "team": [{"role": "Lead", "pane": "w1:p1", "branch": "main"}]
+        }))
+        .unwrap();
+        app.follow_team();
+        assert!(app.team_live.is_some());
+        app.loaded.doc = empty_doc();
+        app.follow_team();
+        assert!(app.team_live.is_none(), "the reader stops with the team");
     }
 }

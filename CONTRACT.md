@@ -331,6 +331,21 @@ numbered in record order, with a state derived from its tasks (COMPLETE,
 RETIRED, CURRENT, WAITING, EMPTY) and its description. Runs without these
 fields render as before.
 
+When a run has `team`, `dagr view` draws a team section: per member its
+role, agent, live state (WORKING, BLOCKED, IDLE, DONE, UNKNOWN), `doing`,
+and for an active member its `goal` and `worktree · branch`. Live state
+matches `team[].pane` to Herdr's agent panes: over the socket link on unix,
+and through a `herdr agent list` poller on Windows or when the link is down.
+Without a match the record decides: a member whose role or agent is the
+`actor` of a working attempt, or the `owner` of a working or review task
+with no working attempt, shows WORKING. The view flags `⚠ record says
+working` (the record says working, Herdr says idle or done) and `⚠ not in
+record` (Herdr says working, the record has no working or review task for
+the member; never for the orchestrator, the member on
+`run.orchestrator.pane`, else one whose role contains the word "lead").
+Like every Herdr hint, these never change task state. A missing `branch` is
+read from git for the member's `worktree` (or Herdr's folder for its pane).
+
 **v1/v2 migration:** none required for reading. Write `"dagr": 3` for new
 documents. Add `run.orchestrator` to enable messages, and omit legacy
 top-level `actions`; the pane never executes them in any readable version.
