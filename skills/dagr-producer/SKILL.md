@@ -189,6 +189,31 @@ operator-visible work, not every internal agent, tool, or runtime step.
 Dagr derives queued-row `waits`, `ready`, `unassigned`, and `needs answer`
 from `deps`, `owner`/`actor`, and `kind`; never encode those as extra fields.
 
+### Say what the run and each phase is for, and who is on the team
+
+Write for the person watching the pane, in plain words. `run.purpose` is
+one or two lines (a `\n` separates them, 280 characters at most). Each
+project and task gets a one-sentence `description`. `team` lists every
+session working on the run:
+
+```json
+"run": {"id": "run-search-v01", "title": "saved searches",
+        "purpose": "We add saved searches so people find their reports again in one click."},
+"projects": [{"id": "API", "title": "Phase 1: API",
+              "description": "We store saved searches and serve them to the app."}],
+"team": [
+  {"role": "Lead", "agent": "lead-1", "pane": "w2:p1",
+   "goal": "Coordinate the run.", "doing": "Dispatching the API writer"},
+  {"role": "Writer", "agent": "api-writer", "pane": "w2:p2", "task": "A1",
+   "goal": "Build the store.", "doing": "Reading the brief",
+   "worktree": "/work/app-a1", "branch": "feat/saved-search-store"}
+]
+```
+
+Every member needs a `role`. `task` must name a task in this run, and two
+members never share a `pane`; leave `pane` out for a session without one.
+Update `doing` when the work changes. Keep all these fields plain strings.
+
 ### Open a task and start its first attempt
 
 ```json

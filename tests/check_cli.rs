@@ -1080,3 +1080,167 @@ fn snapshot_survives_absurd_streak() {
     let (code, _) = run_snapshot(&d.to_string(), &["--select", "A·a1"]);
     assert_eq!(code, 0, "huge streak must not panic");
 }
+
+// ── run purpose, phase and task descriptions, team ──────────────────
+
+/// `base()` plus every descriptive field, used correctly.
+fn described() -> serde_json::Value {
+    let mut d = base();
+    d["dagr"] = serde_json::json!(3);
+    d["run"]["purpose"] = serde_json::json!("We ship task A so the owner can try it.\nThen we stop.");
+    d["projects"] = serde_json::json!([
+        {"id": "P1", "title": "Phase 1", "description": "We build and verify task A."}
+    ]);
+    d["tasks"][0]["project"] = serde_json::json!("P1");
+    d["tasks"][0]["description"] = serde_json::json!("We write task A and prove it with a test.");
+    d["team"] = serde_json::json!([
+        {"role": "Lead", "agent": "lead-1", "pane": "w2:p1",
+         "goal": "Coordinate the run.", "doing": "Reading reports",
+         "worktree": "/work/app", "branch": "main"},
+        {"role": "Writer", "agent": "dev", "pane": "w2:p2", "task": "A",
+         "goal": "Build task A.", "doing": "Done, waiting for review",
+         "worktree": "/work/app-a", "branch": "feat/a"},
+        {"role": "Reviewer", "agent": "rev"}
+    ]);
+    d
+}
+
+fn codes(findings: &[(String, String)]) -> Vec<&str> {
+    findings.iter().map(|(_, c)| c.as_str()).collect()
+}
+
+#[test]
+fn purpose_descriptions_and_team_are_clean_when_used_correctly() {
+    let (code, findings) = run_check(&described().to_string());
+    assert_eq!(code, 0, "findings: {findings:?}");
+    assert!(findings.is_empty(), "a correct doc has no findings, not even warnings: {findings:?}");
+}
+
+#[test]
+fn a_team_that_is_not_an_array_is_e190_not_e001() {
+    let mut d = described();
+    d["team"] = serde_json::json!({});
+    let (code, findings) = run_check(&d.to_string());
+    assert_eq!(code, 1);
+    assert_eq!(codes(&findings), ["E190"], "only the team shape is wrong: {findings:?}");
+}
+
+#[test]
+fn a_team_member_that_is_not_an_object_is_e191() {
+    let mut d = described();
+    d["team"][1] = serde_json::json!(5);
+    let (code, findings) = run_check(&d.to_string());
+    assert_eq!(code, 1);
+    assert_eq!(codes(&findings), ["E191"], "{findings:?}");
+}
+
+#[test]
+fn a_team_member_without_a_role_is_e192() {
+    for role in [serde_json::Value::Null, serde_json::json!(""), serde_json::json!("   ")] {
+        let mut d = described();
+        d["team"][2]["role"] = role.clone();
+        let (code, findings) = run_check(&d.to_string());
+        assert_eq!(code, 1, "role {role}: {findings:?}");
+        assert_eq!(codes(&findings), ["E192"], "role {role}: {findings:?}");
+    }
+    let mut d = described();
+    d["team"][2].as_object_mut().unwrap().remove("role");
+    let (_, findings) = run_check(&d.to_string());
+    assert_eq!(codes(&findings), ["E192"], "missing role: {findings:?}");
+}
+
+#[test]
+fn a_team_task_must_name_a_known_task_e193() {
+    let mut d = described();
+    d["team"][1]["task"] = serde_json::json!("NOPE");
+    let (code, findings) = run_check(&d.to_string());
+    assert_eq!(code, 1);
+    assert_eq!(codes(&findings), ["E193"], "{findings:?}");
+}
+
+#[test]
+fn non_string_descriptive_fields_are_e194_not_e001() {
+    let mut d = described();
+    d["run"]["purpose"] = serde_json::json!(5);
+    d["projects"][0]["description"] = serde_json::json!(["a"]);
+    d["tasks"][0]["description"] = serde_json::json!(true);
+    d["team"][0]["goal"] = serde_json::json!(3);
+    d["team"][1]["pane"] = serde_json::json!(2);
+    d["team"][1]["task"] = serde_json::json!({"id": "A"});
+    d["team"][2]["role"] = serde_json::json!(7);
+    let (code, findings) = run_check(&d.to_string());
+    assert_eq!(code, 1);
+    assert!(!has(&findings, "E001"), "the document still parses: {findings:?}");
+    assert_eq!(codes(&findings), ["E194"; 7], "one E194 per wrong field, no E192 for a typed role: {findings:?}");
+}
+
+#[test]
+fn a_blank_or_unsafe_team_pane_is_e195() {
+    for pane in ["", "w2:\u{1b}[2Jp1"] {
+        let mut d = described();
+        d["team"][1]["pane"] = serde_json::json!(pane);
+        let (code, findings) = run_check(&d.to_string());
+        assert_eq!(code, 1);
+        assert_eq!(codes(&findings), ["E195"], "pane {pane:?}: {findings:?}");
+    }
+}
+
+#[test]
+fn an_overlong_purpose_is_w101() {
+    let mut d = described();
+    d["run"]["purpose"] = serde_json::json!("one\ntwo\nthree");
+    let (code, findings) = run_check(&d.to_string());
+    assert_eq!(code, 0, "a warning alone does not fail without --strict");
+    assert_eq!(codes(&findings), ["W101"], "three lines: {findings:?}");
+
+    d["run"]["purpose"] = serde_json::json!("x".repeat(281));
+    let (_, findings) = run_check(&d.to_string());
+    assert_eq!(codes(&findings), ["W101"], "281 characters: {findings:?}");
+
+    // the limit counts characters, not bytes, and a trailing newline is not a line
+    d["run"]["purpose"] = serde_json::json!(format!("{}\n", "é".repeat(280)));
+    let (_, findings) = run_check(&d.to_string());
+    assert!(findings.is_empty(), "280 characters and one line: {findings:?}");
+}
+
+#[test]
+fn a_shared_team_pane_is_w102() {
+    let mut d = described();
+    d["team"][2]["pane"] = serde_json::json!("w2:p1");
+    let (code, findings) = run_check(&d.to_string());
+    assert_eq!(code, 0);
+    assert_eq!(codes(&findings), ["W102"], "{findings:?}");
+}
+
+#[test]
+fn control_or_bidi_characters_in_descriptive_text_are_w103() {
+    let mut d = described();
+    d["run"]["purpose"] = serde_json::json!("We ship\u{1b}[2J it.");
+    d["projects"][0]["description"] = serde_json::json!("line one\nline two");
+    d["tasks"][0]["description"] = serde_json::json!("abc\u{202e}def");
+    d["team"][0]["role"] = serde_json::json!("Lead\u{7}");
+    d["team"][0]["doing"] = serde_json::json!("tab\there");
+    let (code, findings) = run_check(&d.to_string());
+    assert_eq!(code, 0, "escaped at display like titles, so a warning: {findings:?}");
+    assert_eq!(codes(&findings), ["W103"; 5], "{findings:?}");
+}
+
+#[test]
+fn an_oversized_team_is_rejected_at_admission() {
+    let mut d = described();
+    d["team"] = serde_json::Value::Array(vec![serde_json::json!({"role": "Writer"}); 257]);
+    let (code, findings) = run_check(&d.to_string());
+    assert_eq!(code, 1);
+    assert_eq!(codes(&findings), ["E002"], "{findings:?}");
+}
+
+#[test]
+fn the_view_renders_documents_with_descriptive_fields() {
+    let (code, _) = run_snapshot(&described().to_string(), &["--width", "120"]);
+    assert_eq!(code, 0, "new fields do not break the view");
+    let mut d = described();
+    d["team"] = serde_json::json!({});
+    d["run"]["purpose"] = serde_json::json!(5);
+    let (code, _) = run_snapshot(&d.to_string(), &["--width", "120"]);
+    assert_eq!(code, 0, "wrong descriptive types do not break the view");
+}

@@ -267,14 +267,17 @@ legacy flat shape that predates this contract; it is not part of v1.)
 ## Schema v3 — field reference
 
 Top level: `dagr` (int, `1|2|3`; producers should write `3`) ·
-`run {id*, title, started_at, orchestrator {pane, agent}}` ·
+`run {id*, title, purpose, started_at, orchestrator {pane, agent}}` ·
 `generated_at` (staleness anchor) · `projects[]` · `tasks[]*` · `events[]` ·
-`actions` (opaque v1/v2 compatibility data, §10).
+`team[]` · `actions` (opaque v1/v2 compatibility data, §10).
+`run.purpose` says what the run is for in one or two plain lines (a line
+break separates them; at most 280 characters).
 All timestamps ISO-8601. Unknown fields are ignored (forward compat).
 `*` = required.
 
 **Project** — `id*` (unique) · `title*` · `parent` (another project id;
-omit for a run-root child) · `owner` · `note`. Parent edges must be acyclic.
+omit for a run-root child) · `owner` · `note` · `description` (one plain
+sentence saying what this project or phase does). Parent edges must be acyclic.
 
 **Task** — `id*` (unique, producer-scoped) · `title*` · `kind*`
 (`impl|review|test|gate|question|docs|ship|…` — open set) · `owner` ·
@@ -282,7 +285,8 @@ omit for a run-root child) · `owner` · `note`. Parent edges must be acyclic.
 `state*` (`queued|working|review|blocked|done|failed|rejected|
 canceled|settled_unverified`) · `deps[]` (task ids) · `inputs[]` (gates: fan-in set,
 defaults to `deps`) · `unblock` (blocked: who) · `note` · `criteria` · `policy` ·
-`attempts[]`.
+`attempts[]` · `description` (one plain sentence saying what the assignment
+does, "in plain words").
 
 **Attempt** — `id*` (globally unique, `T·aN` style) · `n*` (1-based, unique
 in task) · `cause {type: initial|sent_back|gate_failed|followup|superseded,
@@ -309,6 +313,18 @@ directive|message_resolved|note`) · `task`/`attempt` refs · `actor` · directi
 `task`, `message_id`, and `detail`. Append-only,
 ascending time.
 
+**Team member** — `role*` (what this session does, e.g. `Lead`, `Writer`) ·
+`agent` (agent name or id) · `pane` (Herdr pane id such as `w2:p3`; unique
+in the team; omit for a session without a pane) · `goal` · `doing` (what
+it is doing now) · `task` (id of a task in this run) · `worktree` ·
+`branch`. All strings; only `role` is required.
+
+The descriptive fields (`run.purpose`, `projects[].description`,
+`tasks[].description`, `team`) are display text, never executed. They were
+in use before the contract named them, so a wrong JSON type in them is a
+specific finding (E190/E191/E194) rather than an E001 that loses the whole
+document. `null` reads as absent.
+
 **v1/v2 migration:** none required for reading. Write `"dagr": 3` for new
 documents. Add `run.orchestrator` to enable messages, and omit legacy
 top-level `actions`; the pane never executes them in any readable version.
@@ -331,9 +347,16 @@ E142 unknown evidence tier · E150 task state contradicts attempt record
 missing/colliding/duplicate future-node ids) · E170/E171 malformed/dangling
 event · E172 event missing per-type required fields (subjects, directive verb/by) · E180 invalid timestamp (full ISO-8601 validation — calendar
 ranges, offsets normalized to UTC; the renderer uses the same parser) ·
-E181 attempt ends before it starts.
+E181 attempt ends before it starts · E190 `team` is not an array · E191 team
+member is not an object · E192 team member without a nonblank `role` · E193
+team `task` names an unknown task · E194 a descriptive field (`run.purpose`,
+a `description`, a team member field) is not a string · E195 team `pane` is
+blank or terminal-unsafe.
 
-Warnings (exit 0, or 1 with `--strict`): W100 no `generated_at` · W201
+Warnings (exit 0, or 1 with `--strict`): W100 no `generated_at` · W101
+`run.purpose` over two lines or 280 characters · W102 two team members share
+a `pane` · W103 control or bidi characters in descriptive text (shown
+escaped, like titles; `run.purpose` may contain a line break) · W201
 outcome without evidence tier · W202 gate whose resolved fan-in set
 (`inputs`, defaulting to `deps`) is empty · W203 settled attempt without
 timestamps · W204 working attempt without locator · W205 blocked without
@@ -345,7 +368,8 @@ task with no attempts (reviewing nothing).
 ## Admission and display bounds
 
 `dagr view`, `check`, and `stats` reject sources over 16 MiB and documents
-over 4,096 combined project/task/attempt/future items or 32,768 events.
+over 4,096 combined project/task/attempt/future items, 32,768 events or 256
+team members.
 Snapshot width is capped at 4,096 columns. Producer text is retained in the
 parsed document; C0/C1 controls and terminal-active bidi controls are escaped
 visibly only when text crosses the display boundary.

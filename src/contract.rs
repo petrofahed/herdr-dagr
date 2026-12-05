@@ -5,7 +5,11 @@
 //! parse and `check` reports their problems as findings. (A field of the
 //! wrong JSON *type* still fails the whole serde parse and surfaces as a
 //! single E001 — field-level findings apply to documents that parse.) The
-//! validator, not the type system, is the contract's enforcement surface.
+//! exception is the descriptive fields (`run.purpose`, `projects[].description`,
+//! `tasks[].description`, top-level `team`): producers wrote them before the
+//! contract named them, so they are kept as raw JSON and a wrong type becomes
+//! a specific finding (E190/E191/E194) instead of an E001 for the whole run.
+//! The validator, not the type system, is the contract's enforcement surface.
 
 // Fields parsed but not yet consumed are still contract surface (future
 // renderer/analytics milestones); keep the schema complete without noise.
@@ -57,6 +61,58 @@ pub struct Doc {
     /// v1/v2 producer argv declarations are accepted as opaque history.
     /// v3 never validates, binds, expands, or executes this data.
     pub actions: Option<serde_json::Value>,
+    /// Who is on the team: an array of member objects (see [`TeamMember`]).
+    /// Kept as raw JSON so a wrong shape is a finding, not an E001; read it
+    /// through [`Doc::team_members`].
+    #[serde(default)]
+    pub team: Option<serde_json::Value>,
+}
+
+impl Doc {
+    /// The team as typed members. Lenient: entries that are not objects are
+    /// skipped and fields that are not strings read as absent; `check`
+    /// reports both.
+    pub fn team_members(&self) -> Vec<TeamMember> {
+        let Some(serde_json::Value::Array(slots)) = &self.team else {
+            return Vec::new();
+        };
+        slots
+            .iter()
+            .filter_map(serde_json::Value::as_object)
+            .map(|m| {
+                let text = |key: &str| m.get(key).and_then(|v| v.as_str()).map(str::to_string);
+                TeamMember {
+                    role: text("role"),
+                    agent: text("agent"),
+                    pane: text("pane"),
+                    goal: text("goal"),
+                    doing: text("doing"),
+                    task: text("task"),
+                    worktree: text("worktree"),
+                    branch: text("branch"),
+                }
+            })
+            .collect()
+    }
+}
+
+/// One session on the team. `role` is required; the rest are optional.
+/// `pane` is a Herdr pane id (`w2:p3`) and `task` a task id in this run.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TeamMember {
+    pub role: Option<String>,
+    pub agent: Option<String>,
+    pub pane: Option<String>,
+    pub goal: Option<String>,
+    pub doing: Option<String>,
+    pub task: Option<String>,
+    pub worktree: Option<String>,
+    pub branch: Option<String>,
+}
+
+/// A descriptive field read as text: `Some` only when it is a JSON string.
+fn text_of(value: &Option<serde_json::Value>) -> Option<&str> {
+    value.as_ref().and_then(serde_json::Value::as_str)
 }
 
 #[derive(Deserialize)]
@@ -67,6 +123,16 @@ pub struct Run {
     /// Where operator messages from the pane should be queued. This is a
     /// transport locator, not a second workflow engine.
     pub orchestrator: Option<Locator>,
+    /// What the run is for, in one or two plain lines. Raw JSON so a wrong
+    /// type is a finding; read it through [`Run::purpose_text`].
+    #[serde(default)]
+    pub purpose: Option<serde_json::Value>,
+}
+
+impl Run {
+    pub fn purpose_text(&self) -> Option<&str> {
+        text_of(&self.purpose)
+    }
 }
 
 #[derive(Deserialize)]
@@ -77,6 +143,15 @@ pub struct Project {
     pub parent: Option<String>,
     pub owner: Option<String>,
     pub note: Option<String>,
+    /// One plain sentence saying what this project or phase does.
+    #[serde(default)]
+    pub description: Option<serde_json::Value>,
+}
+
+impl Project {
+    pub fn description_text(&self) -> Option<&str> {
+        text_of(&self.description)
+    }
 }
 
 #[derive(Deserialize)]
@@ -100,6 +175,15 @@ pub struct Task {
     pub policy: Option<Policy>,
     #[serde(default)]
     pub attempts: Vec<Attempt>,
+    /// One plain sentence saying what this assignment does ("In plain words").
+    #[serde(default)]
+    pub description: Option<serde_json::Value>,
+}
+
+impl Task {
+    pub fn description_text(&self) -> Option<&str> {
+        text_of(&self.description)
+    }
 }
 
 #[derive(Deserialize)]
@@ -201,4 +285,32 @@ pub struct Event {
     pub message_id: Option<String>,
     #[serde(default)]
     pub source_messages: Vec<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn descriptive_fields_read_as_text_and_tolerate_wrong_types() {
+        let doc: Doc = serde_json::from_str(
+            r#"{"run": {"id": "r", "purpose": "Ship the pane."},
+                "projects": [{"id": "P", "description": 5}],
+                "tasks": [{"id": "T", "description": "Write the parser."}],
+                "team": [{"role": "Lead", "pane": "w2:p2", "goal": 3}, 7, {"role": "Writer"}]}"#,
+        )
+        .expect("wrong descriptive types still parse");
+        assert_eq!(doc.run.as_ref().unwrap().purpose_text(), Some("Ship the pane."));
+        assert_eq!(doc.projects[0].description_text(), None);
+        assert_eq!(doc.tasks.as_ref().unwrap()[0].description_text(), Some("Write the parser."));
+        let team = doc.team_members();
+        assert_eq!(team.len(), 2, "the non-object slot is skipped");
+        assert_eq!(team[0].role.as_deref(), Some("Lead"));
+        assert_eq!(team[0].pane.as_deref(), Some("w2:p2"));
+        assert_eq!(team[0].goal, None, "a non-string field reads as absent");
+        assert_eq!(team[1].role.as_deref(), Some("Writer"));
+
+        let shapeless: Doc = serde_json::from_str(r#"{"team": {}}"#).expect("a team object parses");
+        assert!(shapeless.team_members().is_empty());
+    }
 }
