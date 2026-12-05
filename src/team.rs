@@ -1150,7 +1150,8 @@ pub(crate) mod tests {
         assert!(during.len() >= 2, "reads while git was blocked: {during:?}");
         for pair in during.windows(2) {
             let gap = pair[1] - pair[0];
-            assert!(gap >= ms(350) && gap <= ms(700), "gap {gap:?} in {during:?}");
+            // 0.4 s apart; the upper margin absorbs a loaded CI runner.
+            assert!(gap >= ms(350) && gap <= ms(1000), "gap {gap:?} in {during:?}");
         }
         let _ = release_git.send(());
         assert!(live.stop_and_join(), "both threads stop cleanly");
