@@ -515,8 +515,9 @@ fn prompt_cli_args<'a>(target: &'a str, text: &'a str) -> [&'a str; 4] {
     ["agent", "prompt", target, text]
 }
 
-#[cfg(any(not(unix), test))]
-fn select_prompt_cli_bin(configured: Option<std::ffi::OsString>) -> std::ffi::OsString {
+/// The Herdr CLI: `$HERDR_BIN_PATH` when set, else `herdr` on PATH. Also
+/// runs the team poller's `herdr agent list` (see `team.rs`).
+pub(crate) fn select_prompt_cli_bin(configured: Option<std::ffi::OsString>) -> std::ffi::OsString {
     configured
         .filter(|bin| !bin.is_empty())
         .unwrap_or_else(|| std::ffi::OsString::from("herdr"))

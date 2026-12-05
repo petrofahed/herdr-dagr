@@ -211,7 +211,8 @@ session working on the run:
 ```
 
 `dagr view` shows the purpose and one line per top-level project (number,
-derived state, title, description) under the title.
+derived state, title, description) under the title, and a team section
+with each member's live Herdr state, flagging where it and the record disagree.
 
 Every member needs a `role`. `task` must name a task in this run, and two
 members never share a `pane`; leave `pane` out for a session without one.

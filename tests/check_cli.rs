@@ -764,6 +764,36 @@ fn snapshot_draws_purpose_and_phase_band_under_the_title() {
 }
 
 #[test]
+fn snapshot_draws_the_team_from_the_record() {
+    let doc = include_str!("../skills/dagr-producer/examples/09-purpose-phases-and-team.json");
+    let team = [
+        " team  3 sessions",
+        " Lead  lead-1  IDLE  Dispatching the API writer",
+        " Writer  api-writer  IDLE  Reading the brief",
+        " Reviewer  reviewer  IDLE  Waiting for A1",
+    ];
+    // cockpit: a section under the trace
+    let (code, out) = run_snapshot(doc, &["--width", "72"]);
+    assert_eq!(code, 0);
+    let lines: Vec<String> = strip_ansi(&out).lines().map(|l| l.trim_end().to_string()).collect();
+    let at = lines.iter().position(|l| l == team[0]).unwrap_or_else(|| panic!("no team:\n{out}"));
+    assert_eq!(lines[at..at + 4], team, "{out}");
+    assert!(lines[..at].iter().any(|l| l.contains("SHIP")), "the team follows the trace");
+    for line in &lines[at..at + 4] {
+        assert!(line.chars().count() <= 71, "line overruns 72 columns: {line:?}");
+    }
+    // sidecar: a panel under the attention queue
+    let (code, out) = run_snapshot(doc, &["--width", "160"]);
+    assert_eq!(code, 0);
+    let lines: Vec<String> = strip_ansi(&out).lines().map(|l| l.trim_end().to_string()).collect();
+    let at = lines.iter().position(|l| l.ends_with(team[0])).unwrap_or_else(|| panic!("no team:\n{out}"));
+    for (line, want) in lines[at..at + 4].iter().zip(team) {
+        assert!(line.ends_with(want), "{line:?} should end with {want:?}");
+        assert!(line.chars().count() <= 159, "line overruns 160 columns: {line:?}");
+    }
+}
+
+#[test]
 fn snapshot_survives_tiny_and_huge_widths() {
     let doc = base().to_string();
     for w in ["1", "20", "40", "300"] {

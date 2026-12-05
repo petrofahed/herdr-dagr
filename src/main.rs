@@ -14,6 +14,7 @@ mod scale;
 mod select;
 mod stats;
 mod style;
+mod team;
 mod view;
 
 use std::process::ExitCode;
@@ -25,9 +26,12 @@ USAGE:
   dagr check <run.json> [--json] [--strict]
       lint a run-state document against the contract
   dagr view [run.json] [--snapshot [--compact]] [--width N] [--select ID]
+            [--herdr-session NAME]
       draw the run: interactive pane (j/k · tab · enter · m message · ? · q),
       watches the file for changes; --snapshot prints one frame to stdout;
       --compact gives that snapshot the normal four-row browse inspector.
+      --herdr-session names the Herdr session the team's live state is
+      read from (inside a Herdr pane its own session is used).
       Without a path: $DAGR_RUN, then .dagr/run.json / run.json under the
       herdr context cwd (waits for the file if none exists yet)
       Set DAGR_WORKING_GLYPH=* for the ASCII working-state fallback.
@@ -106,6 +110,7 @@ fn cmd_view(args: &[String]) -> ExitCode {
     let mut compact_snapshot = false;
     let mut width: Option<usize> = None;
     let mut select: Option<String> = None;
+    let mut herdr_session: Option<String> = None;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -119,6 +124,13 @@ fn cmd_view(args: &[String]) -> ExitCode {
                 }
             },
             "--select" => select = it.next().cloned(),
+            "--herdr-session" => match it.next().filter(|v| !v.trim().is_empty() && !v.starts_with('-')) {
+                Some(v) => herdr_session = Some(v.clone()),
+                None => {
+                    eprintln!("dagr view: --herdr-session needs a session name");
+                    return ExitCode::from(2);
+                }
+            },
             other if !other.starts_with('-') && path.is_none() => path = Some(other.into()),
             other => {
                 eprintln!("dagr view: unexpected argument {other:?}\n\n{USAGE}");
@@ -144,6 +156,7 @@ fn cmd_view(args: &[String]) -> ExitCode {
         compact_snapshot,
         width,
         select,
+        herdr_session,
     })
 }
 
