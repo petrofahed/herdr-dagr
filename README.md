@@ -228,18 +228,28 @@ two in a row leave the team to the record, and the team heading says `team
 from record only`. A fresh state reaches the screen in under a second.
 
 `dagr view --alert-lead` (or `DAGR_ALERT_LEAD=1`) turns the view into a
-read-only PM for the Lead. When a session other than the orchestrator
-stops without a result (record working, Herdr idle or done), goes silent
-(no output, state change or Herdr change for `--alert-silent SECS`,
-default 600), waits for input (Herdr blocked) or stays out of step with the
-record, for at least `--alert-grace SECS` (default 60), dagr sends one
-plain `dagr alert: …` line to `run.orchestrator` through the same Herdr
-channel as `m`. Each state change is sent once, also across a restart (the
-alerts are journaled in `messages.jsonl` first); a failed delivery retries
-twice, 30 s and 60 s later. Alerts judge only live Herdr state, never a
-worker is messaged, and the run file is never written. The team heading
-shows `alerts on · 2 sent · last 22:10 stopped f7274e`, or `alerts: no
-orchestrator` when the run names none. Without the flag nothing changes.
+read-only PM for the Lead. dagr sends one plain `dagr alert: …` line to
+`run.orchestrator`, through the same Herdr channel as `m`, when a session
+other than the orchestrator:
+
+- stops without a result (record working, Herdr idle or done), waits for
+  input (Herdr blocked), or stays out of step with the record, for at least
+  `--alert-grace SECS` (default 60);
+- goes silent: record working, Herdr working or unknown, and no activity
+  for `--alert-silent SECS` (default 600). Activity is the attempt's
+  `last_output_at`, `started_at`, `ended_at` and events, and any Herdr state
+  change the view sees.
+
+Each state change is sent once, also across a restart and between two
+views of one run: alerts are journaled in `messages.jsonl` first, and a
+condition seen clear is journaled too, so its return is sent again. Two
+views that both find the same alert due in the same instant can still both
+send it. A failed delivery (a Herdr call over 5 s counts) retries twice, 30 s
+and 60 s later, unless its alerts have cleared. Alerts judge only live
+Herdr state, never a worker is messaged, and the run file is never written.
+The team heading shows `alerts on · 2 sent · last 22:10 stopped f7274e`, or
+`alerts: no orchestrator` when the run names none. Without the flag nothing
+changes.
 
 Press `d` for a focus-plus-context view of the selected node's
 direct inputs and outputs; the complete detail body scrolls independently below

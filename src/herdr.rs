@@ -535,16 +535,49 @@ fn prompt_cli_scoped(
     target: &str,
     text: &str,
 ) -> Result<(), String> {
-    let output = std::process::Command::new(bin)
-        .args(scope)
-        .args(prompt_cli_args(target, text))
-        .output()
-        .map_err(|e| format!("cannot launch herdr: {e}"))?;
-    if output.status.success() {
-        Ok(())
-    } else {
-        let detail = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        Err(if detail.is_empty() { "herdr prompt failed".into() } else { detail })
+    let mut cmd = std::process::Command::new(bin);
+    cmd.args(scope).args(prompt_cli_args(target, text));
+    run_prompt_bounded(cmd, PROMPT_TIMEOUT)
+}
+
+/// One `herdr … agent prompt` call may take this long; a slower one is
+/// killed and counts as a failed delivery.
+pub(crate) const PROMPT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Run a prompt command with no stdin or stdout, bounded by `timeout`.
+/// Stderr (capped) becomes the error detail. Its reader thread is never
+/// joined, so a grandchild holding the pipe cannot wedge the caller.
+fn run_prompt_bounded(mut cmd: std::process::Command, timeout: std::time::Duration) -> Result<(), String> {
+    use std::process::Stdio;
+    let start = std::time::Instant::now();
+    cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
+    let mut child = cmd.spawn().map_err(|e| format!("cannot launch herdr: {e}"))?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    if let Some(mut pipe) = child.stderr.take() {
+        std::thread::spawn(move || {
+            let _ = tx.send(crate::team::read_capped(&mut pipe, 64 * 1024).unwrap_or_default());
+        });
+    }
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => return Ok(()),
+            Ok(Some(_)) => {
+                let err = rx.recv_timeout(std::time::Duration::from_millis(200)).unwrap_or_default();
+                let detail = String::from_utf8_lossy(&err).trim().to_string();
+                return Err(if detail.is_empty() { "herdr prompt failed".into() } else { detail });
+            }
+            Ok(None) if start.elapsed() < timeout => std::thread::sleep(std::time::Duration::from_millis(10)),
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("herdr prompt timed out after {}s", timeout.as_secs()));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("herdr prompt: {e}"));
+            }
+        }
     }
 }
 
@@ -565,6 +598,37 @@ pub fn prompt_in(session: Option<&str>, target: &str, text: &str) -> Result<(), 
             prompt_cli_scoped(&bin, &["--session", name], target, text)
         }
         None => prompt(target, text),
+    }
+}
+
+#[cfg(test)]
+mod bounded_tests {
+    use super::*;
+
+    fn shell(script_unix: &str, script_windows: &str) -> std::process::Command {
+        if cfg!(windows) {
+            let mut c = std::process::Command::new("cmd");
+            c.args(["/C", script_windows]);
+            c
+        } else {
+            let mut c = std::process::Command::new("sh");
+            c.args(["-c", script_unix]);
+            c
+        }
+    }
+
+    #[test]
+    fn a_hung_prompt_is_killed_and_counts_as_a_failure() {
+        let start = std::time::Instant::now();
+        let slow = shell("sleep 5", "ping -n 6 127.0.0.1 >NUL");
+        let r = run_prompt_bounded(slow, std::time::Duration::from_millis(300));
+        assert!(r.unwrap_err().contains("timed out"));
+        assert!(start.elapsed() < std::time::Duration::from_secs(3), "{:?}", start.elapsed());
+        assert_eq!(run_prompt_bounded(shell("exit 0", "exit /b 0"), PROMPT_TIMEOUT), Ok(()));
+        let failing = shell("echo nope >&2; exit 1", "echo nope 1>&2 & exit /b 1");
+        assert_eq!(run_prompt_bounded(failing, PROMPT_TIMEOUT), Err("nope".to_string()));
+        let missing = std::process::Command::new("dagr-test-no-such-herdr");
+        assert!(run_prompt_bounded(missing, PROMPT_TIMEOUT).unwrap_err().starts_with("cannot launch herdr"));
     }
 }
 

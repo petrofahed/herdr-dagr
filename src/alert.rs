@@ -133,14 +133,17 @@ fn orchestrator_pane(doc: &Doc) -> Option<String> {
     doc.run.as_ref()?.orchestrator.as_ref().and_then(|o| nonblank(&o.pane))
 }
 
-/// Panes that belong to the orchestrator: `run.orchestrator.pane`, and the
-/// pane of every member the Phase 3 rule says coordinates (the member on
-/// that pane, else a role with the word "lead" — this covers an
-/// orchestrator named by agent only). Never a subject, never a target.
+/// Panes that belong to the orchestrator: `run.orchestrator.pane`, the
+/// pane of a member whose agent is `run.orchestrator.agent`, and the pane
+/// of every member the Phase 3 rule says coordinates (the member on that
+/// pane, else a role with the word "lead"). Never a subject, never a
+/// target.
 pub fn orchestrator_panes(doc: &Doc) -> Vec<String> {
     let mut panes: Vec<String> = orchestrator_pane(doc).into_iter().collect();
+    let agent = doc.run.as_ref().and_then(|r| r.orchestrator.as_ref()).and_then(|o| nonblank(&o.agent));
     for m in team::members(doc) {
-        if let Some(pane) = nonblank(&m.pane).filter(|_| team::coordinates(doc, &m)) {
+        let named = agent.is_some() && nonblank(&m.agent) == agent;
+        if let Some(pane) = nonblank(&m.pane).filter(|_| named || team::coordinates(doc, &m)) {
             if !panes.contains(&pane) {
                 panes.push(pane);
             }
@@ -298,21 +301,67 @@ struct Seen {
     first: SystemTime,
 }
 
+/// One alert of a message: what the status line needs once it is sent.
+struct Sent {
+    base: String,
+    short: String,
+    condition: Condition,
+    since: SystemTime,
+}
+
 /// A journaled message being delivered or waiting to retry.
 struct InFlight {
     submission: Submission,
     tries: u32,
     /// `None` while a delivery is running.
     retry_at: Option<SystemTime>,
-    items: Vec<(String, Condition, SystemTime)>,
+    items: Vec<Sent>,
+}
+
+/// The alerts the journal holds as still open for `run_id`, by key without
+/// the onset: each `alert_queued` opens its key, and an `alert_cleared`
+/// for the same key and onset closes it. Another view's open alert counts
+/// too, so two views never both send the same state change (bar a race
+/// within one tick).
+fn open_alerts(path: &Path, run_id: Option<&str>) -> HashMap<String, SystemTime> {
+    let mut open: HashMap<String, (u64, SystemTime)> = HashMap::new();
+    for (cleared, key) in message::read_alert_entries(path, run_id) {
+        let Some((base, onset)) = key.rsplit_once('|') else { continue };
+        let Ok(ms) = onset.parse::<u64>() else { continue };
+        if cleared {
+            if open.get(base).is_some_and(|(o, _)| *o == ms) {
+                open.remove(base);
+            }
+        } else {
+            open.insert(base.to_string(), (ms, UNIX_EPOCH + Duration::from_millis(ms)));
+        }
+    }
+    open.into_iter().map(|(base, (_, at))| (base, at)).collect()
+}
+
+/// The longest alert line, in bytes; a longer one is cut with `…`.
+pub const LINE_LIMIT: usize = 1024;
+
+fn fit_line(mut line: String) -> String {
+    if line.len() <= LINE_LIMIT {
+        return line;
+    }
+    let mut cut = LINE_LIMIT - '…'.len_utf8();
+    while !line.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    line.truncate(cut);
+    line.push('…');
+    line
 }
 
 pub struct Alerts {
     settings: Settings,
     path: PathBuf,
     tracks: HashMap<String, Track>,
-    /// Alert keys (without the onset) the journal held when this view
-    /// started; dropped once seen clear.
+    /// Alerts the journal held as open when this view started (key without
+    /// the onset → onset). Each is kept until this view sees it active
+    /// (then it is already sent) or sees it clear.
     inherited: HashMap<String, SystemTime>,
     seen: HashMap<String, Seen>,
     inflight: Option<InFlight>,
@@ -327,22 +376,14 @@ pub struct Alerts {
 }
 
 impl Alerts {
-    /// Start for the run at `path`, reading the alerts its journal already
-    /// holds so none of them is resent while it is still active.
+    /// Start for the run at `path`, reading the alerts its journal holds as
+    /// open so none of them is resent while it lasts.
     pub fn new(settings: Settings, path: &Path, run_id: Option<&str>) -> Alerts {
-        let inherited = message::read_alert_keys(path, run_id)
-            .into_iter()
-            .filter_map(|key| {
-                let (base, onset) = key.rsplit_once('|')?;
-                let ms: u64 = onset.parse().ok()?;
-                Some((base.to_string(), UNIX_EPOCH + Duration::from_millis(ms)))
-            })
-            .collect();
         Alerts {
             settings,
             path: path.to_path_buf(),
             tracks: HashMap::new(),
-            inherited,
+            inherited: open_alerts(path, run_id),
             seen: HashMap::new(),
             inflight: None,
             hold_until: None,
@@ -362,6 +403,14 @@ impl Alerts {
     /// The run id the journal was read for.
     pub fn run_id(&self) -> Option<&str> {
         self.run_id.as_deref()
+    }
+
+    /// Journal that an alerted condition was seen clear, so a later view
+    /// sends its return. Best effort: a failed write only risks one missed
+    /// return alert in a later view.
+    fn journal_clear(&self, base: &str, since: SystemTime) {
+        let key = format!("{base}|{}", epoch_ms(since));
+        let _ = message::journal_alert_cleared(&self.path, self.run_id.as_deref(), &key);
     }
 
     /// Look at the record and the live Herdr states once. `agents: None`
@@ -388,12 +437,20 @@ impl Alerts {
                 seen.status = status;
                 seen.changed = Some(now);
             }
-            let last_activity = [s.record_activity, seen.changed.map(epoch_secs)]
-                .into_iter()
-                .flatten()
-                .max()
-                .unwrap_or_else(|| epoch_secs(seen.first));
+            let real_activity = [s.record_activity, seen.changed.map(epoch_secs)].into_iter().flatten().max();
+            let last_activity = real_activity.unwrap_or_else(|| epoch_secs(seen.first));
             let quiet = epoch_secs(now).saturating_sub(last_activity).max(0) as u64;
+            let base_of = |c: Condition| format!("{}|{}|{}", s.pane, s.work(), c.word());
+            // A silence already held (by this view, or journaled as open
+            // by an earlier one) lasts until real activity after its onset,
+            // even when this view has not watched long enough to measure it.
+            let silent_base = base_of(Condition::Silent);
+            let held = self
+                .tracks
+                .get(&silent_base)
+                .map(|t| t.since)
+                .or_else(|| self.inherited.get(&silent_base).copied())
+                .is_some_and(|since| real_activity.map_or(true, |a| a < epoch_secs(since)));
             let stopped = s.record_working && matches!(status, "idle" | "done");
             let conditions = [
                 (Condition::Stopped, stopped),
@@ -401,7 +458,7 @@ impl Alerts {
                     Condition::Silent,
                     s.record_working
                         && matches!(status, "working" | "unknown")
-                        && quiet >= self.settings.silent.as_secs(),
+                        && (quiet >= self.settings.silent.as_secs() || held),
                 ),
                 (Condition::Waiting, status == "blocked"),
                 // "record says working" is the stopped alert; never both.
@@ -420,7 +477,7 @@ impl Alerts {
                 if !on {
                     continue;
                 }
-                let base = format!("{}|{}|{}", s.pane, s.work(), condition.word());
+                let base = base_of(condition);
                 active.insert(base.clone());
                 let inherited = self.inherited.remove(&base);
                 let track = self.tracks.entry(base).or_insert_with(|| Track {
@@ -432,13 +489,35 @@ impl Alerts {
                     line: String::new(),
                 });
                 track.short = s.short.clone();
-                track.line = line(s, condition, status, track.since, last_activity, quiet);
+                track.line = fit_line(line(s, condition, status, track.since, last_activity, quiet));
             }
         }
-        // A condition seen clear ends; the next one is a new state change.
-        // Panes missing from the listing keep what they had.
-        self.tracks.retain(|base, t| active.contains(base) || unread.contains(&t.pane));
-        self.inherited.retain(|base, _| base.split('|').next().is_some_and(|p| unread.contains(p)));
+        // A condition seen clear ends, and an alerted one is journaled as
+        // cleared: its return is a new state change, for this view and the
+        // next. Panes missing from the listing keep what they had.
+        let ended: Vec<String> = self
+            .tracks
+            .iter()
+            .filter(|(base, t)| !active.contains(*base) && !unread.contains(&t.pane))
+            .map(|(base, _)| base.clone())
+            .collect();
+        for base in ended {
+            if let Some(t) = self.tracks.remove(&base) {
+                if t.alerted {
+                    self.journal_clear(&base, t.since);
+                }
+            }
+        }
+        let stale: Vec<(String, SystemTime)> = self
+            .inherited
+            .iter()
+            .filter(|(base, _)| !base.split('|').next().is_some_and(|p| unread.contains(p)))
+            .map(|(b, s)| (b.clone(), *s))
+            .collect();
+        for (base, since) in stale {
+            self.inherited.remove(&base);
+            self.journal_clear(&base, since);
+        }
     }
 
     /// Conditions that have lasted their threshold and were not sent yet.
@@ -461,11 +540,19 @@ impl Alerts {
     }
 
     /// One step: observe, then return the message to send now, if any —
-    /// a retry that is due, or every due alert batched into one message.
-    /// The caller delivers it (one at a time) and reports through
+    /// a retry that is due, or the due alerts batched into one message
+    /// (as many as fit in one message; the rest go next). The caller
+    /// delivers it (one at a time) and reports through
     /// [`Alerts::on_result`].
     pub fn tick(&mut self, doc: &Doc, agents: Option<&Agents>, now: SystemTime) -> Option<Submission> {
         self.observe(doc, agents, now);
+        if let Some(f) = &self.inflight {
+            if f.retry_at.is_some() && f.items.iter().all(|i| !self.tracks.contains_key(&i.base)) {
+                // every alert in the failed message has cleared since
+                self.inflight = None;
+                self.note = None;
+            }
+        }
         if let Some(f) = &mut self.inflight {
             return match f.retry_at {
                 Some(at) if now >= at => {
@@ -479,29 +566,46 @@ impl Alerts {
         if !self.orchestrator || self.hold_until.is_some_and(|t| now < t) {
             return None;
         }
-        let due = self.due(now);
+        let mut due = self.due(now);
         if due.is_empty() {
             return None;
         }
-        let items: Vec<AlertItem> = due
-            .iter()
-            .filter_map(|base| {
-                let t = self.tracks.get(base)?;
-                Some(AlertItem {
-                    key: format!("{base}|{}", epoch_ms(t.since)),
-                    pane: t.pane.clone(),
-                    condition: t.condition.word(),
-                    line: t.line.clone(),
-                })
-            })
-            .collect();
+        // Another view may have sent some of these already: adopt them.
+        let open = open_alerts(&self.path, self.run_id.as_deref());
+        due.retain(|base| match (open.get(base), self.tracks.get_mut(base)) {
+            (Some(onset), Some(t)) => {
+                t.alerted = true;
+                t.since = *onset;
+                false
+            }
+            _ => true,
+        });
+        let mut items: Vec<AlertItem> = Vec::new();
+        let mut size = 0;
+        for base in &due {
+            let Some(t) = self.tracks.get(base) else { continue };
+            let add = t.line.len() + usize::from(!items.is_empty());
+            if size + add > message::MESSAGE_LIMIT {
+                break;
+            }
+            size += add;
+            items.push(AlertItem {
+                key: format!("{base}|{}", epoch_ms(t.since)),
+                pane: t.pane.clone(),
+                condition: t.condition.word(),
+                line: t.line.clone(),
+            });
+        }
+        if items.is_empty() {
+            return None;
+        }
         match message::prepare_alert(&self.path, doc, &items) {
             Ok(submission) => {
                 let mut sent = Vec::new();
-                for base in &due {
+                for base in due.iter().take(items.len()) {
                     if let Some(t) = self.tracks.get_mut(base) {
                         t.alerted = true;
-                        sent.push((t.short.clone(), t.condition, t.since));
+                        sent.push(Sent { base: base.clone(), short: t.short.clone(), condition: t.condition, since: t.since });
                     }
                 }
                 self.hold_until = None;
@@ -524,8 +628,9 @@ impl Alerts {
         match result {
             Ok(()) => {
                 self.sent += f.items.len();
-                if let Some((short, condition, since)) = f.items.last() {
-                    self.last = Some(format!("last {} {} {short}", hhmm(epoch_secs(*since)), condition.label()));
+                if let Some(i) = f.items.last() {
+                    self.last =
+                        Some(format!("last {} {} {}", hhmm(epoch_secs(i.since)), i.condition.label(), i.short));
                 }
                 self.note = None;
             }
@@ -722,6 +827,9 @@ mod tests {
     fn an_orchestrator_named_by_agent_never_hears_about_itself() {
         let mut raw = run_doc();
         raw["run"]["orchestrator"] = serde_json::json!({"agent": "pl-lead"});
+        // no "lead" in the role: only the agent name ties it to the run
+        raw["team"][0]["role"] = serde_json::json!("PM");
+        raw["tasks"][2]["attempts"][0]["actor"] = serde_json::json!("PM");
         let path = temp_run("agent-orch", &raw);
         let d = doc(raw.clone());
         let s = subjects(&d, &agents(&[("w1:p1", "done")]));
@@ -729,7 +837,7 @@ mod tests {
         assert!(!needs_attempt_panes(&doc(serde_json::json!({
             "run": {"id": "r", "orchestrator": {"agent": "pl-lead"}},
             "tasks": [{"id": "LEAD", "attempts": [{"id": "l1", "state": "working", "locator": {"pane": "w1:p1"}}]}],
-            "team": [{"role": "Lead", "pane": "w1:p1"}]
+            "team": [{"role": "PM", "agent": "pl-lead", "pane": "w1:p1"}]
         }))));
         let mut a = engine(&path, quick());
         for secs in (0..=600).step_by(30) {
@@ -790,12 +898,14 @@ mod tests {
             "dagr alert: Writer f7274e (w1:p2) silent on BUILD — record working, no activity for 10m (since 22:05Z)."
         );
         // A Herdr state change counts as activity: the silence starts over.
-        let mut b = engine(&path, settings);
+        let other = temp_run("silent-b", &run_doc());
+        let mut b = engine(&other, settings);
         let changing = [(0, Some(&[("w1:p2", "working")][..])), (200, Some(&[("w1:p2", "unknown")][..]))];
         assert!(drive(&mut b, &d, &changing).is_empty());
         assert!(drive(&mut b, &d, &[(799, Some(&[("w1:p2", "unknown")][..]))]).is_empty());
         assert_eq!(drive(&mut b, &d, &[(800, Some(&[("w1:p2", "unknown")][..]))]).len(), 1);
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
+        let _ = std::fs::remove_dir_all(other.parent().unwrap());
     }
 
     #[test]
@@ -1001,6 +1111,145 @@ mod tests {
         assert_eq!(failed, 3);
         // Given up: the same unbroken condition is not sent again.
         assert!(a.tick(&d, Some(&live), at(2000)).is_none());
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// A member who owns a working task with no attempt: no record activity.
+    fn owner_doc() -> serde_json::Value {
+        serde_json::json!({
+            "dagr": 3,
+            "run": {"id": "r", "orchestrator": {"pane": "w1:p1"}},
+            "tasks": [{"id": "OWN", "state": "working", "owner": "Owner"}],
+            "team": [{"role": "Lead", "pane": "w1:p1"}, {"role": "Owner", "pane": "w1:p4"}]
+        })
+    }
+
+    #[test]
+    fn a_clear_seen_by_one_view_lets_the_next_view_send_the_return() {
+        let path = temp_run("clear-handoff", &run_doc());
+        let d = doc(run_doc());
+        let blocked: &[(&str, &str)] = &[("w1:p3", "blocked")];
+        let free: &[(&str, &str)] = &[("w1:p3", "working")];
+        let mut a = engine(&path, quick());
+        assert_eq!(drive(&mut a, &d, &[(0, Some(blocked)), (60, Some(blocked))]).len(), 1);
+        // A sees the pane unblock, then closes.
+        assert!(drive(&mut a, &d, &[(100, Some(free))]).is_empty());
+        drop(a);
+        assert!(journal(&path).iter().any(|r| r["type"] == "alert_cleared"), "the clear is journaled");
+        // The pane blocks again; a new view sends the return exactly once.
+        let mut b = engine(&path, quick());
+        let steps: Vec<(u64, Option<&[(&str, &str)]>)> = (200..=900).step_by(30).map(|s| (s, Some(blocked))).collect();
+        let sent = drive(&mut b, &d, &steps);
+        assert_eq!(sent.iter().map(|s| s.0).collect::<Vec<_>>(), [260], "{sent:?}");
+        // The same through a rebuilt engine (the picker away and back).
+        drop(b);
+        let mut c = engine(&path, quick());
+        assert!(drive(&mut c, &d, &[(1000, Some(blocked)), (1100, Some(blocked))]).is_empty(), "still the same episode");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn an_unbroken_silence_without_record_activity_is_not_resent_after_a_restart() {
+        let path = temp_run("silent-restart", &owner_doc());
+        let d = doc(owner_doc());
+        let working: &[(&str, &str)] = &[("w1:p4", "working")];
+        let mut a = engine(&path, quick());
+        let sent = drive(&mut a, &d, &[(0, Some(working)), (599, Some(working)), (600, Some(working))]);
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert!(sent[0].1.contains("Owner (w1:p4) silent on OWN"), "{sent:?}");
+        drop(a);
+        // A new view first sees the pane at 700: it cannot measure the
+        // silence itself, but the journal says it is open and unbroken.
+        let mut b = engine(&path, quick());
+        let steps: Vec<(u64, Option<&[(&str, &str)]>)> = (700..=2400).step_by(60).map(|s| (s, Some(working))).collect();
+        assert!(drive(&mut b, &d, &steps).is_empty(), "the same silence is not sent again");
+        // Real activity (a Herdr change) breaks it; a new silence is new.
+        let unknown: &[(&str, &str)] = &[("w1:p4", "unknown")];
+        assert!(drive(&mut b, &d, &[(2500, Some(unknown)), (3099, Some(unknown))]).is_empty());
+        assert_eq!(drive(&mut b, &d, &[(3100, Some(unknown)), (3200, Some(unknown))]).len(), 1);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn two_views_on_one_run_send_each_state_change_once() {
+        let path = temp_run("two-views", &run_doc());
+        let d = doc(run_doc());
+        let mut a = engine(&path, quick());
+        let mut b = engine(&path, quick());
+        let mut total = Vec::new();
+        for secs in (0..=300).step_by(30) {
+            total.extend(drive(&mut a, &d, &[(secs, Some(WRITER_DONE))]));
+            total.extend(drive(&mut b, &d, &[(secs, Some(WRITER_DONE))]));
+        }
+        assert_eq!(total.len(), 1, "{total:?}");
+        // Both see the clear, then the return: again one message.
+        for secs in [400, 401] {
+            let s = if secs == 400 { WORKERS_WORKING } else { WRITER_DONE };
+            total.extend(drive(&mut b, &d, &[(secs, Some(s))]));
+            total.extend(drive(&mut a, &d, &[(secs, Some(s))]));
+        }
+        for secs in (430..=700).step_by(30) {
+            total.extend(drive(&mut b, &d, &[(secs, Some(WRITER_DONE))]));
+            total.extend(drive(&mut a, &d, &[(secs, Some(WRITER_DONE))]));
+        }
+        assert_eq!(total.len(), 2, "{total:?}");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn a_large_batch_is_split_into_sendable_messages() {
+        let mut raw = serde_json::json!({
+            "dagr": 3, "run": {"id": "r", "orchestrator": {"pane": "w0:p0"}}, "tasks": [],
+            "team": [{"role": "Lead", "pane": "w0:p0"}]
+        });
+        let mut states = Vec::new();
+        for i in 0..60 {
+            // 900-byte roles, and one far over the line limit
+            let role = if i == 0 { "Q".repeat(5000) } else { format!("R{i:02}{}", "r".repeat(900)) };
+            raw["team"].as_array_mut().unwrap().push(serde_json::json!({"role": role, "pane": format!("w9:p{i}")}));
+            states.push((format!("w9:p{i}"), "blocked"));
+        }
+        let path = temp_run("big", &raw);
+        let d = doc(raw);
+        let live: Agents = states
+            .iter()
+            .map(|(p, s)| (p.clone(), team::Seen { status: (*s).into(), cwd: None }))
+            .collect();
+        let mut a = engine(&path, quick());
+        let mut messages = Vec::new();
+        for secs in 0..=200 {
+            if let Some(sub) = a.tick(&d, Some(&live), at(secs)) {
+                let mut text = String::new();
+                let r = message::deliver_alert_with(&sub, "w0:p0", |_, t| {
+                    text = t.to_string();
+                    Ok(())
+                });
+                a.on_result(r, at(secs));
+                messages.push(text);
+            }
+        }
+        assert!(messages.len() >= 2, "60 KiB of alerts need several messages");
+        assert!(messages.iter().all(|m| m.len() <= message::MESSAGE_LIMIT));
+        let lines: Vec<&str> = messages.iter().flat_map(|m| m.lines()).collect();
+        assert_eq!(lines.len(), 60, "every alert sent once");
+        assert!(lines.iter().all(|l| l.starts_with(ALERT_PREFIX) && l.len() <= LINE_LIMIT));
+        assert!(lines.iter().any(|l| l.ends_with('…')), "the long line is cut");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn a_retry_is_dropped_once_its_alerts_have_cleared() {
+        let path = temp_run("retry-clear", &run_doc());
+        let d = doc(run_doc());
+        let mut a = engine(&path, quick());
+        a.tick(&d, Some(&agents(WRITER_DONE)), at(0));
+        let sub = a.tick(&d, Some(&agents(WRITER_DONE)), at(60)).unwrap();
+        a.on_result(message::deliver_alert_with(&sub, "w1:p1", |_, _| Err("down".into())), at(60));
+        // The writer is working again before the retry is due.
+        for secs in [70, 90, 200, 400] {
+            assert!(a.tick(&d, Some(&agents(WORKERS_WORKING)), at(secs)).is_none(), "at {secs}");
+        }
+        assert_eq!(a.status(), "alerts on · 0 sent");
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 

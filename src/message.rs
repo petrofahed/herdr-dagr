@@ -693,19 +693,36 @@ pub(crate) fn deliver_alert_with(
     result
 }
 
-/// The keys of every alert this run's journal already holds, so a restarted
-/// view does not resend one. Lines that are not alerts, belong to another
-/// run, or do not parse are skipped.
-pub fn read_alert_keys(run_path: &Path, run_id: Option<&str>) -> Vec<String> {
+/// This run's alert lines in journal order: `(false, key)` for each
+/// `alert_queued`, `(true, key)` for each `alert_cleared`. Lines that are
+/// not alerts, belong to another run, or do not parse are skipped.
+pub fn read_alert_entries(run_path: &Path, run_id: Option<&str>) -> Vec<(bool, String)> {
     let Ok(file) = std::fs::File::open(journal_path(run_path)) else { return Vec::new() };
     std::io::BufReader::new(file)
         .lines()
         .map_while(Result::ok)
+        .filter(|line| line.contains("\"alert_"))
         .filter_map(|line| serde_json::from_str::<serde_json::Value>(&line).ok())
-        .filter(|v| v.get("type").and_then(|t| t.as_str()) == Some("alert_queued"))
         .filter(|v| v.get("run").and_then(|r| r.as_str()) == run_id)
-        .filter_map(|v| v.get("key").and_then(|k| k.as_str()).map(str::to_string))
+        .filter_map(|v| {
+            let cleared = match v.get("type").and_then(|t| t.as_str()) {
+                Some("alert_queued") => false,
+                Some("alert_cleared") => true,
+                _ => return None,
+            };
+            Some((cleared, v.get("key")?.as_str()?.to_string()))
+        })
         .collect()
+}
+
+/// Journal that an alerted condition (`key` = `pane|work|condition|onset`)
+/// was seen clear, so a later view sends its return.
+pub fn journal_alert_cleared(run_path: &Path, run_id: Option<&str>, key: &str) -> Result<(), String> {
+    let run = run_id.filter(|id| !id.is_empty()).ok_or_else(|| "run.id is missing".to_string())?;
+    append_json(
+        &journal_path(run_path),
+        &serde_json::json!({"type": "alert_cleared", "run": run, "key": key, "at_ms": millis()}),
+    )
 }
 
 #[cfg(test)]

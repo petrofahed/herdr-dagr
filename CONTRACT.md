@@ -356,8 +356,10 @@ working attempt whose `locator.pane` is not the orchestrator's, and tells
   done, for at least the grace (`--alert-grace SECS`, default 60);
 - **silent**: the record says working, Herdr says working or unknown, and
   nothing moved for `--alert-silent SECS` (default 600). Activity is the
-  latest of the attempt's `liveness.last_output_at`, its `started_at` and
-  events, and the last Herdr state change the view saw for that pane;
+  latest of the attempt's `liveness.last_output_at`, its `started_at`,
+  `ended_at` and events, and the last Herdr state change the view saw for
+  that pane. A silence already alerted lasts until real activity after it,
+  so a new view does not resend it;
 - **waiting**: Herdr says blocked for at least the grace;
 - **out of step**: the `⚠ not in record` flag holds for at least the grace
   (`⚠ record says working` is the stopped alert, never a second one).
@@ -368,14 +370,23 @@ plain line starting `dagr alert`; alerts due together go as one message,
 one message at a time, through the same channel as `m`. Before sending,
 each alert is appended to the adjacent `messages.jsonl` as `alert_queued`
 with `key` = `pane|task/attempt|condition|onset_ms`, followed by the usual
-`message_delivered` / `message_delivery_failed` receipt. The same unbroken
-condition is sent once, also across a restart of the view (the journal is
-read on start); once it clears, its return is a new alert. A failed delivery
-retries after 30 s and 60 s, three tries in all, then shows the failure.
+`message_delivered` / `message_delivery_failed` receipt. When an alerted
+condition is seen clear, an `alert_cleared` line with the same key follows.
+The same unbroken condition is sent once, also across a restart of the view
+and between two views of one run: an alert whose latest journal line is
+`alert_queued` is not sent again, and the journal is re-read just before
+each send (two views that find the same alert due in the same instant can
+still both send it). Once it clears, its return is a new alert. Alerts due
+together share one message of at most 32 KiB (more go in the next message;
+a line over 1 KiB is cut). A failed delivery, including a Herdr prompt call
+over 5 s, retries after 30 s and 60 s, three tries in all, then shows the
+failure; a retry is dropped once all its alerts have cleared.
 Without `run.orchestrator` nothing is sent and the team heading says
 `alerts: no orchestrator`; otherwise it shows `alerts on · N sent · last …`.
 Delivery refuses any target other than the record's current orchestrator,
-alerts never reach a worker, and the run file is never written.
+and no alert is about the orchestrator's own pane (`run.orchestrator.pane`,
+the member whose agent is `run.orchestrator.agent`, or the Lead found by
+role). Alerts never reach a worker, and the run file is never written.
 `--snapshot` never sends.
 
 **v1/v2 migration:** none required for reading. Write `"dagr": 3` for new
