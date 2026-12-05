@@ -36,6 +36,9 @@ pub const GIT_TIMEOUT: Duration = Duration::from_millis(800);
 /// While a live team is shown, the view checks for fresh live data this
 /// often between input polls (see `view::wait_for_input`).
 pub const WAKE_SLICE: Duration = Duration::from_millis(50);
+/// The most bytes kept from one child's stdout; the rest is read and
+/// dropped so the child never stalls on a full pipe.
+pub const STDOUT_CAP: u64 = 1024 * 1024;
 
 /// What Herdr reports for one agent pane.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -153,6 +156,37 @@ pub fn recorded(doc: &Doc, member: &TeamMember) -> Option<&'static str> {
     }
 }
 
+/// The assignment behind `recorded(doc, member) == Some("working")`: the
+/// first working attempt whose `actor` names the member, as (task,
+/// attempt); else a working task with no busy attempt that the member
+/// owns, as (task, None).
+pub fn working_assignment(doc: &Doc, member: &TeamMember) -> Option<(String, Option<String>)> {
+    let names: Vec<String> = [&member.role, &member.agent]
+        .into_iter()
+        .map(|v| text(v).to_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let named = |who: &Option<String>| {
+        let who = text(who).to_lowercase();
+        !who.is_empty() && names.contains(&who)
+    };
+    let busy = |state: &Option<String>| matches!(state.as_deref(), Some("working" | "review"));
+    let tasks = doc.tasks.as_deref().unwrap_or(&[]);
+    for task in tasks {
+        for a in task.attempts.iter().filter(|a| a.state.as_deref() == Some("working")) {
+            if named(&a.actor) {
+                return Some((text(&task.id).to_string(), nonblank(&a.id)));
+            }
+        }
+    }
+    tasks
+        .iter()
+        .find(|t| {
+            t.state.as_deref() == Some("working") && named(&t.owner) && !t.attempts.iter().any(|a| busy(&a.state))
+        })
+        .map(|t| (text(&t.id).to_string(), None))
+}
+
 /// `word` appears in `text` as a whole word, ignoring case (`team LEAD`
 /// yes, `Leader` and `lead_dev` no).
 fn has_word(text: &str, word: &str) -> bool {
@@ -249,6 +283,9 @@ pub struct TeamView {
     pub members: Vec<MemberView>,
     /// Live state is unavailable although a member has a pane.
     pub record_only: bool,
+    /// The `--alert-lead` status line (`alerts on · 2 sent · …`); `None`
+    /// when alerts are off.
+    pub alerts: Option<String>,
 }
 
 fn live_state(status: &str) -> &'static str {
@@ -332,7 +369,7 @@ pub fn view(doc: &Doc, live: &Live) -> Option<TeamView> {
             place,
         });
     }
-    Some(TeamView { members: out, record_only: live.record_only && has_pane(&team) })
+    Some(TeamView { members: out, record_only: live.record_only && has_pane(&team), alerts: None })
 }
 
 // ── the live threads ────────────────────────────────────────────────
@@ -405,6 +442,9 @@ pub struct Shared {
     generation: AtomicU64,
     /// The unix socket link is connected: skip the CLI read.
     paused: AtomicBool,
+    /// Read Herdr even without a team pane: `--alert-lead` watches working
+    /// attempts' panes too.
+    extra: AtomicBool,
 }
 
 impl Shared {
@@ -439,6 +479,7 @@ impl Shared {
         else {
             return;
         };
+        let panes = panes || self.extra.load(Ordering::SeqCst);
         let paused = self.paused.load(Ordering::SeqCst);
         let fresh = if panes && !paused { read() } else { None };
         let Ok(mut inner) = self.inner.lock() else { return };
@@ -557,6 +598,12 @@ impl TeamLive {
         self.shared.paused.store(paused, Ordering::SeqCst);
     }
 
+    /// Keep reading Herdr for panes outside the team (alerts on working
+    /// attempts' panes).
+    pub fn set_extra(&self, extra: bool) {
+        self.shared.extra.store(extra, Ordering::SeqCst);
+    }
+
     pub fn state(&self) -> Live {
         self.shared.state()
     }
@@ -596,7 +643,6 @@ impl Drop for TeamLive {
 /// pipe and stall the child; that thread is never joined, so a grandchild
 /// holding the pipe open cannot wedge the caller.
 pub fn run_bounded(mut cmd: Command, timeout: Duration) -> Option<Vec<u8>> {
-    use std::io::Read;
     let start = Instant::now();
     cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
     let mut child = cmd.spawn().ok()?;
@@ -607,9 +653,7 @@ pub fn run_bounded(mut cmd: Command, timeout: Duration) -> Option<Vec<u8>> {
     };
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let ok = pipe.read_to_end(&mut buf).is_ok();
-        let _ = tx.send(ok.then_some(buf));
+        let _ = tx.send(read_capped(&mut pipe, STDOUT_CAP).ok());
     });
     loop {
         match child.try_wait() {
@@ -629,6 +673,16 @@ pub fn run_bounded(mut cmd: Command, timeout: Duration) -> Option<Vec<u8>> {
             }
         }
     }
+}
+
+/// Read `reader` to its end, keeping at most `cap` bytes. The rest is read
+/// and discarded, so a writer on the other end of a pipe never blocks.
+pub fn read_capped(reader: &mut impl std::io::Read, cap: u64) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    let mut buf = Vec::new();
+    reader.by_ref().take(cap).read_to_end(&mut buf)?;
+    std::io::copy(reader, &mut std::io::sink())?;
+    Ok(buf)
 }
 
 /// The arguments that point `herdr` at a session: `--session NAME` when
@@ -1155,6 +1209,21 @@ pub(crate) mod tests {
         }
         let _ = release_git.send(());
         assert!(live.stop_and_join(), "both threads stop cleanly");
+    }
+
+    #[test]
+    fn child_stdout_is_capped_and_the_rest_drained() {
+        let big = vec![b'x'; (2 * STDOUT_CAP) as usize + 7];
+        let mut reader = std::io::Cursor::new(big);
+        let kept = read_capped(&mut reader, STDOUT_CAP).unwrap();
+        assert_eq!(kept.len() as u64, STDOUT_CAP, "only the cap is kept");
+        assert_eq!(reader.position(), 2 * STDOUT_CAP + 7, "the rest was read, not left in the pipe");
+        let mut small = std::io::Cursor::new(b"{\"result\":{}}".to_vec());
+        assert_eq!(read_capped(&mut small, STDOUT_CAP).unwrap(), b"{\"result\":{}}");
+        // A capped (cut) listing is not valid JSON: it reads as a failed read.
+        let mut listing = br#"{"result":{"agents":[{"pane_id":"w1:p1","agent_status":"idle"}]}}"#.to_vec();
+        listing.truncate(20);
+        assert_eq!(parse_agent_list(&listing), None);
     }
 
     #[test]

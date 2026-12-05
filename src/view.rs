@@ -4,7 +4,7 @@
 //! reference. The renderer never crashes on bad input: contract errors
 //! become a banner, and the last good scene stays up.
 
-use crate::{check, contract::Doc, herdr, message, model, picker, render, select, stats, style, team};
+use crate::{alert, check, contract::Doc, herdr, message, model, picker, render, select, stats, style, team};
 use crossterm::{
     cursor, event, execute, queue,
     terminal::{self, ClearType},
@@ -25,6 +25,9 @@ pub struct ViewArgs {
     /// `--herdr-session NAME`: read the team's live state from this Herdr
     /// session instead of the pane's own.
     pub herdr_session: Option<String>,
+    /// `--alert-lead`: tell the orchestrator about stopped, silent, waiting
+    /// and out-of-step sessions. `None` (the default) changes nothing.
+    pub alerts: Option<alert::Settings>,
 }
 
 struct Loaded {
@@ -225,6 +228,11 @@ struct App {
     /// member that has a pane or a folder without a branch.
     team_live: Option<team::TeamLive>,
     herdr_session: Option<String>,
+    /// `--alert-lead`: the alert engine for the run at `path`, and the one
+    /// alert delivery in flight. Both stay `None` without the flag.
+    alert_settings: Option<alert::Settings>,
+    alerts: Option<alert::Alerts>,
+    alert_rx: Option<std::sync::mpsc::Receiver<Result<(), String>>>,
 }
 
 impl App {
@@ -276,9 +284,11 @@ impl App {
     }
 
     /// Start, update or stop the team's live reader to match the record.
+    /// With alerts on it also reads Herdr for working attempts' panes.
     fn follow_team(&mut self) {
         let members = team::members(&self.loaded.doc);
-        if !team::needs_live(&members) {
+        let extra = self.alert_settings.is_some() && alert::needs_attempt_panes(&self.loaded.doc);
+        if !team::needs_live(&members) && !extra {
             self.team_live = None;
             return;
         }
@@ -286,6 +296,90 @@ impl App {
             Some(live) => live.set_team(members),
             None => self.team_live = Some(team::TeamLive::start(members, self.herdr_session.clone())),
         }
+        if let Some(live) = &self.team_live {
+            live.set_extra(extra);
+        }
+    }
+
+    /// The live Herdr states alerts are judged on: every pane the socket
+    /// link reports while it is connected, else the CLI poller's whole
+    /// listing. `None` when there is no live basis (no reader, or the
+    /// record-only fallback after two failed reads).
+    fn alert_agents(&self, hints: Option<&herdr::Hints>) -> Option<team::Agents> {
+        if let Some(h) = hints.filter(|h| self.socket_live(Some(h))) {
+            return Some(
+                h.pane_status
+                    .iter()
+                    .map(|(pane, status)| (pane.clone(), team::Seen { status: status.clone(), cwd: None }))
+                    .collect(),
+            );
+        }
+        let polled = self.team_live.as_ref()?.state();
+        if polled.record_only {
+            return None;
+        }
+        polled.agents
+    }
+
+    /// One alert step (each loop tick and each fresh live state): collect a
+    /// finished delivery, observe, and start the next delivery if one is
+    /// due. Does nothing without `--alert-lead`.
+    fn tick_alerts(&mut self) {
+        let Some(settings) = self.alert_settings else { return };
+        let path = std::path::Path::new(&self.path);
+        if self.alerts.as_ref().is_some_and(|a| a.path() != path) {
+            // the picker switched runs: start over on the new run's journal
+            self.alerts = None;
+            self.alert_rx = None;
+        }
+        if self.alerts.is_none() {
+            let run_id = self.loaded.doc.run.as_ref().and_then(|r| r.id.as_deref());
+            self.alerts = Some(alert::Alerts::new(settings, path, run_id));
+        }
+        let now = SystemTime::now();
+        if let Some(rx) = &self.alert_rx {
+            match rx.try_recv() {
+                Ok(result) => {
+                    self.alert_rx = None;
+                    if let Some(a) = &mut self.alerts {
+                        a.on_result(result, now);
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.alert_rx = None;
+                    if let Some(a) = &mut self.alerts {
+                        a.on_result(Err("delivery thread ended".into()), now);
+                    }
+                }
+            }
+        }
+        if self.alert_rx.is_some() {
+            // one message in flight: still observe so onsets stay exact
+            let agents = self.alert_agents(self.hints().as_ref());
+            if let Some(a) = &mut self.alerts {
+                a.observe(&self.loaded.doc, agents.as_ref(), now);
+            }
+            return;
+        }
+        let agents = self.alert_agents(self.hints().as_ref());
+        let Some(a) = &mut self.alerts else { return };
+        let Some(submission) = a.tick(&self.loaded.doc, agents.as_ref(), now) else { return };
+        // Re-read the orchestrator from the record as it is now: delivery
+        // refuses any other target.
+        let expected = message::orchestrator_target(&self.loaded.doc).unwrap_or_default();
+        let session = self.herdr_session.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(message::deliver_alert(&submission, &expected, session.as_deref()));
+        });
+        self.alert_rx = Some(rx);
+    }
+
+    /// The alert status line, when alerts are on.
+    fn alert_status(&self) -> Option<String> {
+        self.alert_settings?;
+        Some(self.alerts.as_ref().map_or_else(|| "alerts on · 0 sent".to_string(), alert::Alerts::status))
     }
 
     /// Whether the unix socket link has the team's live states. A named
@@ -1083,8 +1177,12 @@ fn interactive(args: &ViewArgs) -> Result<(), String> {
         team_hidden: false,
         team_live: None,
         herdr_session: args.herdr_session.clone(),
+        alert_settings: args.alerts,
+        alerts: None,
+        alert_rx: None,
     };
     app.update_watch();
+    app.tick_alerts();
     app.follow_team();
     app.auto_select();
 
@@ -1129,6 +1227,7 @@ fn event_loop(app: &mut App, stdout: &mut std::io::Stdout) -> Result<(), String>
         app.poll_bg();
         app.poll_picker();
         app.sync_team_source();
+        app.tick_alerts();
         draw(app, stdout)?;
         if wait_for_input(app, stdout)? {
             match event::read().map_err(|e| e.to_string())? {
@@ -1442,6 +1541,7 @@ fn wait_for_input(app: &mut App, stdout: &mut std::io::Stdout) -> Result<bool, S
         let now = app.team_generation();
         if now != seen {
             seen = now;
+            app.tick_alerts();
             draw(app, stdout)?;
         }
     }
@@ -1817,7 +1917,18 @@ fn draw(app: &mut App, stdout: &mut std::io::Stdout) -> Result<(), String> {
         );
         // A banner adds a header row and an open prompt adds footer rows;
         // the band gives way to both rather than take graph rows.
-        let banner_rows = usize::from(app.loaded.banner.is_some());
+        // Alerts report in the team heading; a run without a drawn team
+        // shows them in the banner instead.
+        let alert_status = app.alert_status();
+        let team_drawn = !app.team_hidden && !team::members(&app.loaded.doc).is_empty();
+        let banner = match (&alert_status, team_drawn) {
+            (Some(status), false) => Some(match &app.loaded.banner {
+                Some(b) => format!("{b} · {status}"),
+                None => status.clone(),
+            }),
+            _ => app.loaded.banner.clone(),
+        };
+        let banner_rows = usize::from(banner.is_some());
         let pane_rows = h.saturating_sub(1 + banner_rows);
         scene.band_rows = Some(if app.band_hidden || !matches!(app.mode, Mode::Normal) {
             0
@@ -1829,6 +1940,9 @@ fn draw(app: &mut App, stdout: &mut std::io::Stdout) -> Result<(), String> {
         // that gives way to an open prompt or the detail view.
         if !app.team_hidden {
             scene.team = team::view(&app.loaded.doc, &app.team_state(hints.as_ref()));
+            if let Some(team) = &mut scene.team {
+                team.alerts = alert_status.clone();
+            }
         }
         scene.team_rows = if w >= render::FOLD_WIDTH && !app.details_open {
             None
@@ -1842,7 +1956,7 @@ fn draw(app: &mut App, stdout: &mut std::io::Stdout) -> Result<(), String> {
                 doc: &app.loaded.doc,
                 scene: &scene,
                 selected: app.selected.as_deref(),
-                banner: app.loaded.banner.clone(),
+                banner,
                 flash: app.flash.as_ref().map(|(m, _)| m.clone()),
                 stale_min: stale_min(app.loaded.generated_min),
                 watching: true,
@@ -1992,6 +2106,9 @@ mod tests {
             team_hidden: false,
             team_live: None,
             herdr_session: None,
+            alert_settings: None,
+            alerts: None,
+            alert_rx: None,
         }
     }
 
@@ -2580,6 +2697,70 @@ mod tests {
             ]
         );
         assert_eq!(screen.lines.len(), 16);
+    }
+
+    fn alert_run(name: &str) -> (std::path::PathBuf, Vec<u8>) {
+        let dir = std::env::temp_dir().join(format!(
+            "dagr-view-alert-{name}-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("run.json");
+        let raw = serde_json::to_vec_pretty(&serde_json::json!({
+            "dagr": 3, "run": {"id": "r", "orchestrator": {"pane": "w1:p1"}},
+            "tasks": [{"id": "BUILD", "state": "working", "attempts": [
+                {"id": "b1", "actor": "Writer", "state": "working", "locator": {"pane": "w1:p2"}}]}],
+            "team": [{"role": "Lead", "pane": "w1:p1"}, {"role": "Writer", "pane": "w1:p2"}]
+        }))
+        .unwrap();
+        std::fs::write(&path, &raw).unwrap();
+        (path, raw)
+    }
+
+    #[test]
+    fn without_alert_lead_nothing_changes() {
+        let (path, raw) = alert_run("off");
+        let mut app = message_test_app();
+        app.path = path.display().to_string();
+        app.loaded.doc = serde_json::from_slice(&raw).unwrap();
+        for _ in 0..20 {
+            app.tick_alerts();
+        }
+        assert!(app.alerts.is_none() && app.alert_rx.is_none(), "no engine, no thread");
+        assert_eq!(app.alert_status(), None, "no status line");
+        assert!(!message::journal_path(&path).exists(), "no journal writes");
+        assert_eq!(std::fs::read(&path).unwrap(), raw);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn alert_lead_without_live_state_waits_and_never_writes_the_record() {
+        let (path, raw) = alert_run("on");
+        let mut app = message_test_app();
+        app.path = path.display().to_string();
+        app.loaded.doc = serde_json::from_slice(&raw).unwrap();
+        app.alert_settings = Some(alert::Settings { grace: Duration::ZERO, silent: Duration::ZERO });
+        for _ in 0..20 {
+            app.tick_alerts();
+        }
+        assert!(app.alert_rx.is_none(), "no live Herdr state: nothing is sent");
+        assert_eq!(app.alert_status().as_deref(), Some("alerts on · 0 sent · paused: no live Herdr state"));
+        assert!(!message::journal_path(&path).exists());
+        assert_eq!(std::fs::read(&path).unwrap(), raw);
+        // A working attempt outside the team still gets a Herdr reader.
+        app.loaded.doc = serde_json::from_value(serde_json::json!({
+            "dagr": 3, "run": {"id": "r", "orchestrator": {"pane": "w1:p1"}},
+            "tasks": [{"id": "T", "state": "working", "attempts": [
+                {"id": "t1", "state": "working", "locator": {"pane": "w1:p5"}}]}]
+        }))
+        .unwrap();
+        app.follow_team();
+        assert!(app.team_live.is_some(), "alerts read Herdr for attempt panes");
+        app.alert_settings = None;
+        app.follow_team();
+        assert!(app.team_live.is_none(), "without alerts that run needs no reader");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
     #[test]

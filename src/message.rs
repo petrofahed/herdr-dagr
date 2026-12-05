@@ -272,6 +272,7 @@ impl Destination {
     }
 }
 
+#[derive(Clone, Debug)]
 pub struct Submission {
     pub id: String,
     run: String,
@@ -441,6 +442,27 @@ pub(crate) fn unique_task_target(doc: &Doc, target: &str) -> bool {
     task_matches == 1 && !attempt_collision && !project_row_collision
 }
 
+/// The one place messages and alerts may go: `run.orchestrator`, by pane
+/// when it names one, else by agent.
+fn orchestrator_destination(doc: &Doc) -> Result<Destination, String> {
+    let locator = doc.run.as_ref().and_then(|run| run.orchestrator.as_ref()).ok_or_else(|| {
+        "run.orchestrator is not declared — the producer must record its pane or agent locator"
+            .to_string()
+    })?;
+    if let Some(pane) = locator.pane.as_deref().filter(|s| !s.is_empty()) {
+        Ok(Destination::Pane(pane.to_string()))
+    } else if let Some(agent) = locator.agent.as_deref().filter(|s| !s.is_empty()) {
+        Ok(Destination::Agent(agent.to_string()))
+    } else {
+        Err("run.orchestrator names neither pane nor agent".into())
+    }
+}
+
+/// The orchestrator target in `doc` (pane, else agent), if it declares one.
+pub fn orchestrator_target(doc: &Doc) -> Option<String> {
+    orchestrator_destination(doc).ok().map(|d| d.target().to_string())
+}
+
 /// Persist the immutable raw intent before returning work that may be sent.
 pub fn prepare(
     run_path: &Path,
@@ -467,17 +489,7 @@ pub fn prepare(
             "task {target:?} is no longer in this run as one unique valid target — re-select a current row"
         ));
     }
-    let locator = run.orchestrator.as_ref().ok_or_else(|| {
-        "run.orchestrator is not declared — the producer must record its pane or agent locator"
-            .to_string()
-    })?;
-    let destination = if let Some(pane) = locator.pane.as_deref().filter(|s| !s.is_empty()) {
-        Destination::Pane(pane.to_string())
-    } else if let Some(agent) = locator.agent.as_deref().filter(|s| !s.is_empty()) {
-        Destination::Agent(agent.to_string())
-    } else {
-        return Err("run.orchestrator names neither pane nor agent".into());
-    };
+    let destination = orchestrator_destination(doc)?;
     if starter.trim().is_empty() {
         return Err("message starter is missing".into());
     }
@@ -566,6 +578,133 @@ fn deliver_with(
         (_, Some(e), Err(j)) => format!("delivery failed: {e}; receipt failed: {j}"),
         _ => format!("{} recorded", submission.id),
     }
+}
+
+// ── dagr alerts to the Lead (`dagr view --alert-lead`) ───────────────
+
+/// Every alert line, and so every alert message, starts with this.
+pub const ALERT_PREFIX: &str = "dagr alert";
+
+/// One alert as journaled and sent: its dedupe key
+/// (`pane|task/attempt|condition|onset_ms`), the watched pane it is about,
+/// and its one line of text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AlertItem {
+    pub key: String,
+    pub pane: String,
+    pub condition: &'static str,
+    pub line: String,
+}
+
+/// Journal a batch of alerts (one `alert_queued` line each, sharing one
+/// message id) and return the message to send. Not tied to a selected task
+/// and not to `generated_at`. Refuses, before journaling, a destination
+/// that is one of the watched panes: alerts only ever reach the
+/// orchestrator.
+pub fn prepare_alert(run_path: &Path, doc: &Doc, items: &[AlertItem]) -> Result<Submission, String> {
+    if items.is_empty() {
+        return Err("no alerts to send".into());
+    }
+    if items.iter().any(|i| !i.line.starts_with(ALERT_PREFIX) || i.line.contains('\n')) {
+        return Err("an alert must be one line starting with \"dagr alert\"".into());
+    }
+    let run_id = doc
+        .run
+        .as_ref()
+        .and_then(|run| run.id.as_deref())
+        .filter(|id| !id.is_empty())
+        .ok_or_else(|| "run.id is missing".to_string())?;
+    let destination = orchestrator_destination(doc)?;
+    if items.iter().any(|i| i.pane == destination.target()) {
+        return Err(format!(
+            "refused: alert target {} is a watched session, not the orchestrator",
+            destination.target()
+        ));
+    }
+    let text = items.iter().map(|i| i.line.as_str()).collect::<Vec<_>>().join("\n");
+    if text.len() > MESSAGE_LIMIT {
+        return Err("alert message is larger than 32 KiB".into());
+    }
+    let queued_at_ms = millis();
+    let sequence = MESSAGE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let keys = items.iter().map(|i| i.key.as_str()).collect::<Vec<_>>().join("\n");
+    let hash = fnv64(&[
+        run_id.as_bytes(),
+        keys.as_bytes(),
+        queued_at_ms.to_string().as_bytes(),
+        std::process::id().to_string().as_bytes(),
+        sequence.to_string().as_bytes(),
+    ]);
+    let id = format!("alert-{hash:016x}");
+    let journal = journal_path(run_path);
+    for item in items {
+        let mut record = serde_json::json!({
+            "type": "alert_queued",
+            "id": id,
+            "queued_at_ms": queued_at_ms,
+            "run": run_id,
+            "key": item.key,
+            "condition": item.condition,
+            "pane": item.pane,
+            "text": item.line,
+            "destination": {"kind": destination.kind(), "target": destination.target()},
+        });
+        if let Some(revision) = doc.generated_at.as_deref().filter(|r| !r.is_empty()) {
+            record["revision"] = serde_json::Value::String(revision.to_string());
+        }
+        append_json(&journal, &record)?;
+    }
+    Ok(Submission { id, run: run_id.to_string(), journal, destination, envelope: text })
+}
+
+/// Send a prepared alert message, then journal its receipt. Fails closed:
+/// a destination other than `expected` (the orchestrator of the record as
+/// it is now) is never prompted; the refusal is journaled as a failed
+/// delivery.
+pub fn deliver_alert(submission: &Submission, expected: &str, session: Option<&str>) -> Result<(), String> {
+    deliver_alert_with(submission, expected, |target, text| {
+        crate::herdr::prompt_in(session, target, text)
+    })
+}
+
+pub(crate) fn deliver_alert_with(
+    submission: &Submission,
+    expected: &str,
+    prompt: impl FnOnce(&str, &str) -> Result<(), String>,
+) -> Result<(), String> {
+    let target = submission.destination.target();
+    let result = if expected.is_empty() || target != expected {
+        Err(format!("refused: {target} is not the orchestrator"))
+    } else {
+        prompt(target, &submission.envelope)
+    };
+    let mut record = serde_json::json!({
+        "type": if result.is_ok() { "message_delivered" } else { "message_delivery_failed" },
+        "id": submission.id,
+        "run": submission.run,
+        "at_ms": millis(),
+    });
+    if let Err(detail) = &result {
+        record["detail"] = serde_json::Value::String(detail.clone());
+    }
+    // A lost receipt must not turn a sent alert into a retry (a resend).
+    let _ = append_json(&submission.journal, &record);
+    result
+}
+
+/// The keys of every alert this run's journal already holds, so a restarted
+/// view does not resend one. Lines that are not alerts, belong to another
+/// run, or do not parse are skipped.
+pub fn read_alert_keys(run_path: &Path, run_id: Option<&str>) -> Vec<String> {
+    let Ok(file) = std::fs::File::open(journal_path(run_path)) else { return Vec::new() };
+    std::io::BufReader::new(file)
+        .lines()
+        .map_while(Result::ok)
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(&line).ok())
+        .filter(|v| v.get("type").and_then(|t| t.as_str()) == Some("alert_queued"))
+        .filter(|v| v.get("run").and_then(|r| r.as_str()) == run_id)
+        .filter_map(|v| v.get("key").and_then(|k| k.as_str()).map(str::to_string))
+        .collect()
 }
 
 #[cfg(test)]

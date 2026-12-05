@@ -1709,6 +1709,11 @@ fn team_heading(team: &TeamView, w: usize) -> String {
     if team.record_only {
         segs.push(Seg(" · team from record only".into(), Style::dim(style::REVIEW)));
     }
+    if let Some(alerts) = &team.alerts {
+        let failing = alerts.contains("failed") || alerts.contains("no orchestrator");
+        let tone = if failing { Style::fg(style::BLOCKED) } else { Style::dim(style::MUTED) };
+        segs.push(Seg(format!(" · {alerts}"), tone));
+    }
     seg_put(&mut l, 1, &segs, limit);
     l.render(None, false)
 }
@@ -3255,6 +3260,46 @@ mod tests {
     }
 
     #[test]
+    fn team_heading_carries_the_alert_status_only_when_alerts_are_on() {
+        let doc = team_doc();
+        let live = team_live(&[("w1:p1", "working"), ("w1:p2", "working")]);
+        let plain_of = |alerts: Option<&str>| {
+            let mut scene = model::build(&doc, None, None, None, &model::ViewOpts::default());
+            scene.team = team::view(&doc, &live);
+            scene.team.as_mut().unwrap().alerts = alerts.map(str::to_string);
+            let f = compose_with_inspector(
+                &FrameInput {
+                    doc: &doc,
+                    scene: &scene,
+                    selected: None,
+                    banner: None,
+                    flash: None,
+                    stale_min: None,
+                    watching: false,
+                    herdr: None,
+                    prompt: None,
+                    messages: &[],
+                },
+                120,
+                InspectorMode::Compact,
+            );
+            plain_lines(&f.lines)
+        };
+        // Off: the frame is exactly the Phase 3 frame.
+        let off = plain_of(None);
+        assert_eq!(off, plain_text(&team_frame(&doc, &live, 120, InspectorMode::Compact, None)));
+        let on = plain_of(Some("alerts on · 2 sent · last 22:10 stopped f7274e"));
+        let heading = on.iter().find(|l| l.contains("team  3 sessions")).unwrap();
+        assert!(heading.ends_with("2 active · alerts on · 2 sent · last 22:10 stopped f7274e"), "{heading:?}");
+        let note = plain_of(Some("alerts: no orchestrator"));
+        assert!(note.iter().any(|l| l.ends_with("· alerts: no orchestrator")));
+    }
+
+    fn plain_text(frame: &Frame) -> Vec<String> {
+        plain_lines(&frame.lines)
+    }
+
+    #[test]
     fn team_flags_mismatches_and_keeps_the_flag_when_the_work_is_cut() {
         let doc = team_doc();
         let live = team_live(&[("w1:p1", "idle"), ("w1:p2", "idle")]);
@@ -3347,7 +3392,7 @@ mod tests {
         assert_eq!(team_plan(&[member("C", false), member("D", false)], 1), Header);
         assert_eq!(team_plan(&[member("C", false), member("D", false)], 3), Full);
 
-        let view = TeamView { members, record_only: false };
+        let view = TeamView { members, record_only: false, alerts: None };
         let at = |budget| plain_lines(&team_section(&view, 60, budget));
         assert_eq!(at(9).len(), 9);
         assert_eq!(

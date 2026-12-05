@@ -3,6 +3,7 @@
 //! `dagr check` lints a run-state document against CONTRACT.md v3,
 //! `dagr view` draws it, `dagr stats` reports flow analytics over it.
 
+mod alert;
 mod check;
 mod contract;
 mod herdr;
@@ -27,11 +28,18 @@ USAGE:
       lint a run-state document against the contract
   dagr view [run.json] [--snapshot [--compact]] [--width N] [--select ID]
             [--herdr-session NAME]
+            [--alert-lead [--alert-grace SECS] [--alert-silent SECS]]
       draw the run: interactive pane (j/k · tab · enter · m message · ? · q),
       watches the file for changes; --snapshot prints one frame to stdout;
       --compact gives that snapshot the normal four-row browse inspector.
       --herdr-session names the Herdr session the team's live state is
       read from (inside a Herdr pane its own session is used).
+      --alert-lead (or DAGR_ALERT_LEAD=1) tells run.orchestrator, once per
+      state change, when a team session stops without a result, goes
+      silent, waits for input, or stays out of step with the record;
+      --alert-grace (default 60) and --alert-silent (default 600) set the
+      thresholds in seconds. Read-only: never messages a worker, never
+      writes the run file; --snapshot never sends.
       Without a path: $DAGR_RUN, then .dagr/run.json / run.json under the
       herdr context cwd (waits for the file if none exists yet)
       Set DAGR_WORKING_GLYPH=* for the ASCII working-state fallback.
@@ -111,6 +119,9 @@ fn cmd_view(args: &[String]) -> ExitCode {
     let mut width: Option<usize> = None;
     let mut select: Option<String> = None;
     let mut herdr_session: Option<String> = None;
+    let mut alert_lead = false;
+    let mut alert_grace: Option<u64> = None;
+    let mut alert_silent: Option<u64> = None;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -131,6 +142,17 @@ fn cmd_view(args: &[String]) -> ExitCode {
                     return ExitCode::from(2);
                 }
             },
+            "--alert-lead" => alert_lead = true,
+            flag @ ("--alert-grace" | "--alert-silent") => {
+                match it.next().and_then(|v| v.parse::<u64>().ok()).filter(|n| *n > 0) {
+                    Some(n) if flag == "--alert-grace" => alert_grace = Some(n),
+                    Some(n) => alert_silent = Some(n),
+                    None => {
+                        eprintln!("dagr view: {flag} needs a number of seconds");
+                        return ExitCode::from(2);
+                    }
+                }
+            }
             other if !other.starts_with('-') && path.is_none() => path = Some(other.into()),
             other => {
                 eprintln!("dagr view: unexpected argument {other:?}\n\n{USAGE}");
@@ -149,6 +171,13 @@ fn cmd_view(args: &[String]) -> ExitCode {
         eprintln!("dagr view: --compact requires --snapshot");
         return ExitCode::from(2);
     }
+    let alerts = match alert::settings_from(alert_lead, alert_grace, alert_silent, |k| std::env::var(k).ok()) {
+        Ok(alerts) => alerts,
+        Err(e) => {
+            eprintln!("dagr view: {e}");
+            return ExitCode::from(2);
+        }
+    };
     let path = path.unwrap_or_else(discover_run_file);
     view::run(view::ViewArgs {
         path,
@@ -157,6 +186,7 @@ fn cmd_view(args: &[String]) -> ExitCode {
         width,
         select,
         herdr_session,
+        alerts,
     })
 }
 

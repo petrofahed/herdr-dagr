@@ -257,6 +257,18 @@ pub fn parse_min(ts: &str) -> Option<i64> {
     Some(days * 1440 + hh * 60 + mm - off_min)
 }
 
+/// Seconds since epoch from the same timestamps [`parse_min`] accepts (it
+/// does the validation); seconds come from `:SS` when present, a leap
+/// second counts as 59.
+pub fn parse_secs(ts: &str) -> Option<i64> {
+    let min = parse_min(ts)?;
+    let ss = match ts.as_bytes().get(16) {
+        Some(b':') => ts.get(17..19)?.parse::<i64>().ok()?.min(59),
+        _ => 0,
+    };
+    Some(min * 60 + ss)
+}
+
 fn clock(ts: &str) -> &str {
     ts.get(11..16).unwrap_or(ts)
 }

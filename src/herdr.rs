@@ -510,7 +510,6 @@ pub fn prompt(target: &str, text: &str) -> Result<(), String> {
 }
 
 /// Herdr uses a CLI transport on platforms without Unix-domain sockets.
-#[cfg(any(not(unix), test))]
 fn prompt_cli_args<'a>(target: &'a str, text: &'a str) -> [&'a str; 4] {
     ["agent", "prompt", target, text]
 }
@@ -525,7 +524,19 @@ pub(crate) fn select_prompt_cli_bin(configured: Option<std::ffi::OsString>) -> s
 
 #[cfg(any(not(unix), test))]
 fn prompt_cli_at(bin: &std::ffi::OsStr, target: &str, text: &str) -> Result<(), String> {
+    prompt_cli_scoped(bin, &[], target, text)
+}
+
+/// `herdr [scope] agent prompt <target> <text>`; `scope` is empty or
+/// `--session NAME` (the same scope the team poller lists with).
+fn prompt_cli_scoped(
+    bin: &std::ffi::OsStr,
+    scope: &[&str],
+    target: &str,
+    text: &str,
+) -> Result<(), String> {
     let output = std::process::Command::new(bin)
+        .args(scope)
         .args(prompt_cli_args(target, text))
         .output()
         .map_err(|e| format!("cannot launch herdr: {e}"))?;
@@ -541,6 +552,20 @@ fn prompt_cli_at(bin: &std::ffi::OsStr, target: &str, text: &str) -> Result<(), 
 pub fn prompt(target: &str, text: &str) -> Result<(), String> {
     let bin = select_prompt_cli_bin(std::env::var_os("HERDR_BIN_PATH"));
     prompt_cli_at(&bin, target, text)
+}
+
+/// Queue a dagr alert to the orchestrator. A view reading a named Herdr
+/// session (`--herdr-session`) prompts through that session's CLI, so the
+/// alert reaches the session whose panes it watched; otherwise as
+/// [`prompt`].
+pub fn prompt_in(session: Option<&str>, target: &str, text: &str) -> Result<(), String> {
+    match session.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(name) => {
+            let bin = select_prompt_cli_bin(std::env::var_os("HERDR_BIN_PATH"));
+            prompt_cli_scoped(&bin, &["--session", name], target, text)
+        }
+        None => prompt(target, text),
+    }
 }
 
 // ── tests: envelope fixtures from a live protocol-19 daemon ─────────
@@ -750,6 +775,12 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(&log).unwrap().lines().collect::<Vec<_>>(),
             ["agent", "prompt", "wX:p1", "hello world"]
+        );
+        // alerts in a named session prompt through that session
+        prompt_cli_scoped(&selected, &["--session", "team-live"], "wX:p1", "dagr alert: x").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&log).unwrap().lines().collect::<Vec<_>>(),
+            ["--session", "team-live", "agent", "prompt", "wX:p1", "dagr alert: x"]
         );
         let _ = std::fs::remove_dir_all(dir);
     }
