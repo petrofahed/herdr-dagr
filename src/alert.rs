@@ -19,10 +19,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub const DEFAULT_GRACE: Duration = Duration::from_secs(60);
 pub const DEFAULT_SILENT: Duration = Duration::from_secs(600);
-/// The first wait after a failed delivery; it doubles per try.
+/// The first wait after a failed delivery; the second is twice that.
 pub const RETRY_BACKOFF: Duration = Duration::from_secs(30);
-/// Delivery tries per message, the first one included.
-pub const MAX_TRIES: u32 = 3;
+/// From the third failed delivery on, an undelivered alert retries this often.
+pub const RETRY_CAP: Duration = Duration::from_secs(300);
 pub const NO_ORCHESTRATOR: &str = "alerts: no orchestrator";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -286,9 +286,15 @@ struct Track {
     pane: String,
     condition: Condition,
     /// When this view first saw the condition (or the journaled onset when
-    /// it was inherited across a restart).
+    /// it was inherited across a restart or adopted from another view).
     since: SystemTime,
-    alerted: bool,
+    /// A message holding this alert was delivered: it is never sent again.
+    delivered: bool,
+    /// It has been journaled (`alert_queued`) at least once.
+    queued: bool,
+    /// Failed deliveries so far, and when the next try may go.
+    tries: u32,
+    next_try: Option<SystemTime>,
     short: String,
     line: String,
 }
@@ -301,42 +307,67 @@ struct Seen {
     first: SystemTime,
 }
 
-/// One alert of a message: what the status line needs once it is sent.
-struct Sent {
-    base: String,
-    short: String,
-    condition: Condition,
-    since: SystemTime,
-}
-
-/// A journaled message being delivered or waiting to retry.
+/// The one message being delivered: which alerts (key without onset, and
+/// onset) it holds.
 struct InFlight {
-    submission: Submission,
-    tries: u32,
-    /// `None` while a delivery is running.
-    retry_at: Option<SystemTime>,
-    items: Vec<Sent>,
+    items: Vec<(String, SystemTime)>,
 }
 
-/// The alerts the journal holds as still open for `run_id`, by key without
-/// the onset: each `alert_queued` opens its key, and an `alert_cleared`
-/// for the same key and onset closes it. Another view's open alert counts
-/// too, so two views never both send the same state change (bar a race
-/// within one tick).
-fn open_alerts(path: &Path, run_id: Option<&str>) -> HashMap<String, SystemTime> {
-    let mut open: HashMap<String, (u64, SystemTime)> = HashMap::new();
-    for (cleared, key) in message::read_alert_entries(path, run_id) {
-        let Some((base, onset)) = key.rsplit_once('|') else { continue };
-        let Ok(ms) = onset.parse::<u64>() else { continue };
-        if cleared {
-            if open.get(base).is_some_and(|(o, _)| *o == ms) {
-                open.remove(base);
+/// An alert the journal holds as open: its onset, and whether a message
+/// holding it was delivered.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Open {
+    since: SystemTime,
+    delivered: bool,
+}
+
+/// The alerts the journal holds as open for `run_id`, by key without the
+/// onset. Each `alert_queued` opens its key (under a message id); a
+/// `message_delivered` for that id marks it delivered; an `alert_cleared`
+/// for the same key and onset closes it. Entries by other views count too.
+fn open_alerts(path: &Path, run_id: Option<&str>) -> HashMap<String, Open> {
+    let mut open: HashMap<String, (u64, Open)> = HashMap::new();
+    let mut by_id: HashMap<String, Vec<(String, u64)>> = HashMap::new();
+    let split = |key: &str| -> Option<(String, u64)> {
+        let (base, onset) = key.rsplit_once('|')?;
+        Some((base.to_string(), onset.parse().ok()?))
+    };
+    for entry in message::read_alert_entries(path, run_id) {
+        match entry {
+            message::AlertEntry::Queued { id, key } => {
+                let Some((base, ms)) = split(&key) else { continue };
+                let delivered = open.get(&base).is_some_and(|(o, e)| *o == ms && e.delivered);
+                let since = UNIX_EPOCH + Duration::from_millis(ms);
+                open.insert(base.clone(), (ms, Open { since, delivered }));
+                by_id.entry(id).or_default().push((base, ms));
             }
-        } else {
-            open.insert(base.to_string(), (ms, UNIX_EPOCH + Duration::from_millis(ms)));
+            message::AlertEntry::Delivered { id } => {
+                for (base, ms) in by_id.get(&id).into_iter().flatten() {
+                    if let Some((o, e)) = open.get_mut(base) {
+                        if o == ms {
+                            e.delivered = true;
+                        }
+                    }
+                }
+            }
+            message::AlertEntry::Cleared { key } => {
+                let Some((base, ms)) = split(&key) else { continue };
+                if open.get(&base).is_some_and(|(o, _)| *o == ms) {
+                    open.remove(&base);
+                }
+            }
         }
     }
-    open.into_iter().map(|(base, (_, at))| (base, at)).collect()
+    open.into_iter().map(|(base, (_, e))| (base, e)).collect()
+}
+
+/// The wait after the `tries`-th failed delivery: 30 s, 60 s, then 5 min.
+pub fn backoff(tries: u32) -> Duration {
+    match tries {
+        0 | 1 => RETRY_BACKOFF,
+        2 => RETRY_BACKOFF * 2,
+        _ => RETRY_CAP,
+    }
 }
 
 /// The longest alert line, in bytes; a longer one is cut with `…`.
@@ -359,10 +390,13 @@ pub struct Alerts {
     settings: Settings,
     path: PathBuf,
     tracks: HashMap<String, Track>,
-    /// Alerts the journal held as open when this view started (key without
-    /// the onset → onset). Each is kept until this view sees it active
-    /// (then it is already sent) or sees it clear.
-    inherited: HashMap<String, SystemTime>,
+    /// Alerts the journal held as open when this view started. Each is kept
+    /// until this view sees it active (then it takes it over: delivered
+    /// ones are not resent, undelivered ones are) or sees it clear.
+    inherited: HashMap<String, Open>,
+    /// key without onset → the last time this view saw that condition
+    /// clear. An open journal entry older than that is stale: not adopted.
+    cleared_at: HashMap<String, SystemTime>,
     seen: HashMap<String, Seen>,
     inflight: Option<InFlight>,
     /// After a journal write failed: wait before trying again.
@@ -370,6 +404,7 @@ pub struct Alerts {
     sent: usize,
     last: Option<String>,
     note: Option<String>,
+    last_error: Option<String>,
     orchestrator: bool,
     live: bool,
     run_id: Option<String>,
@@ -377,19 +412,22 @@ pub struct Alerts {
 
 impl Alerts {
     /// Start for the run at `path`, reading the alerts its journal holds as
-    /// open so none of them is resent while it lasts.
+    /// open: delivered ones are not resent while they last, undelivered
+    /// ones are sent again.
     pub fn new(settings: Settings, path: &Path, run_id: Option<&str>) -> Alerts {
         Alerts {
             settings,
             path: path.to_path_buf(),
             tracks: HashMap::new(),
             inherited: open_alerts(path, run_id),
+            cleared_at: HashMap::new(),
             seen: HashMap::new(),
             inflight: None,
             hold_until: None,
             sent: 0,
             last: None,
             note: None,
+            last_error: None,
             orchestrator: true,
             live: false,
             run_id: run_id.map(str::to_string),
@@ -405,9 +443,9 @@ impl Alerts {
         self.run_id.as_deref()
     }
 
-    /// Journal that an alerted condition was seen clear, so a later view
-    /// sends its return. Best effort: a failed write only risks one missed
-    /// return alert in a later view.
+    /// Journal that a journaled condition was seen clear, so a later view
+    /// sends its return (and does not resend it if undelivered). Best
+    /// effort: a failed write only risks one missed return alert later.
     fn journal_clear(&self, base: &str, since: SystemTime) {
         let key = format!("{base}|{}", epoch_ms(since));
         let _ = message::journal_alert_cleared(&self.path, self.run_id.as_deref(), &key);
@@ -449,7 +487,7 @@ impl Alerts {
                 .tracks
                 .get(&silent_base)
                 .map(|t| t.since)
-                .or_else(|| self.inherited.get(&silent_base).copied())
+                .or_else(|| self.inherited.get(&silent_base).map(|o| o.since))
                 .is_some_and(|since| real_activity.map_or(true, |a| a < epoch_secs(since)));
             let stopped = s.record_working && matches!(status, "idle" | "done");
             let conditions = [
@@ -474,17 +512,21 @@ impl Alerts {
                 ),
             ];
             for (condition, on) in conditions {
+                let base = base_of(condition);
                 if !on {
+                    self.cleared_at.insert(base, now);
                     continue;
                 }
-                let base = base_of(condition);
                 active.insert(base.clone());
                 let inherited = self.inherited.remove(&base);
                 let track = self.tracks.entry(base).or_insert_with(|| Track {
                     pane: s.pane.clone(),
                     condition,
-                    since: inherited.unwrap_or(now),
-                    alerted: inherited.is_some(),
+                    since: inherited.map_or(now, |o| o.since),
+                    delivered: inherited.is_some_and(|o| o.delivered),
+                    queued: inherited.is_some(),
+                    tries: 0,
+                    next_try: None,
                     short: String::new(),
                     line: String::new(),
                 });
@@ -492,9 +534,10 @@ impl Alerts {
                 track.line = fit_line(line(s, condition, status, track.since, last_activity, quiet));
             }
         }
-        // A condition seen clear ends, and an alerted one is journaled as
+        // A condition seen clear ends, and a journaled one is journaled as
         // cleared: its return is a new state change, for this view and the
-        // next. Panes missing from the listing keep what they had.
+        // next, and an undelivered one is not sent any more. Panes missing
+        // from the listing keep what they had.
         let ended: Vec<String> = self
             .tracks
             .iter()
@@ -503,7 +546,7 @@ impl Alerts {
             .collect();
         for base in ended {
             if let Some(t) = self.tracks.remove(&base) {
-                if t.alerted {
+                if t.queued {
                     self.journal_clear(&base, t.since);
                 }
             }
@@ -512,7 +555,7 @@ impl Alerts {
             .inherited
             .iter()
             .filter(|(base, _)| !base.split('|').next().is_some_and(|p| unread.contains(p)))
-            .map(|(b, s)| (b.clone(), *s))
+            .map(|(b, o)| (b.clone(), o.since))
             .collect();
         for (base, since) in stale {
             self.inherited.remove(&base);
@@ -520,12 +563,16 @@ impl Alerts {
         }
     }
 
-    /// Conditions that have lasted their threshold and were not sent yet.
+    /// Undelivered conditions that have lasted their threshold, are not in
+    /// the message being delivered, and are not backing off.
     fn due(&self, now: SystemTime) -> Vec<String> {
+        let sending: HashSet<&String> =
+            self.inflight.iter().flat_map(|f| f.items.iter().map(|(b, _)| b)).collect();
         let mut due: Vec<(SystemTime, String)> = self
             .tracks
             .iter()
-            .filter(|(_, t)| !t.alerted)
+            .filter(|(base, t)| !t.delivered && !sending.contains(base))
+            .filter(|(_, t)| t.next_try.map_or(true, |at| now >= at))
             .filter(|(_, t)| {
                 let need = match t.condition {
                     Condition::Silent => Duration::ZERO,
@@ -539,46 +586,39 @@ impl Alerts {
         due.into_iter().map(|(_, b)| b).collect()
     }
 
-    /// One step: observe, then return the message to send now, if any —
-    /// a retry that is due, or the due alerts batched into one message
-    /// (as many as fit in one message; the rest go next). The caller
-    /// delivers it (one at a time) and reports through
+    /// Alerts not yet delivered, sent or not.
+    fn undelivered(&self) -> usize {
+        self.tracks.values().filter(|t| t.queued && !t.delivered).count()
+    }
+
+    /// One step: observe, then return the message to send now, if any:
+    /// the due alerts batched into one message (as many as fit; the rest
+    /// go next). Alerts backing off after a failure never hold up others.
+    /// The caller delivers it (one at a time) and reports through
     /// [`Alerts::on_result`].
     pub fn tick(&mut self, doc: &Doc, agents: Option<&Agents>, now: SystemTime) -> Option<Submission> {
         self.observe(doc, agents, now);
-        if let Some(f) = &self.inflight {
-            if f.retry_at.is_some() && f.items.iter().all(|i| !self.tracks.contains_key(&i.base)) {
-                // every alert in the failed message has cleared since
-                self.inflight = None;
-                self.note = None;
-            }
-        }
-        if let Some(f) = &mut self.inflight {
-            return match f.retry_at {
-                Some(at) if now >= at => {
-                    f.retry_at = None;
-                    f.tries += 1;
-                    Some(f.submission.clone())
-                }
-                _ => None,
-            };
-        }
-        if !self.orchestrator || self.hold_until.is_some_and(|t| now < t) {
+        if self.inflight.is_some() || !self.orchestrator || self.hold_until.is_some_and(|t| now < t) {
             return None;
         }
         let mut due = self.due(now);
         if due.is_empty() {
             return None;
         }
-        // Another view may have sent some of these already: adopt them.
+        // Another view may have delivered some of these already: adopt
+        // them, unless this view saw the condition clear after that onset.
         let open = open_alerts(&self.path, self.run_id.as_deref());
-        due.retain(|base| match (open.get(base), self.tracks.get_mut(base)) {
-            (Some(onset), Some(t)) => {
-                t.alerted = true;
-                t.since = *onset;
-                false
+        due.retain(|base| {
+            let fresh = |o: &Open| self.cleared_at.get(base).map_or(true, |c| o.since > *c);
+            match (open.get(base).filter(|o| o.delivered && fresh(o)), self.tracks.get_mut(base)) {
+                (Some(o), Some(t)) => {
+                    t.delivered = true;
+                    t.queued = true;
+                    t.since = o.since;
+                    false
+                }
+                _ => true,
             }
-            _ => true,
         });
         let mut items: Vec<AlertItem> = Vec::new();
         let mut size = 0;
@@ -601,16 +641,15 @@ impl Alerts {
         }
         match message::prepare_alert(&self.path, doc, &items) {
             Ok(submission) => {
-                let mut sent = Vec::new();
+                let mut sending = Vec::new();
                 for base in due.iter().take(items.len()) {
                     if let Some(t) = self.tracks.get_mut(base) {
-                        t.alerted = true;
-                        sent.push(Sent { base: base.clone(), short: t.short.clone(), condition: t.condition, since: t.since });
+                        t.queued = true;
+                        sending.push((base.clone(), t.since));
                     }
                 }
                 self.hold_until = None;
-                self.inflight =
-                    Some(InFlight { submission: submission.clone(), tries: 1, retry_at: None, items: sent });
+                self.inflight = Some(InFlight { items: sending });
                 Some(submission)
             }
             Err(e) => {
@@ -621,27 +660,40 @@ impl Alerts {
         }
     }
 
-    /// The outcome of the delivery [`Alerts::tick`] handed out. A failure
-    /// retries after 30 s, then 60 s; after [`MAX_TRIES`] it is shown.
+    /// The outcome of the delivery [`Alerts::tick`] handed out. Delivered
+    /// alerts are never sent again. Failed ones stay undelivered and retry
+    /// on their own backoff (30 s, 60 s, then every 5 min) while their
+    /// condition lasts, and a restarted view sends them too.
     pub fn on_result(&mut self, result: Result<(), String>, now: SystemTime) {
-        let Some(mut f) = self.inflight.take() else { return };
+        let Some(f) = self.inflight.take() else { return };
+        let mut last = None;
+        for (base, since) in &f.items {
+            // An alert that cleared meanwhile is gone (or a new episode).
+            let Some(t) = self.tracks.get_mut(base).filter(|t| t.since == *since) else { continue };
+            match &result {
+                Ok(()) => {
+                    t.delivered = true;
+                    t.next_try = None;
+                    self.sent += 1;
+                    last = Some(format!("last {} {} {}", hhmm(epoch_secs(t.since)), t.condition.label(), t.short));
+                }
+                Err(_) => {
+                    t.tries += 1;
+                    t.next_try = Some(now + backoff(t.tries));
+                }
+            }
+        }
         match result {
             Ok(()) => {
-                self.sent += f.items.len();
-                if let Some(i) = f.items.last() {
-                    self.last =
-                        Some(format!("last {} {} {}", hhmm(epoch_secs(i.since)), i.condition.label(), i.short));
+                if last.is_some() {
+                    self.last = last;
+                }
+                if self.undelivered() == 0 {
+                    self.last_error = None;
                 }
                 self.note = None;
             }
-            Err(_) if f.tries < MAX_TRIES => {
-                f.retry_at = Some(now + RETRY_BACKOFF * 2u32.pow(f.tries - 1));
-                self.note = Some(format!("alert delivery failed (try {}/{MAX_TRIES}), retrying", f.tries));
-                self.inflight = Some(f);
-            }
-            Err(e) => {
-                self.note = Some(format!("alert delivery failed: {}", clean(&e)));
-            }
+            Err(e) => self.last_error = Some(clean(&e)),
         }
     }
 
@@ -654,7 +706,11 @@ impl Alerts {
         if !self.live {
             parts.push("paused: no live Herdr state".into());
         }
-        if let Some(note) = &self.note {
+        let undelivered = self.undelivered();
+        if undelivered > 0 {
+            let err = self.last_error.as_deref().unwrap_or("delivery pending");
+            parts.push(format!("alerts: {undelivered} undelivered ({err})"));
+        } else if let Some(note) = &self.note {
             parts.push(note.clone());
         } else if let Some(last) = &self.last {
             parts.push(last.clone());
@@ -673,8 +729,8 @@ fn line(s: &Subject, c: Condition, status: &str, since: SystemTime, activity: i6
             "{head} stopped without a result{on} — record working, Herdr {status} since {at}Z."
         ),
         Condition::Silent => format!(
-            "{head} silent{on} — record working, no activity for {}m (since {}Z).",
-            quiet / 60,
+            "{head} silent{on} — record working, no activity for {} (since {}Z).",
+            if quiet < 60 { format!("{quiet}s") } else { format!("{}m", quiet / 60) },
             hhmm(activity)
         ),
         Condition::Waiting => format!("{head} waiting for input{on} — Herdr blocked since {at}Z."),

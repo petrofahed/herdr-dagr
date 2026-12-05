@@ -693,24 +693,36 @@ pub(crate) fn deliver_alert_with(
     result
 }
 
-/// This run's alert lines in journal order: `(false, key)` for each
-/// `alert_queued`, `(true, key)` for each `alert_cleared`. Lines that are
-/// not alerts, belong to another run, or do not parse are skipped.
-pub fn read_alert_entries(run_path: &Path, run_id: Option<&str>) -> Vec<(bool, String)> {
+/// One alert-related journal line, as [`read_alert_entries`] returns it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AlertEntry {
+    /// `alert_queued`: the alert `key` went into message `id`.
+    Queued { id: String, key: String },
+    /// `message_delivered` for message `id` (any message; alert ids map
+    /// back to their keys).
+    Delivered { id: String },
+    /// `alert_cleared`: the condition `key` was seen clear.
+    Cleared { key: String },
+}
+
+/// This run's alert lines and delivery receipts, in journal order. Lines
+/// of other kinds or other runs, and lines that do not parse, are skipped.
+pub fn read_alert_entries(run_path: &Path, run_id: Option<&str>) -> Vec<AlertEntry> {
     let Ok(file) = std::fs::File::open(journal_path(run_path)) else { return Vec::new() };
     std::io::BufReader::new(file)
         .lines()
         .map_while(Result::ok)
-        .filter(|line| line.contains("\"alert_"))
+        .filter(|line| line.contains("\"alert_") || line.contains("\"message_delivered\""))
         .filter_map(|line| serde_json::from_str::<serde_json::Value>(&line).ok())
         .filter(|v| v.get("run").and_then(|r| r.as_str()) == run_id)
         .filter_map(|v| {
-            let cleared = match v.get("type").and_then(|t| t.as_str()) {
-                Some("alert_queued") => false,
-                Some("alert_cleared") => true,
-                _ => return None,
-            };
-            Some((cleared, v.get("key")?.as_str()?.to_string()))
+            let text = |k: &str| v.get(k).and_then(|x| x.as_str()).map(str::to_string);
+            match v.get("type").and_then(|t| t.as_str())? {
+                "alert_queued" => Some(AlertEntry::Queued { id: text("id")?, key: text("key")? }),
+                "message_delivered" => Some(AlertEntry::Delivered { id: text("id")? }),
+                "alert_cleared" => Some(AlertEntry::Cleared { key: text("key")? }),
+                _ => None,
+            }
         })
         .collect()
 }
