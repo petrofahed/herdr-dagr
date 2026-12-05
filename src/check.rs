@@ -164,12 +164,14 @@ pub fn check(doc: &Doc) -> Report {
     }
     // Display text: like titles it is escaped at the display boundary, but
     // control and bidi characters would show as escapes, so W103 names them.
-    // `purpose` may hold a line break (it is one or two lines).
+    // `purpose` may hold a line break, `\n` or `\r\n` (it is one or two lines);
+    // a lone `\r` is still flagged.
     macro_rules! prose {
         ($val:expr, $path:expr, $allow_newline:expr) => {{
             let path: String = $path.to_string();
             let text = string_field!($val, &path);
             if text.is_some_and(|s: &str| {
+                let s = if $allow_newline { s.replace("\r\n", "\n") } else { s.to_string() };
                 s.chars()
                     .any(|c| crate::style::terminal_active(c) && !($allow_newline && c == '\n'))
             }) {
@@ -204,7 +206,9 @@ pub fn check(doc: &Doc) -> Report {
             }
             ts!(&r.started_at, "run.started_at");
             if let Some(purpose) = prose!(r.purpose.as_ref(), "run.purpose", true) {
-                // line breaks separate lines; they do not count as characters
+                // line breaks (`\n` or `\r\n`) separate lines; they do not
+                // count as characters
+                let purpose = purpose.replace("\r\n", "\n");
                 let text = purpose.trim_end_matches('\n');
                 let lines = text.split('\n').count();
                 let chars = text.chars().filter(|c| *c != '\n').count();

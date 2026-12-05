@@ -213,6 +213,8 @@ session working on the run:
 Every member needs a `role`. `task` must name a task in this run, and two
 members never share a `pane`; leave `pane` out for a session without one.
 Update `doing` when the work changes. Keep all these fields plain strings.
+The full run is
+[`examples/09-purpose-phases-and-team.json`](examples/09-purpose-phases-and-team.json).
 
 ### Open a task and start its first attempt
 

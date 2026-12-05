@@ -271,7 +271,8 @@ Top level: `dagr` (int, `1|2|3`; producers should write `3`) ·
 `generated_at` (staleness anchor) · `projects[]` · `tasks[]*` · `events[]` ·
 `team[]` · `actions` (opaque v1/v2 compatibility data, §10).
 `run.purpose` says what the run is for in one or two plain lines (a line
-break separates them; at most 280 characters).
+break, `\n` or `\r\n`, separates them; at most 280 characters, not
+counting line breaks).
 All timestamps ISO-8601. Unknown fields are ignored (forward compat).
 `*` = required.
 
@@ -354,9 +355,10 @@ a `description`, a team member field) is not a string · E195 team `pane` is
 blank or terminal-unsafe.
 
 Warnings (exit 0, or 1 with `--strict`): W100 no `generated_at` · W101
-`run.purpose` over two lines or 280 characters · W102 two team members share
-a `pane` · W103 control or bidi characters in descriptive text (shown
-escaped, like titles; `run.purpose` may contain a line break) · W201
+`run.purpose` over two lines or 280 characters (line breaks not counted) ·
+W102 two team members share a `pane` · W103 control or bidi characters in
+descriptive text (shown escaped, like titles; `run.purpose` may contain `\n`
+or `\r\n` line breaks) · W201
 outcome without evidence tier · W202 gate whose resolved fan-in set
 (`inputs`, defaulting to `deps`) is empty · W203 settled attempt without
 timestamps · W204 working attempt without locator · W205 blocked without

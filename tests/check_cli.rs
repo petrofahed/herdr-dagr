@@ -1204,6 +1204,22 @@ fn an_overlong_purpose_is_w101() {
 }
 
 #[test]
+fn a_windows_line_break_in_the_purpose_is_a_line_break() {
+    let mut d = described();
+    d["run"]["purpose"] = serde_json::json!(format!("{}\r\n{}\r\n", "a".repeat(140), "b".repeat(140)));
+    let (_, findings) = run_check(&d.to_string());
+    assert!(findings.is_empty(), "two CRLF lines of 280 characters: {findings:?}");
+
+    d["run"]["purpose"] = serde_json::json!("one\r\ntwo\r\nthree");
+    let (_, findings) = run_check(&d.to_string());
+    assert_eq!(codes(&findings), ["W101"], "three CRLF lines: {findings:?}");
+
+    d["run"]["purpose"] = serde_json::json!("one\rtwo");
+    let (_, findings) = run_check(&d.to_string());
+    assert_eq!(codes(&findings), ["W103"], "a lone carriage return is still flagged: {findings:?}");
+}
+
+#[test]
 fn a_shared_team_pane_is_w102() {
     let mut d = described();
     d["team"][2]["pane"] = serde_json::json!("w2:p1");

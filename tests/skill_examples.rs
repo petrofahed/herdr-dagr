@@ -42,7 +42,7 @@ fn assert_dir_strict_clean(rel_dir: &str, floor: usize) {
 
 #[test]
 fn every_skill_example_is_strict_clean() {
-    assert_dir_strict_clean("skills/dagr-producer/examples", 8);
+    assert_dir_strict_clean("skills/dagr-producer/examples", 10);
 }
 
 /// `dagr --skill` is how an agent onboards itself from inside the pane, so
