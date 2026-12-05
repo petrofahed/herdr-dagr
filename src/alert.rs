@@ -787,7 +787,9 @@ mod tests {
         // A journaled alert whose condition is clear at the restart is
         // forgotten: the next episode is new.
         let mut third = engine(&path, quick());
-        assert!(drive(&mut third, &d, &[(2000, Some(WORKERS_WORKING))]).is_empty());
+        // (blocked, not working: a first sight of "working" this late would
+        // be silent from the record's 22:05 output)
+        assert!(drive(&mut third, &d, &[(2000, Some(&[("w1:p2", "blocked")][..]))]).is_empty());
         assert_eq!(drive(&mut third, &d, &[(2001, Some(WRITER_DONE)), (2061, Some(WRITER_DONE))]).len(), 1);
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
