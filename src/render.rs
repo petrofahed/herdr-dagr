@@ -6,7 +6,7 @@
 //! of (state, width, presentation mode).
 
 use crate::contract::{Attempt, Doc, Task};
-use crate::model::{parse_min, GateJoin, Row, Scene, Seg};
+use crate::model::{parse_min, GateJoin, PhaseState, PhaseSummary, Row, Scene, Seg};
 use crate::style::{self, paint, trunc, Line, Style};
 use unicode_width::UnicodeWidthStr;
 
@@ -1713,6 +1713,131 @@ pub struct Frame {
     pub hits: Vec<Hit>,
 }
 
+/// What the summary band's phase part draws at a given height.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PhaseRows {
+    /// One line per phase: `N. STATE  title — description`.
+    Lines,
+    /// All phases on one line: `phases 1 COMPLETE · 2 CURRENT · …`.
+    Compact,
+    Hidden,
+}
+
+/// The band's height ladder: how many purpose lines and which phase form
+/// fit in `budget` rows. Descriptive text goes first, then the band, and
+/// the graph keeps its rows: all purpose lines + phase lines → one purpose
+/// line + phase lines → phase lines → one purpose line + compact phases →
+/// compact phases → nothing. (Phase descriptions sit inline, so they cost
+/// columns, not rows; the width ladder in `phase_line` drops them first.)
+pub(crate) fn band_plan(purpose: usize, phases: usize, budget: usize) -> (usize, PhaseRows) {
+    let lines = if phases > 0 { PhaseRows::Lines } else { PhaseRows::Hidden };
+    let mut options = vec![(purpose, lines), (purpose.min(1), lines), (0, lines)];
+    if phases > 0 {
+        options.push((purpose.min(1), PhaseRows::Compact));
+        options.push((0, PhaseRows::Compact));
+    }
+    options
+        .into_iter()
+        .find(|&(p, form)| {
+            let rows = match form {
+                PhaseRows::Lines => phases,
+                PhaseRows::Compact => 1,
+                PhaseRows::Hidden => 0,
+            };
+            p + rows <= budget
+        })
+        .unwrap_or((0, PhaseRows::Hidden))
+}
+
+fn phase_color(p: &PhaseSummary) -> u8 {
+    match p.state {
+        PhaseState::Complete => style::DONE,
+        PhaseState::Retired | PhaseState::Empty => style::MUTED,
+        PhaseState::Waiting => style::QUEUED,
+        // An alarm inside the phase keeps its own colour (a blocked phase
+        // reads red); otherwise CURRENT is the working hue.
+        PhaseState::Current if p.hot => style::state_color(p.signal),
+        PhaseState::Current => style::WORKING,
+    }
+}
+
+fn phase_label_style(p: &PhaseSummary) -> Style {
+    if p.state == PhaseState::Current {
+        Style::bold(phase_color(p))
+    } else {
+        Style::dim(phase_color(p))
+    }
+}
+
+/// One phase on one row. Width ladder: number, state and title first; a
+/// WAITING phase then names its prerequisites (`after 1, 2`); the
+/// description comes last and is dropped when fewer than a few cells remain.
+/// Nothing is written into the terminal's final cell.
+fn phase_line(p: &PhaseSummary, number_w: usize, w: usize) -> String {
+    let limit = w.saturating_sub(1);
+    let mut l = Line::new(w);
+    let head = [
+        Seg(format!("{:>number_w$}. ", p.number), Style::dim(style::MUTED)),
+        Seg(format!("{:<8}  ", p.state.label()), phase_label_style(p)),
+        Seg(p.title.clone(), Style::fg(style::TEXT)),
+    ];
+    let mut x = seg_put(&mut l, 1, &head, limit);
+    if p.state == PhaseState::Waiting && !p.after.is_empty() {
+        let after = p.after.iter().map(usize::to_string).collect::<Vec<_>>().join(", ");
+        x = seg_put(&mut l, x, &[Seg(format!(" · after {after}"), Style::dim(style::ACCENT))], limit);
+    }
+    if let Some(d) = &p.description {
+        if x + 3 + 4 <= limit {
+            seg_put(
+                &mut l,
+                x,
+                &[Seg(" — ".into(), Style::dim(style::MUTED)), Seg(d.clone(), Style::dim(style::MUTED))],
+                limit,
+            );
+        }
+    }
+    l.render(None, false)
+}
+
+/// Every phase on one row, for panes too short for one line per phase.
+fn phase_compact(phases: &[PhaseSummary], w: usize) -> String {
+    let limit = w.saturating_sub(1);
+    let mut l = Line::new(w);
+    let mut segs = vec![Seg("phases ".into(), Style::dim(style::MUTED))];
+    for (i, p) in phases.iter().enumerate() {
+        if i > 0 {
+            segs.push(Seg(" · ".into(), Style::dim(style::MUTED)));
+        }
+        segs.push(Seg(format!("{} {}", p.number, p.state.label()), phase_label_style(p)));
+    }
+    seg_put(&mut l, 1, &segs, limit);
+    l.render(None, false)
+}
+
+/// The summary band under the run title: `run.purpose` and the phases,
+/// bounded by `scene.band_rows`. Empty for records without the
+/// descriptive fields, so their frames are unchanged.
+fn summary_band(scene: &Scene, w: usize) -> Vec<String> {
+    let budget = scene.band_rows.unwrap_or(usize::MAX);
+    let (purpose_n, form) = band_plan(scene.purpose.len(), scene.phase_summary.len(), budget);
+    let limit = w.saturating_sub(1);
+    let mut out = Vec::new();
+    for text in scene.purpose.iter().take(purpose_n) {
+        let mut l = Line::new(w);
+        l.put(1, &trunc(text, limit.saturating_sub(1)), Style::fg(style::TEXT));
+        out.push(l.render(None, false));
+    }
+    match form {
+        PhaseRows::Lines => {
+            let number_w = scene.phase_summary.len().to_string().len();
+            out.extend(scene.phase_summary.iter().map(|p| phase_line(p, number_w, w)));
+        }
+        PhaseRows::Compact => out.push(phase_compact(&scene.phase_summary, w)),
+        PhaseRows::Hidden => {}
+    }
+    out
+}
+
 pub fn compose(input: &FrameInput, w: usize) -> Frame {
     compose_with_inspector(input, w, InspectorMode::Full)
 }
@@ -1759,6 +1884,9 @@ pub fn compose_with_inspector(input: &FrameInput, w: usize, inspector: Inspector
         l.put(1, &format!("⚠ {b}"), Style::bold(style::BLOCKED));
         out.push(l.render(None, false));
     }
+    // summary band: purpose + phases, before the graph's first row so
+    // hits and the selection line stay relative to the rows below
+    out.extend(summary_band(scene, w));
     out.push(String::new()); // spacer
 
     let sel = input.selected;
@@ -1984,6 +2112,7 @@ pub fn help_lines() -> Vec<String> {
         ("/", "find a row by id, title, or agent · n/N cycle the matches"),
         ("y", "copy the selected row id to the clipboard"),
         ("r", "reload the run file now"),
+        ("p", "hide or show the run purpose and phase band under the title"),
         ("mouse", "click selects · click inspector opens details · wheel moves/scrolls detail"),
         ("drag", "select text · copied to the clipboard when you let go"),
         ("?", "toggle this help"),
@@ -2691,5 +2820,147 @@ mod tests {
             assert!(fold_pos < row_pos, "w={w}: the chip hit must win click resolution");
             assert_eq!(f.hits[fold_pos].line, f.hits[row_pos].line, "w={w}: same line");
         }
+    }
+
+    fn band_doc(purpose: Option<&str>) -> Doc {
+        let mut doc = serde_json::json!({
+            "dagr": 3,
+            "run": {"id": "band", "title": "Band run"},
+            "projects": [
+                {"id": "API", "title": "Phase 1: API",
+                 "description": "We store saved searches and serve them to the app."},
+                {"id": "UI", "title": "Phase 2: UI",
+                 "description": "We show saved searches in the sidebar."},
+                {"id": "OLD", "title": "Phase 3: old plan"}
+            ],
+            "tasks": [
+                {"id": "A1", "title": "store", "kind": "impl", "owner": "dev",
+                 "project": "API", "state": "working", "deps": [], "attempts": []},
+                {"id": "U1", "title": "sidebar", "kind": "impl", "owner": "dev",
+                 "project": "UI", "state": "queued", "deps": ["A1"], "attempts": []},
+                {"id": "O1", "title": "dropped", "kind": "impl", "owner": "dev",
+                 "project": "OLD", "state": "canceled", "deps": [], "attempts": []}
+            ]
+        });
+        if let Some(p) = purpose {
+            doc["run"]["purpose"] = serde_json::json!(p);
+        }
+        serde_json::from_value(doc).unwrap()
+    }
+
+    fn band_lines(doc: &Doc, w: usize, band_rows: Option<usize>) -> Vec<String> {
+        let mut scene = model::build(doc, None, None, None, &model::ViewOpts::default());
+        scene.band_rows = band_rows;
+        compose(
+            &FrameInput {
+                doc,
+                scene: &scene,
+                selected: None,
+                banner: None,
+                flash: None,
+                stale_min: None,
+                watching: false,
+                herdr: None,
+                prompt: None,
+                messages: &[],
+            },
+            w,
+        )
+        .lines
+    }
+
+    fn plain_lines(lines: &[String]) -> Vec<String> {
+        lines.iter().map(|l| crate::select::plain(l).trim_end().to_string()).collect()
+    }
+
+    #[test]
+    fn band_draws_purpose_lines_and_one_line_per_phase_under_the_title() {
+        let one = plain_lines(&band_lines(&band_doc(Some("Ship saved searches.")), 120, None));
+        assert!(one[0].contains("Band run"));
+        assert_eq!(one[1], " Ship saved searches.");
+        assert_eq!(
+            one[2],
+            " 1. CURRENT   Phase 1: API — We store saved searches and serve them to the app."
+        );
+        assert_eq!(
+            one[3],
+            " 2. WAITING   Phase 2: UI · after 1 — We show saved searches in the sidebar."
+        );
+        assert_eq!(one[4], " 3. RETIRED   Phase 3: old plan");
+        assert_eq!(one[5], "", "the spacer still separates the band from the graph");
+
+        let two = plain_lines(&band_lines(
+            &band_doc(Some("Ship saved searches.\r\nAPI first, then the UI.")),
+            120,
+            None,
+        ));
+        assert_eq!(two[1], " Ship saved searches.");
+        assert_eq!(two[2], " API first, then the UI.", "CRLF splits without a stray \\r");
+        assert!(two[3].starts_with(" 1. CURRENT"));
+        assert!(two.iter().all(|l| !l.contains("\\r")));
+
+        let hostile = plain_lines(&band_lines(&band_doc(Some("a\u{1b}[31mb")), 120, None));
+        assert_eq!(hostile[1], " a\\x1b[31mb", "purpose is escaped like titles");
+    }
+
+    #[test]
+    fn band_truncates_to_width_and_never_writes_the_last_cell() {
+        let doc = band_doc(Some(&"long purpose words ".repeat(20)));
+        for w in [20usize, 28, 40, 72, 96] {
+            let lines = plain_lines(&band_lines(&doc, w, None));
+            for (i, line) in lines[1..5].iter().enumerate() {
+                assert!(
+                    line.width() <= w - 1,
+                    "w={w} band line {i} overruns: {line:?} ({} cells)",
+                    line.width()
+                );
+            }
+            assert!(lines[1].ends_with('…'), "w={w}: long purpose is cut with an ellipsis");
+        }
+        let narrow = plain_lines(&band_lines(&doc, 28, None));
+        assert!(narrow[2].starts_with(" 1. CURRENT   Phase 1"), "{:?}", narrow[2]);
+        assert!(!narrow[2].contains('—'), "the description goes before the title is cut");
+    }
+
+    #[test]
+    fn band_height_ladder_drops_descriptive_text_then_the_band() {
+        use PhaseRows::*;
+        assert_eq!(band_plan(2, 3, usize::MAX), (2, Lines));
+        assert_eq!(band_plan(2, 3, 5), (2, Lines));
+        assert_eq!(band_plan(2, 3, 4), (1, Lines));
+        assert_eq!(band_plan(2, 3, 3), (0, Lines));
+        assert_eq!(band_plan(2, 3, 2), (1, Compact));
+        assert_eq!(band_plan(2, 3, 1), (0, Compact));
+        assert_eq!(band_plan(2, 3, 0), (0, Hidden));
+        assert_eq!(band_plan(2, 0, 1), (1, Hidden), "purpose alone, no phases");
+        assert_eq!(band_plan(0, 0, 9), (0, Hidden));
+
+        let doc = band_doc(Some("Why.\nHow."));
+        let compact = plain_lines(&band_lines(&doc, 120, Some(2)));
+        assert_eq!(compact[1], " Why.");
+        assert_eq!(compact[2], " phases 1 CURRENT · 2 WAITING · 3 RETIRED");
+        assert_eq!(compact[3], "");
+        let none = plain_lines(&band_lines(&doc, 120, Some(0)));
+        assert_eq!(none[1], "", "a zero budget draws no band at all");
+    }
+
+    #[test]
+    fn records_without_purpose_or_descriptions_render_exactly_as_before() {
+        // projects but no descriptive fields: the band must not appear
+        let mut doc = band_doc(None);
+        for p in &mut doc.projects {
+            p.description = None;
+        }
+        for w in [40usize, 72, 120, 160] {
+            let unbounded = band_lines(&doc, w, None);
+            let no_band = band_lines(&doc, w, Some(0));
+            assert_eq!(unbounded, no_band, "w={w}");
+            assert_eq!(crate::select::plain(&unbounded[1]).trim_end(), "", "w={w}: spacer follows the title");
+        }
+        let sample = sample();
+        assert_eq!(band_lines(&sample, 120, None), band_lines(&sample, 120, Some(0)));
+        // positive control: one description opts the same record in
+        doc.projects[0].description = Some(serde_json::json!("Now described."));
+        assert_ne!(band_lines(&doc, 120, None), band_lines(&doc, 120, Some(0)));
     }
 }

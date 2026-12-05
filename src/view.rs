@@ -212,6 +212,8 @@ struct App {
     /// Previous plain click, for double-click zoom: when, and which
     /// frame line it landed on.
     last_click: Option<(std::time::Instant, usize)>,
+    /// `p` hides the summary band (run purpose and phases) for this session.
+    band_hidden: bool,
 }
 
 impl App {
@@ -1009,6 +1011,7 @@ fn interactive(args: &ViewArgs) -> Result<(), String> {
         search: None,
         search_matches: 0,
         last_click: None,
+        band_hidden: false,
     };
     app.update_watch();
     app.auto_select();
@@ -1172,6 +1175,11 @@ fn event_loop(app: &mut App, stdout: &mut std::io::Stdout) -> Result<(), String>
                         }
                         Char('?') => app.help = !app.help,
                         Char('m') => app.start_message(),
+                        Char('p') => {
+                            app.band_hidden = !app.band_hidden;
+                            let word = if app.band_hidden { "hidden" } else { "shown" };
+                            app.flash = Some((format!("phase band {word}"), 6));
+                        }
                         _ => {}
                     }
                 }
@@ -1532,6 +1540,21 @@ fn screen_frame(
     screen_frame_mode(frame, visible, width, scroll, false, 0)
 }
 
+/// Rows the summary band may take on a pane with `visible` rows: at most a
+/// third of the pane, and never rows the graph needs. Compact mode keeps
+/// the title, spacer, `MIN_GRAPH_ROWS` graph rows, the four-row inspector
+/// and the key footer. Focus mode keeps the title, spacer, the six-row
+/// causal lens, its five-row minimum detail, the rule and the key footer;
+/// when they do not fit, the band goes before the lens loses a row.
+fn band_budget(visible: usize, details_open: bool) -> usize {
+    let reserved = if details_open {
+        2 + 6 + 5 + 2
+    } else {
+        2 + MIN_GRAPH_ROWS + 4 + 1
+    };
+    (visible / 3).min(visible.saturating_sub(reserved))
+}
+
 fn screen_frame_mode(
     frame: &render::Frame,
     visible: usize,
@@ -1658,13 +1681,18 @@ fn draw(app: &mut App, stdout: &mut std::io::Stdout) -> Result<(), String> {
         }
     } else {
         let hints = app.hints();
-        let scene = model::build(
+        let mut scene = model::build(
             &app.loaded.doc,
             app.selected.as_deref(),
             hints.as_ref(),
             app.loaded.chip.as_deref(),
             &app.view_opts(),
         );
+        scene.band_rows = Some(if app.band_hidden {
+            0
+        } else {
+            band_budget(h.saturating_sub(1), app.details_open)
+        });
         render::compose_with_inspector(
             &render::FrameInput {
                 doc: &app.loaded.doc,
@@ -1816,6 +1844,7 @@ mod tests {
             search: None,
             search_matches: 0,
             last_click: None,
+            band_hidden: false,
         }
     }
 
@@ -2209,5 +2238,113 @@ mod tests {
             assert!(plain.iter().any(|row| row.contains(line)), "missing prompt {line:?}");
         }
         assert!(plain.last().is_some_and(|line| line.contains("j/k")));
+    }
+
+    fn banded_doc() -> Doc {
+        let tasks = (0..40)
+            .map(|i| {
+                serde_json::json!({
+                    "id": format!("T{i:02}"),
+                    "title": format!("task {i:02}"),
+                    "kind": "impl",
+                    "owner": "developer",
+                    "project": format!("P{}", i / 10 + 1),
+                    "state": "queued",
+                    "deps": if i == 0 { Vec::new() } else { vec![format!("T{:02}", i - 1)] },
+                    "attempts": []
+                })
+            })
+            .collect::<Vec<_>>();
+        let projects = (1..=4)
+            .map(|n| {
+                serde_json::json!({"id": format!("P{n}"), "title": format!("Phase {n}"),
+                                   "description": format!("What phase {n} does.")})
+            })
+            .collect::<Vec<_>>();
+        serde_json::from_value(serde_json::json!({
+            "dagr": 3,
+            "run": {"id": "banded", "title": "Banded",
+                    "purpose": "Why the run exists.\nHow it gets there."},
+            "projects": projects,
+            "tasks": tasks
+        }))
+        .unwrap()
+    }
+
+    fn banded_frame(doc: &Doc, selected: &str, band_rows: usize, mode: render::InspectorMode) -> render::Frame {
+        let mut scene = model::build(doc, Some(selected), None, None, &model::ViewOpts::default());
+        scene.band_rows = Some(band_rows);
+        render::compose_with_inspector(
+            &render::FrameInput {
+                doc,
+                scene: &scene,
+                selected: Some(selected),
+                banner: None,
+                flash: None,
+                stale_min: None,
+                watching: false,
+                herdr: None,
+                prompt: None,
+                messages: &[],
+            },
+            72,
+            mode,
+        )
+    }
+
+    /// Rows between the title and the spacer: the drawn band.
+    fn band_len(frame: &render::Frame) -> usize {
+        frame
+            .lines
+            .iter()
+            .position(|line| select::plain(line).trim().is_empty())
+            .expect("spacer")
+            - 1
+    }
+
+    #[test]
+    fn short_panes_drop_the_band_before_the_graph() {
+        assert_eq!(band_budget(10, false), 0, "title + 3 graph rows + inspector + footer");
+        assert_eq!(band_budget(12, false), 2);
+        assert_eq!(band_budget(30, false), 10, "a third of the pane");
+        assert_eq!(band_budget(15, true), 0, "focus keeps its lens first");
+        assert_eq!(band_budget(20, true), 5);
+
+        let doc = banded_doc();
+        let full = banded_frame(&doc, "T00", usize::MAX, render::InspectorMode::Compact);
+        assert_eq!(band_len(&full), 6, "two purpose lines + four phases");
+
+        for visible in 6..=40 {
+            let budget = band_budget(visible, false);
+            let frame = banded_frame(&doc, "T00", budget, render::InspectorMode::Compact);
+            let band = band_len(&frame);
+            assert!(band <= visible / 3, "visible={visible}: band {band} over a third");
+            let screen = screen_frame_mode(&frame, visible, 72, 0, false, 0);
+            if visible >= 10 {
+                assert!(
+                    screen.graph_rows >= 2 + band + MIN_GRAPH_ROWS,
+                    "visible={visible}: band {band} took graph rows ({})",
+                    screen.graph_rows
+                );
+                let plain = screen.lines.iter().map(|l| select::plain(l)).collect::<Vec<_>>();
+                assert!(plain.iter().any(|l| l.contains("T00")), "visible={visible}: selection on screen");
+            } else {
+                assert_eq!(band, 0, "visible={visible}: no room, no band");
+            }
+        }
+        let twelve = banded_frame(&doc, "T00", band_budget(12, false), render::InspectorMode::Compact);
+        let plain = twelve.lines.iter().map(|l| select::plain(l)).collect::<Vec<_>>();
+        assert_eq!(plain[1].trim_end(), " Why the run exists.");
+        assert!(plain[2].starts_with(" phases 1 CURRENT · 2 WAITING"), "{:?}", plain[2]);
+
+        for visible in 15..=40 {
+            let budget = band_budget(visible, true);
+            let frame = banded_frame(&doc, "T15", budget, render::InspectorMode::Focus);
+            let screen = screen_frame_mode(&frame, visible, 72, 0, true, 0);
+            assert_eq!(
+                screen.graph_rows, frame.graph_end,
+                "visible={visible}: title, band and the six-row lens all fit"
+            );
+        }
     }
 }

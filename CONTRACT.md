@@ -324,7 +324,12 @@ The descriptive fields (`run.purpose`, `projects[].description`,
 `tasks[].description`, `team`) are display text, never executed. They were
 in use before the contract named them, so a wrong JSON type in them is a
 specific finding (E190/E191/E194) rather than an E001 that loses the whole
-document. `null` reads as absent.
+document. `null` reads as absent. When a run has `run.purpose` or a
+top-level project `description`, `dagr view` draws a summary band under the
+title: the purpose (two lines at most) and one line per top-level project,
+numbered in record order, with a state derived from its tasks (COMPLETE,
+RETIRED, CURRENT, WAITING, EMPTY) and its description. Runs without these
+fields render as before.
 
 **v1/v2 migration:** none required for reading. Write `"dagr": 3` for new
 documents. Add `run.orchestrator` to enable messages, and omit legacy

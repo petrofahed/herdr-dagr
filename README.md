@@ -188,6 +188,18 @@ Footer anchors depend only on pane width. A longer duration consumes rail to
 the left without moving `m`, a longer model consumes rail to the right without
 moving its column, and one final rail cell keeps `╯` visibly connected. At
 very narrow widths optional timing disappears before identity or geometry.
+
+A run that carries `run.purpose` or top-level project descriptions gets a
+summary band under the title: the purpose in one or two lines, then one line
+per phase (top-level project) such as `2. WAITING   Phase 2: UI · after 1 —
+We show saved searches in the sidebar.` The state comes from the same tally
+as the project row: COMPLETE (all done, or done and canceled), RETIRED (all
+canceled), CURRENT (something moving, needing attention, or ready), WAITING
+(nothing can start until a prerequisite phase or dependency finishes), EMPTY
+(no tasks). The band takes at most a third of the pane; on a short pane the
+purpose goes first, then the phases fold into one line, then the band goes,
+before the graph loses a row. `p` hides or shows it.
+
 Press `d` for a focus-plus-context view of the selected node's
 direct inputs and outputs; the complete detail body scrolls independently below
 it. Press `d` or `esc` to return to the exact graph position.
@@ -217,7 +229,8 @@ The basics: `j/k` move (`g/G` jump to the ends, `ctrl-d/u` half-page),
 `tab` cycles the attention queue, `enter` focuses the selected
 attempt's herdr pane, `d` opens its causal neighborhood and full scrollable
 detail card, `m` opens the orchestrator message composer,
-`r` reloads, `?` opens help, and `q` quits. In the composer, `tab` cycles
+`r` reloads, `p` hides or shows the purpose and phase band, `?` opens help,
+and `q` quits. In the composer, `tab` cycles
 Use judgment / Get guidance / Snooze, `ctrl-t` changes authority, and all
 text remains editable. An adjacent `actions.json` can replace or add a few
 prompt starters without code or onboarding. Model, reasoning, and multi-agent
