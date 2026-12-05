@@ -41,6 +41,13 @@ jobs:
           }
           if ($failed) { exit 1 }
       - run: cargo build --release --locked
+      - name: Keep the Windows build for manual checks
+        uses: actions/upload-artifact@v7
+        with:
+          name: dagr-windows-${{ github.sha }}
+          path: target/release/dagr.exe
+          if-no-files-found: error
+          retention-days: 14
       - name: Install the exact release asset without Cargo
         shell: powershell
         run: |
