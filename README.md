@@ -240,7 +240,7 @@ field: a phase under its title, a member's work under the work text, `Goal:`
 text under itself, a task's title under the title. This covers the run
 title and meta line, the banner, the purpose and phase lines, the team
 heading (with the alert status), every member line and its `⚠` flag, task
-rows and the inspector. In the cockpit below 96 columns a task row that does
+rows, attention-queue labels and the inspector. In the cockpit below 96 columns a task row that does
 not fit on one line stacks: id and title first, then its notes (`⇠ …`,
 `✓ …`), then `state · agent · model`, the tree rails carried down beside it.
 At full width a row keeps its columns and wraps a long title, note, model or

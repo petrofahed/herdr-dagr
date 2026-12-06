@@ -2400,6 +2400,12 @@ mod tests {
         assert_eq!(viewport_start(32, 23, Some(3), 0), 0);
         assert_eq!(viewport_start(10, 23, Some(3), 0), 0);
         assert_eq!(viewport_start(32, 23, Some(30), 0), 8);
+        // a wrapped selection keeps every line on screen, its first line
+        // winning when the block is taller than the viewport
+        assert_eq!(viewport_start_span(40, 10, Some((8, 12)), 0), 2);
+        assert_eq!(viewport_start_span(40, 10, Some((8, 12)), 5), 5);
+        assert_eq!(viewport_start_span(40, 10, Some((8, 12)), 9), 8);
+        assert_eq!(viewport_start_span(40, 3, Some((8, 12)), 0), 8);
     }
 
     #[test]
