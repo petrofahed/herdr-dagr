@@ -2,6 +2,7 @@
 name = "dagr"
 version = "0.4.2"
 edition = "2021"
+rust-version = "1.89"
 description = "Your agent swarm as a live DAG: herdr plugin with check/view/stats over a typed run-state contract."
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/petrofahed/herdr-dagr"
