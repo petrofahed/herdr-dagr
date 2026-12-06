@@ -1555,18 +1555,33 @@ fn wait_for_input(app: &mut App, stdout: &mut std::io::Stdout) -> Result<bool, S
 /// Viewport start inside one independently scrollable region. The caller
 /// passes the graph's length, not the length of the entire composed frame:
 /// detail and footer rows are docks, not scrollback.
+#[cfg(test)]
 fn viewport_start(
     frame_len: usize,
     visible: usize,
     sel_line: Option<usize>,
     scroll: usize,
 ) -> usize {
+    viewport_start_span(frame_len, visible, sel_line.map(|s| (s, s + 1)), scroll)
+}
+
+/// [`viewport_start`] for a selection that spans `[first, end)` lines (a
+/// wrapped row): its last line is brought on screen, then its first, so a
+/// block taller than the viewport shows its start.
+fn viewport_start_span(
+    frame_len: usize,
+    visible: usize,
+    sel: Option<(usize, usize)>,
+    scroll: usize,
+) -> usize {
     let mut s = scroll;
-    if let (Some(sel), true) = (sel_line, visible > 0) {
-        if sel < s {
-            s = sel;
-        } else if sel >= s + visible {
-            s = sel + 1 - visible;
+    if let (Some((first, end)), true) = (sel, visible > 0) {
+        let last = end.max(first + 1) - 1;
+        if last >= s + visible {
+            s = last + 1 - visible;
+        }
+        if first < s {
+            s = first;
         }
     }
     if frame_len > visible { s.min(frame_len - visible) } else { 0 }
@@ -1765,25 +1780,25 @@ fn screen_frame(
 
 /// Rows the summary band may take on a pane with `visible` rows: at most a
 /// third of the pane, and never rows the graph needs. Compact mode keeps
-/// the title, spacer, `MIN_GRAPH_ROWS` graph rows, the four-row inspector
-/// and the key footer. Focus mode keeps the title, spacer, the six-row
+/// the title, spacer, `MIN_GRAPH_ROWS` graph rows, the `inspector` rows
+/// (four, more in narrow panes) and the key footer. Focus mode keeps the title, spacer, the six-row
 /// causal lens, its five-row minimum detail, the rule and the key footer;
 /// when they do not fit, the band goes before the lens loses a row.
-fn band_budget(visible: usize, details_open: bool) -> usize {
+fn band_budget(visible: usize, details_open: bool, inspector: usize) -> usize {
     let reserved = if details_open {
         2 + 6 + 5 + 2
     } else {
-        2 + MIN_GRAPH_ROWS + 4 + 1
+        2 + MIN_GRAPH_ROWS + inspector + 1
     };
     (visible / 3).min(visible.saturating_sub(reserved))
 }
 
 /// Rows the cockpit's team section may take on a pane with `visible` rows
 /// once the band has `band` rows: at most a third of the pane, and never
-/// the title, spacer, `MIN_GRAPH_ROWS` graph rows, the four-row inspector
+/// the title, spacer, `MIN_GRAPH_ROWS` graph rows, the `inspector` rows
 /// or the key footer.
-fn team_budget(visible: usize, band: usize) -> usize {
-    (visible / 3).min(visible.saturating_sub(2 + band + MIN_GRAPH_ROWS + 4 + 1))
+fn team_budget(visible: usize, band: usize, inspector: usize) -> usize {
+    (visible / 3).min(visible.saturating_sub(2 + band + MIN_GRAPH_ROWS + inspector + 1))
 }
 
 fn screen_frame_mode(
@@ -1851,8 +1866,11 @@ fn screen_frame_mode(
         // outputs together.
         graph_end.saturating_sub(graph_rows)
     } else {
-        let sel = frame.sel_line.and_then(|s| s.checked_sub(pinned));
-        pinned + viewport_start(graph_end - pinned, body_rows, sel, scroll.saturating_sub(pinned))
+        let sel = frame.sel_line.and_then(|first| {
+            let end = frame.sel_end.unwrap_or(first + 1).max(first + 1);
+            Some((first.checked_sub(pinned)?, end.saturating_sub(pinned)))
+        });
+        pinned + viewport_start_span(graph_end - pinned, body_rows, sel, scroll.saturating_sub(pinned))
     };
 
     let mut planned = Vec::with_capacity(visible);
@@ -1923,6 +1941,7 @@ fn draw(app: &mut App, stdout: &mut std::io::Stdout) -> Result<(), String> {
             detail_end: lines.len(),
             lines,
             sel_line: None,
+            sel_end: None,
             hits: Vec::new(),
         }
     } else if let Mode::Picker(st) = &app.mode {
@@ -1934,6 +1953,7 @@ fn draw(app: &mut App, stdout: &mut std::io::Stdout) -> Result<(), String> {
             detail_end: lines.len(),
             lines,
             sel_line: sel,
+            sel_end: sel.map(|s| s + 1),
             hits: Vec::new(),
         }
     } else {
@@ -1958,12 +1978,16 @@ fn draw(app: &mut App, stdout: &mut std::io::Stdout) -> Result<(), String> {
             }),
             _ => app.loaded.banner.clone(),
         };
-        let banner_rows = usize::from(banner.is_some());
-        let pane_rows = h.saturating_sub(1 + banner_rows);
+        // A wrapped title or banner takes its real rows from the pane.
+        let stale = stale_min(app.loaded.generated_min);
+        let banner_rows = banner.as_deref().map_or(0, |b| render::banner_lines(b, w).len());
+        let header_rows = render::header_lines(&scene, stale, w).len().max(1);
+        let pane_rows = h.saturating_sub(1 + banner_rows + header_rows - 1);
+        let inspector_rows = render::compact_inspector_rows(w);
         scene.band_rows = Some(if app.band_hidden || !matches!(app.mode, Mode::Normal) {
             0
         } else {
-            band_budget(pane_rows, app.details_open)
+            band_budget(pane_rows, app.details_open, inspector_rows)
         });
         // The team: a panel under the queue in the sidecar (it scrolls with
         // the trace), a bounded section above the inspector in the cockpit
@@ -1979,7 +2003,7 @@ fn draw(app: &mut App, stdout: &mut std::io::Stdout) -> Result<(), String> {
         } else if app.details_open || !matches!(app.mode, Mode::Normal) {
             Some(0)
         } else {
-            Some(team_budget(pane_rows, render::band_height(&scene)))
+            Some(team_budget(pane_rows, render::band_height(&scene, w), inspector_rows))
         };
         render::compose_with_inspector(
             &render::FrameInput {
@@ -1988,7 +2012,7 @@ fn draw(app: &mut App, stdout: &mut std::io::Stdout) -> Result<(), String> {
                 selected: app.selected.as_deref(),
                 banner,
                 flash: app.flash.as_ref().map(|(m, _)| m.clone()),
-                stale_min: stale_min(app.loaded.generated_min),
+                stale_min: stale,
                 watching: true,
                 herdr: hints.as_ref(),
                 prompt: app.prompt_line(),
@@ -2598,18 +2622,18 @@ mod tests {
 
     #[test]
     fn short_panes_drop_the_band_before_the_graph() {
-        assert_eq!(band_budget(10, false), 0, "title + 3 graph rows + inspector + footer");
-        assert_eq!(band_budget(12, false), 2);
-        assert_eq!(band_budget(30, false), 10, "a third of the pane");
-        assert_eq!(band_budget(15, true), 0, "focus keeps its lens first");
-        assert_eq!(band_budget(20, true), 5);
+        assert_eq!(band_budget(10, false, 4), 0, "title + 3 graph rows + inspector + footer");
+        assert_eq!(band_budget(12, false, 4), 2);
+        assert_eq!(band_budget(30, false, 4), 10, "a third of the pane");
+        assert_eq!(band_budget(15, true, 4), 0, "focus keeps its lens first");
+        assert_eq!(band_budget(20, true, 4), 5);
 
         let doc = banded_doc();
         let full = banded_frame(&doc, "T00", usize::MAX, render::InspectorMode::Compact);
         assert_eq!(band_len(&full), 6, "two purpose lines + four phases");
 
         for visible in 6..=40 {
-            let budget = band_budget(visible, false);
+            let budget = band_budget(visible, false, 4);
             let frame = banded_frame(&doc, "T00", budget, render::InspectorMode::Compact);
             let band = band_len(&frame);
             assert!(band <= visible / 3, "visible={visible}: band {band} over a third");
@@ -2626,13 +2650,13 @@ mod tests {
                 assert_eq!(band, 0, "visible={visible}: no room, no band");
             }
         }
-        let twelve = banded_frame(&doc, "T00", band_budget(12, false), render::InspectorMode::Compact);
+        let twelve = banded_frame(&doc, "T00", band_budget(12, false, 4), render::InspectorMode::Compact);
         let plain = twelve.lines.iter().map(|l| select::plain(l)).collect::<Vec<_>>();
         assert_eq!(plain[1].trim_end(), " Why the run exists.");
         assert!(plain[2].starts_with(" phases 1 CURRENT · 2 WAITING"), "{:?}", plain[2]);
 
         for visible in 15..=40 {
-            let budget = band_budget(visible, true);
+            let budget = band_budget(visible, true, 4);
             let frame = banded_frame(&doc, "T15", budget, render::InspectorMode::Focus);
             let screen = screen_frame_mode(&frame, visible, 72, 0, true, 0);
             assert_eq!(
@@ -2646,7 +2670,7 @@ mod tests {
     fn the_band_stays_pinned_while_the_graph_scrolls() {
         let doc = banded_doc();
         let visible = 24;
-        let budget = band_budget(visible, false);
+        let budget = band_budget(visible, false, 4);
         for selected in ["T00", "T25", "T39"] {
             let frame = banded_frame(&doc, selected, budget, render::InspectorMode::Compact);
             let header = frame.header_end;
@@ -2685,7 +2709,7 @@ mod tests {
 
         // A pane too short to keep MIN_GRAPH_ROWS under the header lets the
         // header scroll with the graph, as before.
-        let short = banded_frame(&doc, "T39", band_budget(9, false), render::InspectorMode::Compact);
+        let short = banded_frame(&doc, "T39", band_budget(9, false, 4), render::InspectorMode::Compact);
         let screen = screen_frame_mode(&short, 9, 72, 0, false, 0);
         assert_eq!(screen.body_rows, screen.graph_rows, "nothing pinned");
         let plain = screen.lines.iter().map(|l| select::plain(l)).collect::<Vec<_>>();
@@ -2716,13 +2740,13 @@ mod tests {
 
     fn team_screen(doc: &Doc, visible: usize, w: usize) -> (render::Frame, ScreenFrame) {
         let mut scene = model::build(doc, Some("T00"), None, None, &model::ViewOpts::default());
-        scene.band_rows = Some(band_budget(visible, false));
+        scene.band_rows = Some(band_budget(visible, false, render::compact_inspector_rows(w)));
         let live = crate::team::Live {
             agents: Some(crate::team::tests::agents(&[("w1:p1", "working"), ("w1:p2", "working")])),
             ..crate::team::Live::default()
         };
         scene.team = crate::team::view(doc, &live);
-        scene.team_rows = Some(team_budget(visible, render::band_height(&scene)));
+        scene.team_rows = Some(team_budget(visible, render::band_height(&scene, w), render::compact_inspector_rows(w)));
         let frame = render::compose_with_inspector(
             &render::FrameInput {
                 doc,
@@ -2745,11 +2769,11 @@ mod tests {
 
     #[test]
     fn cockpit_docks_a_bounded_team_above_the_inspector() {
-        assert_eq!(team_budget(10, 0), 0, "title, spacer, 3 graph rows, inspector, footer");
-        assert_eq!(team_budget(13, 0), 3);
-        assert_eq!(team_budget(30, 0), 10, "a third of the pane");
-        assert_eq!(team_budget(30, 4), 10);
-        assert_eq!(team_budget(20, 6), 4, "the band's rows come first");
+        assert_eq!(team_budget(10, 0, 4), 0, "title, spacer, 3 graph rows, inspector, footer");
+        assert_eq!(team_budget(13, 0, 4), 3);
+        assert_eq!(team_budget(30, 0, 4), 10, "a third of the pane");
+        assert_eq!(team_budget(30, 4, 4), 10);
+        assert_eq!(team_budget(20, 6, 4), 4, "the band's rows come first");
 
         let doc = team_doc();
         for visible in 8..=40 {
@@ -2777,7 +2801,7 @@ mod tests {
             .iter()
             .map(|l| select::plain(l).trim_end().to_string())
             .collect::<Vec<_>>();
-        assert_eq!(team_budget(16, 0), 5);
+        assert_eq!(team_budget(16, 0, 4), 5);
         assert_eq!(
             section,
             vec![
