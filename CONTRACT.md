@@ -372,15 +372,22 @@ each alert is appended to the adjacent `messages.jsonl` as `alert_queued`
 with `key` = `pane|task/attempt|condition|onset_ms`, followed by the usual
 `message_delivered` / `message_delivery_failed` receipt. When an alerted
 condition is seen clear, an `alert_cleared` line with the same key follows.
-The same unbroken condition is sent once, also across a restart of the view
-and between two views of one run: an alert whose latest journal line is
-`alert_queued` is not sent again, and the journal is re-read just before
-each send (two views that find the same alert due in the same instant can
-still both send it). Once it clears, its return is a new alert. Alerts due
-together share one message of at most 32 KiB (more go in the next message;
-a line over 1 KiB is cut). A failed delivery, including a Herdr prompt call
-over 5 s, retries after 30 s and 60 s, three tries in all, then shows the
-failure; a retry is dropped once all its alerts have cleared.
+An alert counts as sent only once a message holding it was delivered (its
+`alert_queued` id has a `message_delivered` receipt). The same unbroken
+condition is delivered once, also across a restart of the view and between
+two views of one run: a delivered alert whose key is still open (no later
+`alert_cleared`) is not sent again, and the journal is re-read just before
+each send. A view does not take over another view's open entry older than a
+clear it saw itself. Once a condition clears, its return is a new alert.
+Alerts due together share one message of at most 32 KiB (more go in the next
+message; a line over 1 KiB is cut). A failed delivery, including a Herdr
+prompt call over 5 s, leaves its alerts undelivered: each retries 30 s and
+60 s later, then every 5 minutes, while its condition lasts, and a restarted
+view re-sends it; the heading shows `alerts: N undelivered (error)`. A clear
+drops a pending alert, and an alert backing off never delays a new one,
+which goes in the next message. Known edges: two views that find the same
+alert due in the same instant can both send it, and a Herdr that accepts a
+prompt after the 5 s limit receives it again on the retry.
 Without `run.orchestrator` nothing is sent and the team heading says
 `alerts: no orchestrator`; otherwise it shows `alerts on · N sent · last …`.
 Delivery refuses any target other than the record's current orchestrator,

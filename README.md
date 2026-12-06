@@ -240,12 +240,16 @@ other than the orchestrator:
   `last_output_at`, `started_at`, `ended_at` and events, and any Herdr state
   change the view sees.
 
-Each state change is sent once, also across a restart and between two
-views of one run: alerts are journaled in `messages.jsonl` first, and a
-condition seen clear is journaled too, so its return is sent again. Two
-views that both find the same alert due in the same instant can still both
-send it. A failed delivery (a Herdr call over 5 s counts) retries twice, 30 s
-and 60 s later, unless its alerts have cleared. Alerts judge only live
+Each state change is delivered once, also across a restart and between
+two views of one run: alerts are journaled in `messages.jsonl` first, and a
+condition seen clear is journaled too, so its return is sent again. An
+alert counts as sent only once Herdr took it: a failed delivery (a Herdr
+call over 5 s counts) retries 30 s and 60 s later, then every 5 minutes,
+for as long as its condition lasts (a restarted view sends it too), and the
+heading shows `alerts: N undelivered (error)`. A failed alert never holds up
+a new one. Two views that both find the same alert due in the same instant
+can still both send it, and a Herdr that takes a prompt after the 5 s limit
+gets it again on the retry. Alerts judge only live
 Herdr state, never a worker is messaged, and the run file is never written.
 The team heading shows `alerts on · 2 sent · last 22:10 stopped f7274e`, or
 `alerts: no orchestrator` when the run names none. Without the flag nothing

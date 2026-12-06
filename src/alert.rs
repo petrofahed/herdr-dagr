@@ -1146,27 +1146,127 @@ mod tests {
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
-    #[test]
-    fn a_failed_delivery_retries_with_backoff_at_most_three_times() {
-        let path = temp_run("retry", &run_doc());
-        let d = doc(run_doc());
-        let mut a = engine(&path, quick());
-        let live = agents(WRITER_DONE);
-        a.tick(&d, Some(&live), at(0));
-        let mut tries = Vec::new();
-        for secs in 60..=400 {
-            if let Some(sub) = a.tick(&d, Some(&live), at(secs)) {
-                tries.push(secs);
-                let r = message::deliver_alert_with(&sub, "w1:p1", |_, _| Err("herdr down".into()));
+    /// Tick every second over `range` with `states(secs)`, delivering
+    /// each message through a fake transport that succeeds when
+    /// `ok(secs, text)`. Returns (second, text, delivered) per message.
+    fn run_with(
+        a: &mut Alerts,
+        d: &Doc,
+        range: std::ops::RangeInclusive<u64>,
+        states: impl Fn(u64) -> Vec<(&'static str, &'static str)>,
+        ok: impl Fn(u64, &str) -> bool,
+    ) -> Vec<(u64, String, bool)> {
+        let mut out = Vec::new();
+        for secs in range {
+            let live = agents(&states(secs));
+            if let Some(sub) = a.tick(d, Some(&live), at(secs)) {
+                let mut text = String::new();
+                let r = message::deliver_alert_with(&sub, "w1:p1", |_, t| {
+                    text = t.to_string();
+                    if ok(secs, t) { Ok(()) } else { Err("herdr down".into()) }
+                });
+                out.push((secs, text, r.is_ok()));
                 a.on_result(r, at(secs));
             }
         }
-        assert_eq!(tries, [60, 90, 150], "first try, then 30 s, then 60 s later");
-        assert_eq!(a.status(), "alerts on · 0 sent · alert delivery failed: herdr down");
+        out
+    }
+
+    #[test]
+    fn a_failed_delivery_retries_on_a_capped_backoff_until_it_is_delivered() {
+        let path = temp_run("retry", &run_doc());
+        let d = doc(run_doc());
+        let mut a = engine(&path, quick());
+        let done = |_| vec![("w1:p1", "working"), ("w1:p2", "done")];
+        let sent = run_with(&mut a, &d, 0..=600, done, |_, _| false);
+        let tries: Vec<u64> = sent.iter().map(|s| s.0).collect();
+        assert_eq!(tries, [60, 90, 150, 450], "first try, then 30 s, 60 s, then every 5 min");
+        assert_eq!(a.status(), "alerts on · 0 sent · alerts: 1 undelivered (herdr down)");
+        // Never given up: the next try, at 750, gets through.
+        let sent = run_with(&mut a, &d, 601..=2000, done, |_, _| true);
+        assert_eq!(sent.iter().map(|s| (s.0, s.2)).collect::<Vec<_>>(), [(750, true)]);
+        assert_eq!(a.status(), "alerts on · 1 sent · last 22:10 stopped f7274e");
         let failed = journal(&path).iter().filter(|r| r["type"] == "message_delivery_failed").count();
-        assert_eq!(failed, 3);
-        // Given up: the same unbroken condition is not sent again.
-        assert!(a.tick(&d, Some(&live), at(2000)).is_none());
+        assert_eq!(failed, 4);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn an_alert_backing_off_never_delays_a_new_one() {
+        let path = temp_run("no-hold", &run_doc());
+        let d = doc(run_doc());
+        let mut a = engine(&path, quick());
+        // The writer stops at 0; the reviewer blocks at 40, due at 100.
+        let states = |secs: u64| {
+            let mut s = vec![("w1:p1", "working"), ("w1:p2", "done")];
+            if secs >= 40 {
+                s.push(("w1:p3", "blocked"));
+            }
+            s
+        };
+        let sent = run_with(&mut a, &d, 0..=200, states, |_, _| false);
+        let first_p3 = sent.iter().find(|s| s.1.contains("(w1:p3)")).map(|s| s.0);
+        assert_eq!(first_p3, Some(100), "queued on time while the writer's alert backs off: {sent:?}");
+        assert!(sent.iter().all(|s| s.0 != 100 || !s.1.contains("(w1:p2)")), "not batched into the retry");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn a_restart_resends_undelivered_alerts_but_not_delivered_ones() {
+        let path = temp_run("undelivered", &run_doc());
+        let d = doc(run_doc());
+        let states = |secs: u64| {
+            let mut s = vec![("w1:p1", "working"), ("w1:p2", "done")];
+            if secs >= 100 {
+                s.push(("w1:p3", "blocked"));
+            }
+            s
+        };
+        let mut a = engine(&path, quick());
+        // The writer's alert gets through; the reviewer's fails.
+        let sent = run_with(&mut a, &d, 0..=170, states, |_, t| t.contains("(w1:p2)"));
+        assert_eq!(sent.iter().map(|s| (s.0, s.2)).collect::<Vec<_>>(), [(60, true), (160, false)]);
+        drop(a);
+        let mut b = engine(&path, quick());
+        let sent = run_with(&mut b, &d, 200..=900, states, |_, _| true);
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert_eq!(sent[0].0, 200, "re-sent at once");
+        assert!(sent[0].1.contains("(w1:p3)") && !sent[0].1.contains("(w1:p2)"), "{sent:?}");
+        // and a third view sends neither
+        let mut c = engine(&path, quick());
+        assert!(run_with(&mut c, &d, 1000..=1300, states, |_, _| true).is_empty());
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn a_view_does_not_adopt_an_entry_older_than_a_clear_it_saw() {
+        let path = temp_run("stale-adopt", &run_doc());
+        let d = doc(run_doc());
+        let mut a = engine(&path, quick());
+        let mut b = engine(&path, quick());
+        // A sees the writer stopped and delivers; B reads Herdr a moment
+        // later and sees it working (a clear) before A quits.
+        assert_eq!(drive(&mut a, &d, &[(0, Some(WRITER_DONE)), (60, Some(WRITER_DONE))]).len(), 1);
+        assert!(drive(&mut b, &d, &[(100, Some(WORKERS_WORKING))]).is_empty());
+        drop(a);
+        // The writer stops again: B sends the return, not adopting A's
+        // older entry.
+        let steps: Vec<(u64, Option<&[(&str, &str)]>)> = (101..=400).step_by(30).map(|s| (s, Some(WRITER_DONE))).collect();
+        let sent = drive(&mut b, &d, &steps);
+        assert_eq!(sent.iter().map(|s| s.0).collect::<Vec<_>>(), [161], "{sent:?}");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn a_short_silence_reads_in_seconds() {
+        let path = temp_run("short-silent", &owner_doc());
+        let d = doc(owner_doc());
+        let mut a = engine(&path, Settings { grace: Duration::from_secs(10), silent: Duration::from_secs(30) });
+        let working = |_| vec![("w1:p4", "working")];
+        let sent = run_with(&mut a, &d, 0..=40, working, |_, _| true);
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].0, 30);
+        assert!(sent[0].1.contains("no activity for 30s (since 22:10Z)"), "{sent:?}");
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
