@@ -641,19 +641,132 @@ impl Drop for TeamLive {
 /// starts in turn. `git` on Windows is often Git for Windows' launcher,
 /// which runs the real git as its own child; killing only the launcher
 /// would leave that git running. [`Tree::kill`] ends them all.
+///
+/// On Windows the child starts suspended, joins a job object, and only
+/// then runs, so everything it starts is in the job too. If the job cannot
+/// be set up, the child runs without one and a kill reaches it alone.
 pub(crate) struct Tree {
     pub(crate) child: Child,
+    #[cfg(windows)]
+    job: Option<job::Job>,
 }
 
 impl Tree {
+    #[cfg(not(windows))]
     pub(crate) fn spawn(cmd: &mut Command) -> std::io::Result<Tree> {
         Ok(Tree { child: cmd.spawn()? })
     }
 
+    #[cfg(windows)]
+    pub(crate) fn spawn(cmd: &mut Command) -> std::io::Result<Tree> {
+        let (child, job) = job::spawn(cmd)?;
+        Ok(Tree { child, job })
+    }
+
     /// Kill the child and everything it started, then reap the child.
     pub(crate) fn kill(&mut self) {
+        #[cfg(windows)]
+        if let Some(job) = &self.job {
+            job.terminate();
+        }
         let _ = self.child.kill();
         let _ = self.child.wait();
+    }
+}
+
+#[cfg(windows)]
+mod job {
+    use std::os::windows::io::AsRawHandle;
+    use std::os::windows::process::CommandExt;
+    use std::process::{Child, Command};
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Thread32First, Thread32Next, TH32CS_SNAPTHREAD, THREADENTRY32,
+    };
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation, SetInformationJobObject,
+        TerminateJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT,
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    };
+    use windows_sys::Win32::System::Threading::{OpenThread, ResumeThread, CREATE_SUSPENDED, THREAD_SUSPEND_RESUME};
+
+    /// A job object whose processes all die when its last handle closes
+    /// (so also if dagr itself dies mid-call).
+    pub(super) struct Job(HANDLE);
+
+    // The handle is owned by this value alone; the kernel object may be
+    // used from any thread.
+    unsafe impl Send for Job {}
+
+    impl Job {
+        fn new() -> Option<Job> {
+            let h = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+            if h.is_null() {
+                return None;
+            }
+            let job = Job(h);
+            job.limit(JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE).then_some(job)
+        }
+
+        fn limit(&self, flags: JOB_OBJECT_LIMIT) -> bool {
+            let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+            info.BasicLimitInformation.LimitFlags = flags;
+            let size = std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32;
+            let info = &info as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION as *const core::ffi::c_void;
+            unsafe { SetInformationJobObject(self.0, JobObjectExtendedLimitInformation, info, size) != 0 }
+        }
+
+        pub(super) fn terminate(&self) {
+            unsafe { TerminateJobObject(self.0, 1) };
+        }
+    }
+
+    impl Drop for Job {
+        fn drop(&mut self) {
+            // Only a timed-out call kills: a call that ended on its own
+            // leaves whatever it started on purpose alone.
+            self.limit(0);
+            unsafe { CloseHandle(self.0) };
+        }
+    }
+
+    /// Start `cmd` suspended, put it in a fresh job, then let it run. Any
+    /// step of the job failing leaves the child running without one.
+    pub(super) fn spawn(cmd: &mut Command) -> std::io::Result<(Child, Option<Job>)> {
+        let Some(job) = Job::new() else { return Ok((cmd.spawn()?, None)) };
+        cmd.creation_flags(CREATE_SUSPENDED);
+        let mut child = cmd.spawn()?;
+        let joined = unsafe { AssignProcessToJobObject(job.0, child.as_raw_handle() as HANDLE) } != 0;
+        if !resume(child.id()) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(std::io::Error::other("cannot resume the child process"));
+        }
+        Ok((child, joined.then_some(job)))
+    }
+
+    /// Resume every thread of process `pid` (a suspended new process has
+    /// one). `false` when none could be resumed.
+    fn resume(pid: u32) -> bool {
+        let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
+        if snap == INVALID_HANDLE_VALUE {
+            return false;
+        }
+        let mut resumed = false;
+        let mut t = THREADENTRY32 { dwSize: std::mem::size_of::<THREADENTRY32>() as u32, ..Default::default() };
+        let mut more = unsafe { Thread32First(snap, &mut t) } != 0;
+        while more {
+            if t.th32OwnerProcessID == pid {
+                let h = unsafe { OpenThread(THREAD_SUSPEND_RESUME, 0, t.th32ThreadID) };
+                if !h.is_null() {
+                    resumed |= unsafe { ResumeThread(h) } != u32::MAX;
+                    unsafe { CloseHandle(h) };
+                }
+            }
+            more = unsafe { Thread32Next(snap, &mut t) } != 0;
+        }
+        unsafe { CloseHandle(snap) };
+        resumed
     }
 }
 
