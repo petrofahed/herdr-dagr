@@ -251,8 +251,8 @@ other than the orchestrator:
   `last_output_at`, `started_at`, `ended_at` and events, and any Herdr state
   change the view sees.
 
-Each state change is delivered once, also across a restart and between
-two views of one run: alerts are journaled in `messages.jsonl` first, and a
+Each state change is delivered once, also across a restart, when one view
+watches the run (see the edges below): alerts are journaled in `messages.jsonl` first, and a
 condition seen clear is journaled too, so its return is sent again. An
 alert counts as sent only once Herdr took it: a failed delivery (a Herdr
 call over 5 s counts) retries 30 s and 60 s later, then every 5 minutes,

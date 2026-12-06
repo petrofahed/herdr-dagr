@@ -39,7 +39,8 @@ USAGE:
       silent, waits for input, or stays out of step with the record;
       --alert-grace (default 60) and --alert-silent (default 600) set the
       thresholds in seconds. Read-only: never messages a worker, never
-      writes the run file; --snapshot never sends.
+      writes the run file; --snapshot never sends. Run one --alert-lead
+      view per run: a second view can send an alert again.
       Without a path: $DAGR_RUN, then .dagr/run.json / run.json under the
       herdr context cwd (waits for the file if none exists yet)
       Set DAGR_WORKING_GLYPH=* for the ASCII working-state fallback.

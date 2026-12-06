@@ -487,7 +487,8 @@ dagr alert: Writer api-writer (w2:p2) silent on A1 — record working, no activi
 Conditions: **stopped** (your record says working, Herdr idle or done),
 **silent** (no output, state change or Herdr change for the silent time),
 **waiting** (Herdr blocked), **out of step** (Herdr working, nothing in your
-record). Each state change is sent once. dagr takes no action and never
+record). Each state change is sent once (with one `--alert-lead` view per
+run). dagr takes no action and never
 writes the run file: you decide whether to nudge, reassign or ask the owner,
 then record what happened as usual. Keep `liveness.last_output_at` current
 for working attempts so a busy session is not reported silent.

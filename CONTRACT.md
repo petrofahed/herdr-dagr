@@ -377,8 +377,9 @@ with `key` = `pane|task/attempt|condition|onset_ms`, followed by the usual
 condition is seen clear, an `alert_cleared` line with the same key follows.
 An alert counts as sent only once a message holding it was delivered (its
 `alert_queued` id has a `message_delivered` receipt). The same unbroken
-condition is delivered once, also across a restart of the view and between
-two views of one run: a delivered alert whose key is still open (no later
+condition is delivered once, also across a restart of the view, and a
+second view of the run does not resend what the first one delivered (but see
+the edges below): a delivered alert whose key is still open (no later
 `alert_cleared`) is not sent again, and the journal is re-read just before
 each send. A view does not take over another view's open entry older than a
 clear it saw itself. Once a condition clears, its return is a new alert.
