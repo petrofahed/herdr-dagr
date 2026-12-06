@@ -747,6 +747,9 @@ pub const LEASE_RENEW: Duration = Duration::from_secs(3);
 /// A lease not renewed for longer than this is stale: another view may
 /// take it over. Over 3× the renew time and over the 5 s delivery limit.
 pub const LEASE_TIMEOUT: Duration = Duration::from_secs(10);
+/// A holder that could not renew for this long (the file stayed locked by
+/// another view) stops sending until it renews again.
+pub const LEASE_HOLD: Duration = Duration::from_secs(7);
 static LEASE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 /// The alert lease of run `run_id`, beside `messages.jsonl`: one file per
@@ -840,7 +843,12 @@ impl AlertLease {
     pub fn poll(&mut self, now: SystemTime) -> &Lease {
         match self.step(now) {
             Ok(Some(state)) => self.state = state,
-            Ok(None) => {}
+            Ok(None) => {
+                let late = self.renewed.map_or(true, |r| now.duration_since(r).map_or(false, |d| d >= LEASE_HOLD));
+                if self.state == Lease::Held && late {
+                    self.state = Lease::Unknown;
+                }
+            }
             Err(e) => self.state = Lease::Failed(e),
         }
         &self.state
