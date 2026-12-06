@@ -1,10 +1,10 @@
 [package]
 name = "dagr"
-version = "0.3.1"
+version = "0.4.0"
 edition = "2021"
 description = "Your agent swarm as a live DAG: herdr plugin with check/view/stats over a typed run-state contract."
 license = "MIT OR Apache-2.0"
-repository = "https://github.com/aemrebarut/herdr-dagr"
+repository = "https://github.com/petrofahed/herdr-dagr"
 readme = "README.md"
 keywords = ["herdr", "dag", "tui", "agents", "orchestration"]
 categories = ["command-line-utilities", "visualization"]
