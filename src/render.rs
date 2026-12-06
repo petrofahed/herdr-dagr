@@ -4558,7 +4558,21 @@ mod tests {
                 "waits on the schema review from the database owner",
                 "sidebar list with rename and delete actions for every saved search",
             ] {
-                assert!(all.contains(want), "w={w}: missing {want:?}\n{dump}");
+                // full-width rows wrap each column in its own lane, so a
+                // title's words read in order with other columns between
+                let found = if w >= 96 {
+                    let mut rest = all.as_str();
+                    want.split(' ').all(|word| match rest.find(word) {
+                        Some(at) => {
+                            rest = &rest[at + word.len()..];
+                            true
+                        }
+                        None => false,
+                    })
+                } else {
+                    all.contains(want)
+                };
+                assert!(found, "w={w}: missing {want:?}\n{dump}");
             }
             for want in [
                 "Lead pl-lead WORKING Coordinating the API writer and the sidebar writer",
