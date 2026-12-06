@@ -2344,7 +2344,11 @@ fn team_head(m: &MemberView, w: usize) -> String {
     let mut lead = team_head_lead(m);
     if m.flag.is_some() && 1 + seg_width(&lead) + flag_w > limit {
         let state = m.state.to_uppercase();
-        let room = limit.saturating_sub(1 + flag_w + 2 + state.width());
+        // the role keeps a recognizable prefix; past that the flag's words
+        // are shortened, never its ⚠
+        let room = limit
+            .saturating_sub(1 + flag_w + 2 + state.width())
+            .max(m.role.width().min(6));
         lead = vec![
             Seg(trunc(&m.role, room.max(1)), Style::bold(style::TEXT)),
             Seg("  ".into(), Style::plain()),
@@ -4178,8 +4182,9 @@ mod tests {
         let view = team::view(&doc, &live).unwrap();
         let heads = plain_lines(&team_section(&view, 50, 3));
         assert!(heads.iter().any(|l| l.contains("Writer") && l.ends_with("IDLE  ⚠ record says working")), "{heads:#?}");
+        // too narrow for the whole flag on one row: role, STATE and ⚠ stay
         let tiny = plain_lines(&team_section(&view, 30, 3));
-        assert!(tiny.iter().any(|l| l.contains("IDLE  ⚠ record says working")), "{tiny:#?}");
+        assert!(tiny.iter().any(|l| l.contains("Writer  IDLE  ⚠ record")), "{tiny:#?}");
 
         let mut raw = team::tests::team_doc();
         raw["team"][2]["pane"] = serde_json::json!("w1:p3");
@@ -4552,7 +4557,10 @@ mod tests {
                 "Helper helper-1 WORKING Reading the search page code ⚠ not in record",
                 "Verifier",
             ] {
-                assert!(team_text.contains(want), "w={w}: team lost {want:?}\n{team_text}\n{dump}");
+                // a path wider than the column is broken inside: compare
+                // without spacing
+                let dense = |t: &str| t.chars().filter(|c| !c.is_whitespace()).collect::<String>();
+                assert!(dense(&team_text).contains(&dense(want)), "w={w}: team lost {want:?}\n{team_text}\n{dump}");
             }
         }
     }
