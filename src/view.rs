@@ -2505,7 +2505,13 @@ mod tests {
                 for want in ["⚠ record says working", "⚠ not in record", "WORKING", "IDLE", "1. CURRENT", "2. WAITING"] {
                     assert!(text.contains(want), "{at}: {want:?} not on screen\n{dump}");
                 }
-                assert!(!plain[..visible - 1 - inspector].iter().any(|l| l.contains('…')), "{at}: cut with rows to spare\n{dump}");
+                // the title, banner, band and graph rows have room: nothing
+                // there is cut. The team may cut once its third is used up.
+                let logical = frame.lines[..frame.graph_end].iter().map(|l| select::plain(l)).collect::<Vec<_>>();
+                assert!(!logical.iter().any(|l| l.contains('…')), "{at}: cut with rows to spare\n{dump}");
+                if frame.lines[frame.graph_end..frame.team_end].iter().any(|l| select::plain(l).contains('…')) {
+                    assert!(team + 2 >= scene.team_rows.unwrap(), "{at}: team cut with rows to spare\n{dump}");
+                }
             }
         }
     }
