@@ -1801,6 +1801,49 @@ fn team_budget(visible: usize, band: usize, inspector: usize) -> usize {
     (visible / 3).min(visible.saturating_sub(2 + band + MIN_GRAPH_ROWS + inspector + 1))
 }
 
+/// What the row budgets of a frame depend on.
+struct Budgets<'a> {
+    banner: Option<&'a str>,
+    stale: Option<i64>,
+    /// Terminal height and width.
+    h: usize,
+    w: usize,
+    band_on: bool,
+    details_open: bool,
+    /// No prompt, search or picker is open.
+    normal: bool,
+}
+
+/// Set the band's and the team's row budgets on `scene` for a terminal of
+/// `h` × `w`. A wrapped title or banner takes its real rows from the pane,
+/// and narrow panes reserve their taller browse inspector.
+fn set_budgets(scene: &mut model::Scene, b: Budgets<'_>) {
+    let banner_rows = b.banner.map_or(0, |text| render::banner_lines(text, b.w).len());
+    let header_rows = render::header_lines(scene, b.stale, b.w).len().max(1);
+    let pane_rows = b.h.saturating_sub(1 + banner_rows + header_rows - 1);
+    let inspector_rows = render::compact_inspector_rows(b.w);
+    scene.band_rows = Some(if !b.band_on || !b.normal {
+        0
+    } else {
+        band_budget(pane_rows, b.details_open, inspector_rows)
+    });
+    scene.team_rows = if b.w >= render::FOLD_WIDTH && !b.details_open {
+        None
+    } else if b.details_open || !b.normal {
+        Some(0)
+    } else {
+        Some(team_budget(pane_rows, render::band_height(scene, b.w), inspector_rows))
+    };
+}
+
+/// Graph rows in `body_rows` screen lines: wrapped rows take several
+/// lines, so a half page moves the cursor by rows that fit, not by lines.
+fn rows_per_page(frame: &render::Frame, body_rows: usize) -> usize {
+    let Some(&first) = frame.row_starts.first() else { return body_rows };
+    let lines = frame.row_end.saturating_sub(first).max(1);
+    (body_rows * frame.row_starts.len() / lines).clamp(1, body_rows.max(1))
+}
+
 fn screen_frame_mode(
     frame: &render::Frame,
     visible: usize,
@@ -1942,6 +1985,8 @@ fn draw(app: &mut App, stdout: &mut std::io::Stdout) -> Result<(), String> {
             lines,
             sel_line: None,
             sel_end: None,
+            row_starts: Vec::new(),
+            row_end: 0,
             hits: Vec::new(),
         }
     } else if let Mode::Picker(st) = &app.mode {
@@ -1954,6 +1999,8 @@ fn draw(app: &mut App, stdout: &mut std::io::Stdout) -> Result<(), String> {
             lines,
             sel_line: sel,
             sel_end: sel.map(|s| s + 1),
+            row_starts: Vec::new(),
+            row_end: 0,
             hits: Vec::new(),
         }
     } else {
@@ -1978,17 +2025,7 @@ fn draw(app: &mut App, stdout: &mut std::io::Stdout) -> Result<(), String> {
             }),
             _ => app.loaded.banner.clone(),
         };
-        // A wrapped title or banner takes its real rows from the pane.
         let stale = stale_min(app.loaded.generated_min);
-        let banner_rows = banner.as_deref().map_or(0, |b| render::banner_lines(b, w).len());
-        let header_rows = render::header_lines(&scene, stale, w).len().max(1);
-        let pane_rows = h.saturating_sub(1 + banner_rows + header_rows - 1);
-        let inspector_rows = render::compact_inspector_rows(w);
-        scene.band_rows = Some(if app.band_hidden || !matches!(app.mode, Mode::Normal) {
-            0
-        } else {
-            band_budget(pane_rows, app.details_open, inspector_rows)
-        });
         // The team: a panel under the queue in the sidecar (it scrolls with
         // the trace), a bounded section above the inspector in the cockpit
         // that gives way to an open prompt or the detail view.
@@ -1998,13 +2035,18 @@ fn draw(app: &mut App, stdout: &mut std::io::Stdout) -> Result<(), String> {
                 team.alerts = alert_status.clone();
             }
         }
-        scene.team_rows = if w >= render::FOLD_WIDTH && !app.details_open {
-            None
-        } else if app.details_open || !matches!(app.mode, Mode::Normal) {
-            Some(0)
-        } else {
-            Some(team_budget(pane_rows, render::band_height(&scene, w), inspector_rows))
-        };
+        set_budgets(
+            &mut scene,
+            Budgets {
+                banner: banner.as_deref(),
+                stale,
+                h,
+                w,
+                band_on: !app.band_hidden,
+                details_open: app.details_open,
+                normal: matches!(app.mode, Mode::Normal),
+            },
+        );
         render::compose_with_inspector(
             &render::FrameInput {
                 doc: &app.loaded.doc,
@@ -2039,7 +2081,7 @@ fn draw(app: &mut App, stdout: &mut std::io::Stdout) -> Result<(), String> {
     );
     app.hits = screen.hits;
     app.view_rows = visible;
-    app.page_rows = screen.body_rows;
+    app.page_rows = rows_per_page(&frame, screen.body_rows);
     app.detail_scroll = screen.detail_scroll;
     app.detail_scroll_max = screen.detail_scroll_max;
     app.detail_page_rows = screen.detail_page_rows;
@@ -2393,6 +2435,92 @@ mod tests {
             width,
             inspector,
         )
+    }
+
+    #[test]
+    fn narrow_tall_columns_fit_the_screen_with_wrapped_text() {
+        let doc = crate::render::tests::wrap_doc();
+        let banner = "could not read F:/source/petrofahed/app/run.json: the file is locked by another process";
+        let live = crate::team::Live {
+            agents: Some(crate::team::tests::agents(&[
+                ("w1:p1", "working"),
+                ("w1:p2", "idle"),
+                ("w1:p3", "working"),
+            ])),
+            ..crate::team::Live::default()
+        };
+        // the owner's 20% Herdr column today and on a big screen, and a short pane
+        for (w, h) in [(37usize, 56usize), (58, 87), (37, 30)] {
+            let visible = h - 1;
+            let mut scene = model::build(&doc, Some("A1·a1"), None, None, &model::ViewOpts::default());
+            scene.team = crate::team::view(&doc, &live);
+            set_budgets(
+                &mut scene,
+                Budgets { banner: Some(banner), stale: None, h, w, band_on: true, details_open: false, normal: true },
+            );
+            let frame = render::compose_with_inspector(
+                &render::FrameInput {
+                    doc: &doc,
+                    scene: &scene,
+                    selected: Some("A1·a1"),
+                    banner: Some(banner.into()),
+                    flash: None,
+                    stale_min: None,
+                    watching: true,
+                    herdr: None,
+                    prompt: None,
+                    messages: &[],
+                },
+                w,
+                render::InspectorMode::Compact,
+            );
+            let screen = screen_frame_mode(&frame, visible, w, 0, false, 0);
+            let plain = screen.lines.iter().map(|l| select::plain(l)).collect::<Vec<_>>();
+            let at = format!("{w}x{h}");
+            let dump = plain.join("\n");
+            assert_eq!(plain.len(), visible, "{at}\n{dump}");
+            for line in &plain {
+                assert!(unicode_width::UnicodeWidthStr::width(line.as_str()) <= w, "{at}: {line:?}\n{dump}");
+            }
+            // the inspector and the key footer are the last rows
+            let inspector = render::compact_inspector_rows(w);
+            assert!(plain[visible - 1].contains("d details"), "{at}\n{dump}");
+            assert!(plain[visible - 1 - inspector].starts_with('╭'), "{at}\n{dump}");
+            assert!(plain[visible - 2].starts_with('╰'), "{at}\n{dump}");
+            // band and team keep within a third of the pane each
+            let band = render::band_height(&scene, w);
+            let team = frame.team_end - frame.graph_end;
+            assert!(band <= visible / 3 && team <= visible / 3, "{at}: band {band} team {team}\n{dump}");
+            // every line of the stacked selection is on screen and clickable
+            let (first, end) = (frame.sel_line.unwrap(), frame.sel_end.unwrap());
+            assert!(end - first >= 3, "{at}: A1 stacks");
+            let hits = screen
+                .hits
+                .iter()
+                .filter(|h| matches!(&h.target, render::HitTarget::Row(k) if k == "A1·a1"))
+                .count();
+            assert_eq!(hits, end - first, "{at}: selection partly off screen\n{dump}");
+            if h >= 56 {
+                let text = plain.join(" ").split_whitespace().collect::<Vec<_>>().join(" ");
+                for want in ["⚠ record says working", "⚠ not in record", "WORKING", "IDLE", "1. CURRENT", "2. WAITING"] {
+                    assert!(text.contains(want), "{at}: {want:?} not on screen\n{dump}");
+                }
+                assert!(!plain[..visible - 1 - inspector].iter().any(|l| l.contains('…')), "{at}: cut with rows to spare\n{dump}");
+            }
+        }
+    }
+
+    #[test]
+    fn half_pages_move_by_the_rows_that_fit() {
+        let doc = crate::render::tests::wrap_doc();
+        let frame = composed_with(&doc, "A1·a1", 37, render::InspectorMode::Compact);
+        let lines = frame.row_end - frame.row_starts[0];
+        assert!(lines > frame.row_starts.len(), "rows wrap at 37 columns");
+        let page = rows_per_page(&frame, 20);
+        assert!(page >= 1 && page * lines <= 20 * frame.row_starts.len(), "page {page}");
+        assert!(page < 20, "a page of wrapped rows is fewer rows than lines");
+        let wide = composed_with(&tall_doc(None), "T00", 120, render::InspectorMode::Compact);
+        assert_eq!(rows_per_page(&wide, 20), 20, "one line per row: unchanged");
     }
 
     #[test]

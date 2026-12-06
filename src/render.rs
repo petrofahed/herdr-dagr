@@ -2438,19 +2438,6 @@ fn team_detail_wrapped(label: Option<&str>, text: &str, w: usize) -> Vec<String>
     text_block(&team_detail_segs(label, text), 5, indent, w, TEAM_FIELD_LINES)
 }
 
-fn team_member_lines(m: &MemberView, w: usize) -> Vec<String> {
-    let mut out = vec![team_head(m, w)];
-    if m.active {
-        if let Some(goal) = &m.goal {
-            out.push(team_detail(Some("Goal: "), goal, w));
-        }
-        if let Some(place) = &m.place {
-            out.push(team_detail(None, place, w));
-        }
-    }
-    out
-}
-
 /// A member with every field wrapped instead of cut.
 fn team_member_wrapped(m: &MemberView, w: usize) -> Vec<String> {
     let mut out = team_head_wrapped(m, w);
@@ -2515,33 +2502,48 @@ pub(crate) fn team_section(team: &TeamView, w: usize, budget: usize) -> Vec<Stri
             return fit;
         }
     }
-    // One-line ladder; the heading keeps its wrapped lines when they fit.
-    let extra = heading.len().saturating_sub(1);
-    let (form, heading) = match team_plan(&team.members, budget.saturating_sub(extra)) {
-        TeamForm::Hidden if extra > 0 => {
-            (team_plan(&team.members, budget), vec![team_heading(team, w)])
-        }
-        form => (form, heading),
-    };
+    // The one-line ladder decides who is shown; then, within the budget,
+    // fields are wrapped back in order of importance: the heading, active
+    // members' head rows (their flags), their goal and place, then the
+    // inactive members.
+    let form = team_plan(&team.members, budget);
     if form == TeamForm::Hidden {
         return Vec::new();
     }
-    let mut out = heading;
+    // (one-line form, wrapped form, priority) in drawing order
+    let mut parts: Vec<(Vec<String>, Vec<String>, u8)> =
+        vec![(vec![team_heading(team, w)], heading, 0)];
+    let member_parts = |m: &MemberView, parts: &mut Vec<(Vec<String>, Vec<String>, u8)>| {
+        parts.push((vec![team_head(m, w)], team_head_wrapped(m, w), if m.active { 1 } else { 3 }));
+        if m.active {
+            if let Some(goal) = &m.goal {
+                parts.push((
+                    vec![team_detail(Some("Goal: "), goal, w)],
+                    team_detail_wrapped(Some("Goal: "), goal, w),
+                    2,
+                ));
+            }
+            if let Some(place) = &m.place {
+                parts.push((vec![team_detail(None, place, w)], team_detail_wrapped(None, place, w), 2));
+            }
+        }
+    };
     match form {
         TeamForm::Full => {
             for m in &team.members {
-                out.extend(team_member_lines(m, w));
+                member_parts(m, &mut parts);
             }
         }
         TeamForm::Collapsed => {
             for m in &active {
-                out.extend(team_member_lines(m, w));
+                member_parts(m, &mut parts);
             }
-            out.push(team_rest(&idle, "idle", w));
+            let rest = vec![team_rest(&idle, "idle", w)];
+            parts.push((rest.clone(), rest, 9));
         }
         TeamForm::Heads(shown) => {
             for m in active.iter().take(shown) {
-                out.push(team_head(m, w));
+                parts.push((vec![team_head(m, w)], team_head_wrapped(m, w), 1));
             }
             let hidden: Vec<&MemberView> = team
                 .members
@@ -2550,12 +2552,28 @@ pub(crate) fn team_section(team: &TeamView, w: usize, budget: usize) -> Vec<Stri
                 .collect();
             if !hidden.is_empty() {
                 let word = if shown == active.len() { "idle" } else { "more" };
-                out.push(team_rest(&hidden, word, w));
+                let rest = vec![team_rest(&hidden, word, w)];
+                parts.push((rest.clone(), rest, 9));
             }
         }
         TeamForm::Header | TeamForm::Hidden => {}
     }
-    out
+    let mut total: usize = parts.iter().map(|(one, _, _)| one.len()).sum();
+    let mut wrapped = vec![false; parts.len()];
+    for prio in [0u8, 1, 2, 3] {
+        for (i, (one, full, p)) in parts.iter().enumerate() {
+            let grow = full.len().saturating_sub(one.len());
+            if *p == prio && total + grow <= budget {
+                wrapped[i] = true;
+                total += grow;
+            }
+        }
+    }
+    parts
+        .into_iter()
+        .zip(wrapped)
+        .flat_map(|((one, full, _), wrap)| if wrap { full } else { one })
+        .collect()
 }
 
 // ── frame composition ───────────────────────────────────────────────
@@ -2620,6 +2638,10 @@ pub struct Frame {
     /// End (exclusive) of the selected row's lines: a wrapped row takes
     /// several, and the viewport keeps all of them on screen.
     pub sel_end: Option<usize>,
+    /// First line of each trace row, in row order (empty in focus mode),
+    /// and the end of the last row's lines: page moves count rows.
+    pub row_starts: Vec<usize>,
+    pub row_end: usize,
     /// End of the run header (title, banner, summary band and spacer) at
     /// the top of the graph region. The interactive view pins these rows
     /// while the graph rows under them scroll; 0 when no band is drawn.
@@ -2900,6 +2922,8 @@ pub fn compose_with_inspector(input: &FrameInput, w: usize, inspector: Inspector
         .and_then(|s| scene.rows.iter().position(|r| r.key == s));
     let mut sel_line: Option<usize> = None;
     let mut sel_end: Option<usize> = None;
+    let mut row_starts: Vec<usize> = Vec::new();
+    let mut row_end = 0usize;
     let mut out = Vec::new();
 
     // header — title/meta across the full width, wrapped when long
@@ -2951,6 +2975,8 @@ pub fn compose_with_inspector(input: &FrameInput, w: usize, inspector: Inspector
                 compact_row(r, left_w, sel == Some(r.key.as_str()))
             };
             let start = base + left.len();
+            row_starts.push(start);
+            row_end = start + lines.len();
             if sel_row == Some(i) {
                 sel_line = Some(start);
                 sel_end = Some(start + lines.len());
@@ -2999,6 +3025,8 @@ pub fn compose_with_inspector(input: &FrameInput, w: usize, inspector: Inspector
                 compact_row(r, w, sel == Some(r.key.as_str()))
             };
             let start = out.len();
+            row_starts.push(start);
+            row_end = start + lines.len();
             if sel_row == Some(i) {
                 sel_line = Some(start);
                 sel_end = Some(start + lines.len());
@@ -3150,7 +3178,7 @@ pub fn compose_with_inspector(input: &FrameInput, w: usize, inspector: Inspector
         }
         out.push(l.render(None, false));
     }
-    Frame { lines: out, sel_line, sel_end, header_end, graph_end, team_end, detail_end, hits }
+    Frame { lines: out, sel_line, sel_end, row_starts, row_end, header_end, graph_end, team_end, detail_end, hits }
 }
 
 pub fn help_lines() -> Vec<String> {
@@ -3194,7 +3222,7 @@ pub fn help_lines() -> Vec<String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::model;
 
@@ -4439,7 +4467,7 @@ mod tests {
         assert_eq!(seg_text(&wrap_capped(&plain("one two"), 4, 4, 2)), vec!["one", "two"]);
     }
 
-    fn wrap_doc() -> Doc {
+    pub(crate) fn wrap_doc() -> Doc {
         serde_json::from_value(serde_json::json!({
             "dagr": 3,
             "run": {"id": "wrap", "title": "Saved searches for the whole app, shipped in three phases",
@@ -4635,9 +4663,10 @@ mod tests {
                 for line in &lines {
                     assert!(line.width() < w, "w={w}: {line:?}");
                 }
-                // whenever the Writer's head is drawn, its flag and state are too
-                let text = flowing(&lines);
-                if text.contains("Writer api-writer") {
+                // whenever the Writer's head is drawn, its STATE and its whole
+                // flag are too (the agent name yields first)
+                if lines.iter().any(|l| l.starts_with(" Writer")) {
+                    let text = flowing(&lines);
                     assert!(text.contains("IDLE") && text.contains("⚠ record says working"), "w={w} budget={budget}: {lines:#?}");
                 }
             }
