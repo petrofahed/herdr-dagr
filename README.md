@@ -289,13 +289,14 @@ nothing; its team heading says `alerts held by another view (pid N)`. When
 the holder quits, the next view takes over at once; when it stops renewing
 for 10 s, the lease is stale and the next view takes over. A view that takes
 over starts from the journal, like a restart: it does not resend delivered
-alerts and does send undelivered ones. A view that quits during a delivery
-keeps the lease until it goes stale, so its receipt lands first; a holder
-that hangs for over 10 s during a delivery can see that alert sent again by
-the next view. A restarted view can also send an alert again
-when its last journal entry is still undelivered: a receipt that was not
-written, or a delivery receipt that names an older onset than a later entry
-for the same condition. A Herdr that takes a prompt after the 5 s limit gets
+alerts and does send undelivered ones. A view that switches runs during a
+delivery keeps the lease until it goes stale, so its receipt lands first.
+A view that quits during a delivery leaves that alert without a receipt,
+and the next view sends it again once the lease is stale (10 s); so can a
+holder that hangs for over 10 s during a delivery. A restarted view can
+also send an alert again when its last journal entry is still undelivered:
+a receipt that was not written, or a delivery receipt that names an older
+onset than a later entry for the same condition. A Herdr that takes a prompt after the 5 s limit gets
 it again on the retry. Alerts judge only live
 Herdr state, never a worker is messaged, and the run file is never written.
 The team heading shows `alerts on · 2 sent · last 22:10 stopped f7274e`, or

@@ -400,13 +400,14 @@ at once never both win. The holder writes a new heartbeat every 3 s; a
 heartbeat older than 10 s is stale and another view may take the lease
 over. The holder is told by its token, not by its pid, which may be reused.
 A clean exit empties the file, so the next view takes over at once, except
-while a delivery is in flight: then the lease goes stale after 10 s, after
-its receipt. A view without the lease draws as usual, sends and journals
+while a delivery is in flight: then the lease is kept until it goes stale.
+After a run switch in the picker the receipt lands first; after a quit the
+alert has no receipt and the next view sends it again. A view without the lease draws as usual, sends and journals
 nothing, and its team heading says `alerts held by another view (pid N)`.
 A view that takes the lease over starts from the journal like a restart:
 delivered open alerts are not resent, undelivered ones are. Known edges: a
-holder that hangs for over 10 s while a delivery is in flight can have that
-alert sent again by the view that takes over. A restarted view sends again
+view that quits, or a holder that hangs for over 10 s, while a delivery is
+in flight can have that alert sent again by the view that takes over. A restarted view sends again
 an alert whose latest `alert_queued` entry has no receipt: the receipt was
 not written, or the `message_delivered` receipt names an older onset than a
 later `alert_queued` for the same condition. A
