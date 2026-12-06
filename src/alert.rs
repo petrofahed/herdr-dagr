@@ -489,6 +489,11 @@ impl Alerts {
                 .map(|t| t.since)
                 .or_else(|| self.inherited.get(&silent_base).map(|o| o.since))
                 .is_some_and(|since| real_activity.map_or(true, |a| a < epoch_secs(since)));
+            // Silent reads as off while this view has not yet watched the
+            // threshold and has seen no real activity. That is no clear: it
+            // must not make another view's open entry look stale.
+            let silence_unmeasured =
+                s.record_working && matches!(status, "working" | "unknown") && real_activity.is_none();
             let stopped = s.record_working && matches!(status, "idle" | "done");
             let conditions = [
                 (Condition::Stopped, stopped),
@@ -514,7 +519,9 @@ impl Alerts {
             for (condition, on) in conditions {
                 let base = base_of(condition);
                 if !on {
-                    self.cleared_at.insert(base, now);
+                    if !(condition == Condition::Silent && silence_unmeasured) {
+                        self.cleared_at.insert(base, now);
+                    }
                     continue;
                 }
                 active.insert(base.clone());
@@ -1323,6 +1330,37 @@ mod tests {
         let unknown: &[(&str, &str)] = &[("w1:p4", "unknown")];
         assert!(drive(&mut b, &d, &[(2500, Some(unknown)), (3099, Some(unknown))]).is_empty());
         assert_eq!(drive(&mut b, &d, &[(3100, Some(unknown)), (3200, Some(unknown))]).len(), 1);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn a_later_view_that_has_not_measured_a_silence_does_not_resend_it() {
+        let path = temp_run("silent-late-view", &owner_doc());
+        let d = doc(owner_doc());
+        let working: &[(&str, &str)] = &[("w1:p4", "working")];
+        let mut a = engine(&path, quick());
+        let mut b = engine(&path, quick());
+        // No record activity. A watches from 0 and alerts at 600; B starts
+        // at 300, so its own count reaches 600 s at 900. Before that, B's
+        // short count is no clear, so A's delivered entry is adopted.
+        let (mut sent_a, mut sent_b) = (Vec::new(), Vec::new());
+        for secs in (0..=1500).step_by(30) {
+            sent_a.extend(drive(&mut a, &d, &[(secs, Some(working))]));
+            if secs >= 300 {
+                sent_b.extend(drive(&mut b, &d, &[(secs, Some(working))]));
+            }
+        }
+        assert_eq!(sent_a.iter().map(|s| s.0).collect::<Vec<_>>(), [600], "{sent_a:?}");
+        assert!(sent_b.is_empty(), "B must not send A's silence at 900: {sent_b:?}");
+        // Real activity (a Herdr change) is a clear: the next silence is new,
+        // and exactly one view sends it.
+        let unknown: &[(&str, &str)] = &[("w1:p4", "unknown")];
+        let mut total = Vec::new();
+        for secs in (1530..=2400).step_by(30) {
+            total.extend(drive(&mut a, &d, &[(secs, Some(unknown))]));
+            total.extend(drive(&mut b, &d, &[(secs, Some(unknown))]));
+        }
+        assert_eq!(total.iter().map(|s| s.0).collect::<Vec<_>>(), [2130], "{total:?}");
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 

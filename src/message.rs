@@ -688,7 +688,10 @@ pub(crate) fn deliver_alert_with(
     if let Err(detail) = &result {
         record["detail"] = serde_json::Value::String(detail.clone());
     }
-    // A lost receipt must not turn a sent alert into a retry (a resend).
+    // A lost receipt does not make this view retry: the caller gets the
+    // prompt's own result. It can still cause one resend across a restart:
+    // the journal then holds the alert as queued without a delivery, so the
+    // next view reads it as undelivered and sends it again.
     let _ = append_json(&submission.journal, &record);
     result
 }
