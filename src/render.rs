@@ -440,7 +440,28 @@ fn head_min_width(row: &Row, name_prefix: usize) -> usize {
 /// Lines a stacked trace row may take: title, notes and the state line
 /// each get a few; past that the block ends with `…`.
 const ROW_TITLE_LINES: usize = 3;
-const ROW_NOTE_LINES: usize = 3;
+
+/// Lines a note block (the `⇠` notes) or a criteria block (`✓`) may take
+/// at `width` columns: enough for about 320 characters, at least six, so
+/// a normal ProjectLoop note or criteria line wraps in full even in a
+/// 37-column pane. Only a genuinely huge field ends with `…`.
+fn note_lines(width: usize) -> usize {
+    (320 / width.max(1)).max(6)
+}
+
+/// The row's annotations as wrapped blocks: the `⇠` notes (extra deps and
+/// the task note) and the `✓` criteria, each with its own cap.
+fn chip_blocks(chips: &[Seg], width: usize) -> Vec<Vec<Seg>> {
+    let (criteria, notes): (Vec<Seg>, Vec<Seg>) =
+        chips.iter().cloned().partition(|Seg(s, _)| s.trim_start().starts_with('✓'));
+    let mut out = Vec::new();
+    for block in [notes, criteria] {
+        if !block.is_empty() {
+            out.extend(wrap_capped(&block, width, width, note_lines(width)));
+        }
+    }
+    out
+}
 const ROW_META_LINES: usize = 2;
 
 /// Recursive projects are structural scope nodes, not task records. Keep the
@@ -550,7 +571,7 @@ fn project_stacked(row: &Row, w: usize, selected: bool) -> (Vec<String>, Option<
     let mut more: Vec<Vec<Seg>> = title_lines.into_iter().skip(1).collect();
     if rest > 0 {
         if !row.chips.is_empty() {
-            more.extend(wrap_capped(&row.chips, rest, rest, ROW_NOTE_LINES));
+            more.extend(chip_blocks(&row.chips, rest));
         }
         if !row.status.is_empty() {
             more.extend(wrap_capped(&row.status, rest, rest, ROW_META_LINES));
@@ -648,7 +669,8 @@ fn full_row(row: &Row, w: usize, selected: bool) -> (Vec<String>, Option<(usize,
         text.push(Seg("  ".into(), Style::plain()));
         text.extend(row.chips.iter().cloned());
     }
-    let text_lines = wrap_capped(&text, title_room, title_room, ROW_TITLE_LINES + ROW_NOTE_LINES);
+    let text_lines =
+        wrap_capped(&text, title_room, title_room, ROW_TITLE_LINES + 2 * note_lines(title_room));
     let model_lines = if row.model.width() <= 12 {
         vec![vec![Seg(row.model.clone(), Style::dim(style::MUTED))]]
     } else {
@@ -913,7 +935,7 @@ fn stacked_row(row: &Row, w: usize, selected: bool) -> (Vec<String>, Option<(usi
         more.extend(lines);
     }
     if !row.chips.is_empty() {
-        more.extend(wrap_capped(&row.chips, rest, rest, ROW_NOTE_LINES));
+        more.extend(chip_blocks(&row.chips, rest));
     }
     let mut meta: Vec<Seg> = Vec::new();
     let sep = |meta: &mut Vec<Seg>| {
@@ -4702,6 +4724,107 @@ pub(crate) mod tests {
                 assert!(text.contains("sidebar list with rename and delete actions for every saved search"), "w={w}: {text}");
             }
         }
+    }
+
+    /// A ProjectLoop-style task with a note and a criteria line of about
+    /// 200 characters each, as on the owner's sample run.
+    fn f12_doc() -> Doc {
+        serde_json::from_value(serde_json::json!({
+            "dagr": 3,
+            "run": {"id": "f12", "title": "Sample run"},
+            "projects": [{"id": "P1", "title": "Phase 1: owner view"}],
+            "tasks": [
+                {"id": "F11", "title": "impl: owner list", "kind": "impl", "owner": "writer",
+                 "project": "P1", "state": "done", "deps": [], "attempts": []},
+                {"id": "F12OWNER", "title": "impl: owner filter on the dashboard with saved owner preference",
+                 "kind": "impl", "owner": "writer", "project": "P1", "state": "working", "deps": ["F11"],
+                 "note": "waits on the reviewer's answer about whether the owner filter keeps its value between sessions or resets when the dashboard reloads after a deploy",
+                 "criteria": "checks and smoke green, reviewer approves the diff, the owner filter keeps its value after a reload, and the dashboard shows only the selected owner's rows in every phase view",
+                 "attempts": [{"id": "F12OWNER·a1", "n": 1, "state": "working", "actor": "writer",
+                               "model": "claude-opus-4.5·high"}]}
+            ]
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn notes_and_criteria_wrap_in_full_in_narrow_panes() {
+        let doc = f12_doc();
+        let task = &doc.tasks.as_ref().unwrap()[1];
+        let note = task.note.clone().unwrap();
+        let criteria = task.criteria.clone().unwrap();
+        let dense = |t: &str| t.chars().filter(|c| !c.is_whitespace()).collect::<String>();
+        for w in [37usize, 55] {
+            for mode in [InspectorMode::Full, InspectorMode::Compact] {
+                let scene = model::build(&doc, Some("F12OWNER·a1"), None, None, &model::ViewOpts::default());
+                let frame = compose_with_inspector(
+                    &FrameInput {
+                        doc: &doc,
+                        scene: &scene,
+                        selected: Some("F12OWNER·a1"),
+                        banner: None,
+                        flash: None,
+                        stale_min: None,
+                        watching: false,
+                        herdr: None,
+                        prompt: None,
+                        messages: &[],
+                    },
+                    w,
+                    mode,
+                );
+                let plain = plain_text(&frame);
+                let dump = plain.join("\n");
+                let graph = &plain[..frame.graph_end];
+                assert!(!graph.iter().any(|l| l.contains('…')), "w={w}: cut in the graph\n{dump}");
+                let text = dense(&flowing(graph));
+                assert!(text.contains(&dense(&format!("⇠ {note}"))), "w={w}: note\n{dump}");
+                assert!(text.contains(&dense(&format!("✓ {criteria}"))), "w={w}: criteria\n{dump}");
+                // the criteria start their own block, in the note's column
+                let note_at = graph.iter().position(|l| l.contains("⇠ waits")).expect(&dump);
+                let col = column_of(&graph[note_at], "⇠");
+                let crit = graph.iter().position(|l| l.contains("✓ checks")).expect(&dump);
+                assert_eq!(column_of(&graph[crit], "✓"), col, "w={w}\n{dump}");
+                for line in graph {
+                    assert!(line.width() <= w, "w={w}: {line:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_join_strip_counts_states_in_its_middle_density() {
+        let text = |segs: &[Seg]| segs.iter().map(|Seg(s, _)| s.as_str()).collect::<String>();
+        let seven = GateJoin { states: vec!["queued".to_string(); 7] };
+        let [full, counted, total] = join_candidates(&seven);
+        assert_eq!(text(&full), "○○○○○○○→");
+        assert_eq!(text(&counted), "○7→");
+        assert_eq!(text(&total), "7→1 ");
+        let mixed = GateJoin {
+            states: ["queued", "done", "blocked", "done", "mystery"].iter().map(|s| s.to_string()).collect(),
+        };
+        assert_eq!(text(&join_candidates(&mixed)[1]), "●2 ■1 ○1 ·1→", "known states in a fixed order, then unknown");
+        // the counted strip is the one row_head picks when the full strip
+        // does not fit but the counts do
+        let scene = model::build(&doc_with_join(), None, None, None, &model::ViewOpts::default());
+        let gate = scene.rows.iter().find(|r| r.join.is_some()).expect("gate row");
+        let head = 3 + gate.name.width().min(4);
+        let mut line = Line::new(40);
+        let room_for_counts = seg_width(&join_candidates(gate.join.as_ref().unwrap())[1]) + head;
+        row_head(&mut line, gate, 0, room_for_counts, false, 4);
+        let drawn = crate::select::plain(&line.render(None, false));
+        assert!(drawn.starts_with("○7→"), "{drawn:?}");
+    }
+
+    fn doc_with_join() -> Doc {
+        let mut tasks: Vec<serde_json::Value> = (1..=7)
+            .map(|i| serde_json::json!({"id": format!("L{i}"), "title": "lane", "kind": "impl",
+                                        "state": "queued", "deps": [], "attempts": []}))
+            .collect();
+        tasks.push(serde_json::json!({"id": "G", "title": "join", "kind": "gate", "state": "queued",
+                                      "deps": (1..=7).map(|i| format!("L{i}")).collect::<Vec<_>>(),
+                                      "attempts": []}));
+        serde_json::from_value(serde_json::json!({"dagr": 3, "run": {"id": "join"}, "tasks": tasks})).unwrap()
     }
 
     #[test]

@@ -1,8 +1,10 @@
 //! Wrapping must not touch a frame where everything already fits: these
 //! records render byte-identical to v0.4.0 (b4f5cfd) at wide widths. The
 //! hashes are FNV-1a of `dagr view --snapshot --width N` output captured
-//! from b4f5cfd in CI, for every record × width whose old frame had no `…`
-//! (example 09 is left out: its team widens the sidecar by design).
+//! from b4f5cfd in CI, for every record × width (100, 120, 146, 160, 200)
+//! whose old frame had no `…`: 32 frames. Example 09 is left out (its team
+//! widens the sidecar by design), and so is `samples/states.json` (every
+//! one of its old frames cut something).
 
 use std::process::Command;
 
@@ -16,9 +18,7 @@ const RECORDS: &[(&str, &str)] = &[
     ("06", include_str!("../skills/dagr-producer/examples/06-evidence-tiers.json")),
     ("07", include_str!("../skills/dagr-producer/examples/07-answer-question.json")),
     ("08", include_str!("../skills/dagr-producer/examples/08-project-scopes-and-message.json")),
-    ("09", include_str!("../skills/dagr-producer/examples/09-purpose-phases-and-team.json")),
     ("run", include_str!("../samples/run.json")),
-    ("states", include_str!("../samples/states.json")),
 ];
 
 fn fnv(bytes: &[u8]) -> u64 {
