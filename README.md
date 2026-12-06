@@ -2,7 +2,11 @@
 
 Your agent swarm as a live DAG, in a [herdr](https://herdr.dev) pane.
 
-[![the compact dagr cockpit at 72 columns: trace above a docked active-work inspector](assets/pane-cockpit.png)](https://raw.githubusercontent.com/aemrebarut/herdr-dagr/main/assets/pane-cockpit.png)
+> Fork of [aemrebarut/herdr-dagr](https://github.com/aemrebarut/herdr-dagr),
+> with run purpose and phases, a team section and alerts to the Lead.
+> Installs below fetch this fork.
+
+[![the compact dagr cockpit at 72 columns: trace above a docked active-work inspector](assets/pane-cockpit.png)](https://raw.githubusercontent.com/petrofahed/herdr-dagr/main/assets/pane-cockpit.png)
 
 > *Dagr* is the Norse personification of day: he rides across the sky once
 > per cycle and illuminates everything below. Also, it's a DAG. With herdr's r.
@@ -25,15 +29,15 @@ actually checked the result.
 Ask your agent to read this README. Feeling lazy? Copy this prompt:
 
 ```
-Read https://raw.githubusercontent.com/aemrebarut/herdr-dagr/main/README.md
+Read https://raw.githubusercontent.com/petrofahed/herdr-dagr/main/README.md
 and tell me what it does and whether it fits the way I run agents.
 ```
 
 ### No more questions, how do I get this?
 
 ```sh
-herdr plugin install aemrebarut/herdr-dagr                            # prebuilt on released tags
-npx skills add aemrebarut/herdr-dagr --skill dagr-producer -g         # teach your agent to feed it
+herdr plugin install petrofahed/herdr-dagr                            # prebuilt on released tags
+npx skills add petrofahed/herdr-dagr --skill dagr-producer -g         # teach your agent to feed it
 ```
 
 The last command is what makes the pane useful: it installs the producer
@@ -99,7 +103,7 @@ Install the producer skill into your agent. It teaches any agent to
 write and maintain the run file:
 
 ```sh
-npx skills add aemrebarut/herdr-dagr --skill dagr-producer -g
+npx skills add petrofahed/herdr-dagr --skill dagr-producer -g
 ```
 
 For an agent without a skill system, paste the file into its
@@ -194,11 +198,16 @@ summary band under the title: the purpose in one or two lines, then one line
 per phase (top-level project) such as `2. WAITING   Phase 2: UI · after 1 —
 We show saved searches in the sidebar.` The state comes from the same tally
 as the project row: COMPLETE (all done, or done and canceled), RETIRED (all
-canceled), CURRENT (something moving, needing attention, or ready), WAITING
-(nothing can start until a prerequisite phase or dependency finishes), EMPTY
-(no tasks). The band takes at most a third of the pane; on a short pane the
-purpose goes first, then the phases fold into one line, then the band goes,
-before the graph loses a row. `p` hides or shows it.
+canceled), CURRENT (something working, in review, blocked, lost, unverified,
+needing an answer, failed or rejected; or nothing like that, but a task is
+ready or unassigned and every phase it depends on is finished), WAITING
+(nothing like that is happening, and a phase it depends on is unfinished,
+even when some of its own tasks are ready, or none of its open tasks is
+ready or unassigned), EMPTY (no tasks). The band takes at most a third of
+the pane and stays pinned under the title while the graph scrolls; on a
+short pane the purpose goes first, then the phases fold into one line, then
+the band goes, before the graph loses a row. `p` hides or shows it, also
+while details are open.
 
 A run that lists its `team` gets a team section: one block per session, in
 record order. An active member (Herdr says working or blocked, or the record
@@ -212,7 +221,9 @@ record` marks a pane Herdr shows working with no working or review task for
 it (never the orchestrator: the member on `run.orchestrator.pane`, else a
 role with the word "lead"). When a member names no `branch`, dagr asks git
 for the branch of its worktree (or of the folder Herdr reports), on its own
-thread, every ten seconds at most. At wide widths the team is a panel under
+thread, every ten seconds at most. Each git call has a 0.8 s limit; on
+Windows, where `git` is often a launcher, a timed-out call can leave the
+real git running in the background until it exits. At wide widths the team is a panel under
 the attention queue; in the narrower cockpit it docks above the inspector,
 takes at most a third of the pane, and folds idle members first, then keeps
 one line per active member. It gives way to the detail view and an open
@@ -247,9 +258,14 @@ alert counts as sent only once Herdr took it: a failed delivery (a Herdr
 call over 5 s counts) retries 30 s and 60 s later, then every 5 minutes,
 for as long as its condition lasts (a restarted view sends it too), and the
 heading shows `alerts: N undelivered (error)`. A failed alert never holds up
-a new one. Two views that both find the same alert due in the same instant
-can still both send it, and a Herdr that takes a prompt after the 5 s limit
-gets it again on the retry. Alerts judge only live
+a new one. Run exactly one `--alert-lead` view per run: a second view only
+takes over alerts the first one has already delivered, so it sends the same
+alert again while the first view's delivery is still running (up to 5 s) or
+backing off after a failure. A restarted view can also send an alert again
+when its last journal entry is still undelivered: a receipt that was not
+written, or a delivery receipt that names an older onset than a later entry
+for the same condition. A Herdr that takes a prompt after the 5 s limit gets
+it again on the retry. Alerts judge only live
 Herdr state, never a worker is messaged, and the run file is never written.
 The team heading shows `alerts on · 2 sent · last 22:10 stopped f7274e`, or
 `alerts: no orchestrator` when the run names none. Without the flag nothing
@@ -261,7 +277,7 @@ it. Press `d` or `esc` to return to the exact graph position.
 
 At wide widths, the same graph and inspector gain a right-hand attention queue:
 
-[![the wide dagr sidecar: trace and attention queue above the compact active-work inspector](assets/pane-sidecar.png)](https://raw.githubusercontent.com/aemrebarut/herdr-dagr/main/assets/pane-sidecar.png)
+[![the wide dagr sidecar: trace and attention queue above the compact active-work inspector](assets/pane-sidecar.png)](https://raw.githubusercontent.com/petrofahed/herdr-dagr/main/assets/pane-sidecar.png)
 
 Both PNGs are 2× mobile-friendly exports of real renderer output. The SVG
 source captures live beside them and remain regenerable with
@@ -320,9 +336,9 @@ path.
 ## Install
 
 ```sh
-herdr plugin install aemrebarut/herdr-dagr   # checksum-verified prebuilt on released tags
+herdr plugin install petrofahed/herdr-dagr   # checksum-verified prebuilt on released tags
 herdr plugin action invoke open-dagr --plugin herdr-dagr
-npx skills add aemrebarut/herdr-dagr --skill dagr-producer -g   # teach your agent to feed it
+npx skills add petrofahed/herdr-dagr --skill dagr-producer -g   # teach your agent to feed it
 ```
 
 Released revisions download a matching binary for macOS (Apple or Intel),
@@ -397,7 +413,7 @@ Cargo is required only when building from source.
 - [`skills/dagr-producer/`](skills/dagr-producer/SKILL.md): the skill
   that teaches any agent to set up and maintain a run graph against the
   contract, looping on `dagr check` for feedback. Install it with
-  `npx skills add aemrebarut/herdr-dagr --skill dagr-producer -g`, or
+  `npx skills add petrofahed/herdr-dagr --skill dagr-producer -g`, or
   print the bundled copy with `dagr --skill`. Its `examples/` are held
   strict-clean by the test suite.
 - [`assets/`](assets/): mobile-friendly README PNGs and their SVG source
@@ -405,6 +421,16 @@ Cargo is required only when building from source.
   [`scripts/snapshot-svg.py`](scripts/snapshot-svg.py).
 
 ## Status
+
+**v0.4.0** (this fork). Contract v3 gains optional descriptive fields:
+`run.purpose`, project and task `description`, and a `team` list. A summary
+band under the title shows the purpose and one line per phase; it stays
+pinned while the graph scrolls. A team section shows each session's role,
+agent, live Herdr state, work, goal and branch, from the socket link or a
+`herdr agent list` poller on Windows. `dagr view --alert-lead` tells the
+orchestrator when a session stops, goes silent, waits for input or falls out
+of step with the record, once per state change and only after Herdr took the
+message. Installs fetch this fork's releases.
 
 **v0.3.1.** Long graphs now scroll inside their own vertical region;
 selected-item detail and command hints remain docked regardless of graph
