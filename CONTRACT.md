@@ -346,6 +346,56 @@ the member; never for the orchestrator, the member on
 Like every Herdr hint, these never change task state. A missing `branch` is
 read from git for the member's `worktree` (or Herdr's folder for its pane).
 
+**Alerts to the Lead (opt-in).** `dagr view --alert-lead` (or
+`DAGR_ALERT_LEAD=1`) makes the view a read-only PM for the orchestrator. It
+watches each team member with a pane that is not the orchestrator, plus each
+working attempt whose `locator.pane` is not the orchestrator's, and tells
+`run.orchestrator` when one of them:
+
+- **stopped**: the record says working (no result) while Herdr says idle or
+  done, for at least the grace (`--alert-grace SECS`, default 60);
+- **silent**: the record says working, Herdr says working or unknown, and
+  nothing moved for `--alert-silent SECS` (default 600). Activity is the
+  latest of the attempt's `liveness.last_output_at`, its `started_at`,
+  `ended_at` and events, and the last Herdr state change the view saw for
+  that pane. A silence already alerted lasts until real activity after it,
+  so a new view does not resend it;
+- **waiting**: Herdr says blocked for at least the grace;
+- **out of step**: the `⚠ not in record` flag holds for at least the grace
+  (`⚠ record says working` is the stopped alert, never a second one).
+
+Ages use the wall clock, never `generated_at`, and only live Herdr state
+counts: in the record-only fallback nothing is judged. Each alert is one
+plain line starting `dagr alert`; alerts due together go as one message,
+one message at a time, through the same channel as `m`. Before sending,
+each alert is appended to the adjacent `messages.jsonl` as `alert_queued`
+with `key` = `pane|task/attempt|condition|onset_ms`, followed by the usual
+`message_delivered` / `message_delivery_failed` receipt. When an alerted
+condition is seen clear, an `alert_cleared` line with the same key follows.
+An alert counts as sent only once a message holding it was delivered (its
+`alert_queued` id has a `message_delivered` receipt). The same unbroken
+condition is delivered once, also across a restart of the view and between
+two views of one run: a delivered alert whose key is still open (no later
+`alert_cleared`) is not sent again, and the journal is re-read just before
+each send. A view does not take over another view's open entry older than a
+clear it saw itself. Once a condition clears, its return is a new alert.
+Alerts due together share one message of at most 32 KiB (more go in the next
+message; a line over 1 KiB is cut). A failed delivery, including a Herdr
+prompt call over 5 s, leaves its alerts undelivered: each retries 30 s and
+60 s later, then every 5 minutes, while its condition lasts, and a restarted
+view re-sends it; the heading shows `alerts: N undelivered (error)`. A clear
+drops a pending alert, and an alert backing off never delays a new one,
+which goes in the next message. Known edges: two views that find the same
+alert due in the same instant can both send it, and a Herdr that accepts a
+prompt after the 5 s limit receives it again on the retry.
+Without `run.orchestrator` nothing is sent and the team heading says
+`alerts: no orchestrator`; otherwise it shows `alerts on · N sent · last …`.
+Delivery refuses any target other than the record's current orchestrator,
+and no alert is about the orchestrator's own pane (`run.orchestrator.pane`,
+the member whose agent is `run.orchestrator.agent`, or the Lead found by
+role). Alerts never reach a worker, and the run file is never written.
+`--snapshot` never sends.
+
 **v1/v2 migration:** none required for reading. Write `"dagr": 3` for new
 documents. Add `run.orchestrator` to enable messages, and omit legacy
 top-level `actions`; the pane never executes them in any readable version.

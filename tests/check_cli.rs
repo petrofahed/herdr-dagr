@@ -706,6 +706,50 @@ fn durations_are_terminal_only_and_rework_is_cause_based() {
 
 // ── view --snapshot robustness: hostile-but-parsing inputs must not panic ──
 
+#[test]
+fn snapshot_never_sends_alerts_and_is_unchanged_by_the_flag() {
+    let dir = std::env::temp_dir().join(format!(
+        "dagr-alert-snap-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("run.json");
+    let doc = serde_json::json!({
+        "dagr": 3, "generated_at": "2026-12-05T22:00:00Z",
+        "run": {"id": "r", "title": "alerts", "orchestrator": {"pane": "w1:p1"}},
+        "tasks": [{"id": "BUILD", "title": "build", "state": "working", "deps": [],
+                   "attempts": [{"id": "b1", "n": 1, "actor": "Writer", "state": "working",
+                                 "locator": {"pane": "w1:p2"}, "started_at": "2026-12-05T20:00:00Z"}]}],
+        "team": [{"role": "Lead", "pane": "w1:p1"}, {"role": "Writer", "pane": "w1:p2"}]
+    });
+    let raw = serde_json::to_vec_pretty(&doc).unwrap();
+    std::fs::write(&path, &raw).unwrap();
+    let snap = |extra: &[&str], env: Option<&str>| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_dagr"));
+        command.args(["view", path.to_str().unwrap(), "--snapshot", "--width", "100"]).args(extra);
+        command.env_remove("DAGR_ALERT_LEAD").env_remove("DAGR_WORKING_GLYPH");
+        if let Some(v) = env {
+            command.env("DAGR_ALERT_LEAD", v);
+        }
+        let out = command.output().unwrap();
+        (out.status.code().unwrap_or(-1), out.stdout)
+    };
+    let (code, plain) = snap(&[], None);
+    assert_eq!(code, 0);
+    assert!(!plain.is_empty());
+    assert_eq!(snap(&["--alert-lead"], None), (0, plain.clone()));
+    assert_eq!(snap(&["--alert-lead", "--alert-grace", "1", "--alert-silent", "1"], None), (0, plain.clone()));
+    assert_eq!(snap(&[], Some("1")), (0, plain.clone()));
+    assert!(!dir.join("messages.jsonl").exists(), "--snapshot never sends");
+    assert_eq!(std::fs::read(&path).unwrap(), raw, "the run file is untouched");
+    // Thresholds alone, or without a number, are usage errors.
+    assert_eq!(snap(&["--alert-grace", "5"], None).0, 2);
+    assert_eq!(snap(&["--alert-lead", "--alert-silent", "soon"], None).0, 2);
+    assert_eq!(snap(&["--alert-lead", "--alert-grace", "0"], None).0, 2);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 fn run_snapshot(doc: &str, extra: &[&str]) -> (i32, String) {
     run_snapshot_with_working_glyph(doc, extra, None)
 }

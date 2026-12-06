@@ -472,6 +472,26 @@ directive/resolution event. Do not edit `messages.jsonl`; dagr owns that
 append-only delivery journal. Your event is the durable project-memory link
 back to it.
 
+### Handle a dagr alert
+
+When the owner runs `dagr view --alert-lead`, the view also tells you (and
+only you, the `run.orchestrator`) when a session needs attention. Each
+alert is one line starting `dagr alert`, several to a message when they
+fall due together:
+
+```text
+dagr alert: Reviewer f7274e (w2:p4) stopped without a result on PL365REVIEW — record working, Herdr done since 22:10Z.
+dagr alert: Writer api-writer (w2:p2) silent on A1 — record working, no activity for 10m (since 21:58Z).
+```
+
+Conditions: **stopped** (your record says working, Herdr idle or done),
+**silent** (no output, state change or Herdr change for the silent time),
+**waiting** (Herdr blocked), **out of step** (Herdr working, nothing in your
+record). Each state change is sent once. dagr takes no action and never
+writes the run file: you decide whether to nudge, reassign or ask the owner,
+then record what happened as usual. Keep `liveness.last_output_at` current
+for working attempts so a busy session is not reported silent.
+
 ### Customize the three prompt starters when asked
 
 There is no onboarding step. The built-ins (Use judgment, Get guidance,

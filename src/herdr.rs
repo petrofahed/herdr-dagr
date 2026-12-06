@@ -510,7 +510,6 @@ pub fn prompt(target: &str, text: &str) -> Result<(), String> {
 }
 
 /// Herdr uses a CLI transport on platforms without Unix-domain sockets.
-#[cfg(any(not(unix), test))]
 fn prompt_cli_args<'a>(target: &'a str, text: &'a str) -> [&'a str; 4] {
     ["agent", "prompt", target, text]
 }
@@ -525,15 +524,60 @@ pub(crate) fn select_prompt_cli_bin(configured: Option<std::ffi::OsString>) -> s
 
 #[cfg(any(not(unix), test))]
 fn prompt_cli_at(bin: &std::ffi::OsStr, target: &str, text: &str) -> Result<(), String> {
-    let output = std::process::Command::new(bin)
-        .args(prompt_cli_args(target, text))
-        .output()
-        .map_err(|e| format!("cannot launch herdr: {e}"))?;
-    if output.status.success() {
-        Ok(())
-    } else {
-        let detail = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        Err(if detail.is_empty() { "herdr prompt failed".into() } else { detail })
+    prompt_cli_scoped(bin, &[], target, text)
+}
+
+/// `herdr [scope] agent prompt <target> <text>`; `scope` is empty or
+/// `--session NAME` (the same scope the team poller lists with).
+fn prompt_cli_scoped(
+    bin: &std::ffi::OsStr,
+    scope: &[&str],
+    target: &str,
+    text: &str,
+) -> Result<(), String> {
+    let mut cmd = std::process::Command::new(bin);
+    cmd.args(scope).args(prompt_cli_args(target, text));
+    run_prompt_bounded(cmd, PROMPT_TIMEOUT)
+}
+
+/// One `herdr … agent prompt` call may take this long; a slower one is
+/// killed and counts as a failed delivery.
+pub(crate) const PROMPT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Run a prompt command with no stdin or stdout, bounded by `timeout`.
+/// Stderr (capped) becomes the error detail. Its reader thread is never
+/// joined, so a grandchild holding the pipe cannot wedge the caller.
+fn run_prompt_bounded(mut cmd: std::process::Command, timeout: std::time::Duration) -> Result<(), String> {
+    use std::process::Stdio;
+    let start = std::time::Instant::now();
+    cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
+    let mut child = cmd.spawn().map_err(|e| format!("cannot launch herdr: {e}"))?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    if let Some(mut pipe) = child.stderr.take() {
+        std::thread::spawn(move || {
+            let _ = tx.send(crate::team::read_capped(&mut pipe, 64 * 1024).unwrap_or_default());
+        });
+    }
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => return Ok(()),
+            Ok(Some(_)) => {
+                let err = rx.recv_timeout(std::time::Duration::from_millis(200)).unwrap_or_default();
+                let detail = String::from_utf8_lossy(&err).trim().to_string();
+                return Err(if detail.is_empty() { "herdr prompt failed".into() } else { detail });
+            }
+            Ok(None) if start.elapsed() < timeout => std::thread::sleep(std::time::Duration::from_millis(10)),
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("herdr prompt timed out after {}s", timeout.as_secs()));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("herdr prompt: {e}"));
+            }
+        }
     }
 }
 
@@ -541,6 +585,51 @@ fn prompt_cli_at(bin: &std::ffi::OsStr, target: &str, text: &str) -> Result<(), 
 pub fn prompt(target: &str, text: &str) -> Result<(), String> {
     let bin = select_prompt_cli_bin(std::env::var_os("HERDR_BIN_PATH"));
     prompt_cli_at(&bin, target, text)
+}
+
+/// Queue a dagr alert to the orchestrator. A view reading a named Herdr
+/// session (`--herdr-session`) prompts through that session's CLI, so the
+/// alert reaches the session whose panes it watched; otherwise as
+/// [`prompt`].
+pub fn prompt_in(session: Option<&str>, target: &str, text: &str) -> Result<(), String> {
+    match session.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(name) => {
+            let bin = select_prompt_cli_bin(std::env::var_os("HERDR_BIN_PATH"));
+            prompt_cli_scoped(&bin, &["--session", name], target, text)
+        }
+        None => prompt(target, text),
+    }
+}
+
+#[cfg(test)]
+mod bounded_tests {
+    use super::*;
+
+    fn shell(script_unix: &str, script_windows: &str) -> std::process::Command {
+        if cfg!(windows) {
+            let mut c = std::process::Command::new("cmd");
+            c.args(["/C", script_windows]);
+            c
+        } else {
+            let mut c = std::process::Command::new("sh");
+            c.args(["-c", script_unix]);
+            c
+        }
+    }
+
+    #[test]
+    fn a_hung_prompt_is_killed_and_counts_as_a_failure() {
+        let start = std::time::Instant::now();
+        let slow = shell("sleep 5", "ping -n 6 127.0.0.1 >NUL");
+        let r = run_prompt_bounded(slow, std::time::Duration::from_millis(300));
+        assert!(r.unwrap_err().contains("timed out"));
+        assert!(start.elapsed() < std::time::Duration::from_secs(3), "{:?}", start.elapsed());
+        assert_eq!(run_prompt_bounded(shell("exit 0", "exit /b 0"), PROMPT_TIMEOUT), Ok(()));
+        let failing = shell("echo nope >&2; exit 1", "echo nope 1>&2 & exit /b 1");
+        assert_eq!(run_prompt_bounded(failing, PROMPT_TIMEOUT), Err("nope".to_string()));
+        let missing = std::process::Command::new("dagr-test-no-such-herdr");
+        assert!(run_prompt_bounded(missing, PROMPT_TIMEOUT).unwrap_err().starts_with("cannot launch herdr"));
+    }
 }
 
 // ── tests: envelope fixtures from a live protocol-19 daemon ─────────
@@ -750,6 +839,12 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(&log).unwrap().lines().collect::<Vec<_>>(),
             ["agent", "prompt", "wX:p1", "hello world"]
+        );
+        // alerts in a named session prompt through that session
+        prompt_cli_scoped(&selected, &["--session", "team-live"], "wX:p1", "dagr alert: x").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&log).unwrap().lines().collect::<Vec<_>>(),
+            ["--session", "team-live", "agent", "prompt", "wX:p1", "dagr alert: x"]
         );
         let _ = std::fs::remove_dir_all(dir);
     }
