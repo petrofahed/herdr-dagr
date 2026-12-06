@@ -3309,11 +3309,16 @@ mod tests {
                 scene.rows.iter().filter(|r| r.selectable).count(),
                 "w={w}: every selectable row has hits"
             );
+            // a wrapped queue label is clickable on each of its lines
             let queue = f
                 .hits
                 .iter()
-                .filter(|h| matches!(h.target, HitTarget::Task(_)))
-                .count();
+                .filter_map(|h| match &h.target {
+                    HitTarget::Task(t) => Some(t.clone()),
+                    _ => None,
+                })
+                .collect::<std::collections::BTreeSet<_>>()
+                .len();
             let expect_queue = if w >= FOLD_WIDTH { scene.queue.len() } else { 0 };
             assert_eq!(queue, expect_queue, "w={w}: queue hits only in the sidecar");
             for h in &f.hits {
@@ -4167,8 +4172,8 @@ mod tests {
         assert!(plain.contains(&" Writer  pl-writer  IDLE  Implementing the change ⚠ record".to_string()), "{plain:#?}");
         assert!(plain.contains(&"                          says working".to_string()), "{plain:#?}");
         let plain = team_plain(&team_frame(&doc, &live, 50, InspectorMode::Compact, None));
-        assert!(plain.contains(&" Writer  pl-writer  IDLE  Implementing the".to_string()), "{plain:#?}");
-        assert!(plain.contains(&"   change ⚠ record says working".to_string()), "{plain:#?}");
+        assert!(plain.contains(&" Writer  pl-writer  IDLE  Implementing the change".to_string()), "{plain:#?}");
+        assert!(plain.contains(&"   ⚠ record says working".to_string()), "{plain:#?}");
         // a budget too small for the wrapped head keeps the flag on one line
         let view = team::view(&doc, &live).unwrap();
         let heads = plain_lines(&team_section(&view, 50, 3));
@@ -4523,6 +4528,9 @@ mod tests {
                 flowing(&plain[frame.graph_end..frame.team_end])
             };
             let all = flowing(body);
+            // wide glyphs wrap without spaces: compare them without spacing
+            let dense: String = all.chars().filter(|c| !c.is_whitespace()).collect();
+            assert!(dense.contains("数据迁移计划和验证步骤说明🚀launch"), "w={w}: {dump}");
             for want in [
                 "Saved searches for the whole app, shipped in three phases",
                 "the file is locked by another process",
@@ -4532,7 +4540,6 @@ mod tests {
                 "We show saved searches in the sidebar and let people rename them.",
                 "store saved searches in the database with an owner column",
                 "waits on the schema review from the database owner",
-                "数据迁移计划和验证步骤说明 🚀 launch",
                 "sidebar list with rename and delete actions for every saved search",
             ] {
                 assert!(all.contains(want), "w={w}: missing {want:?}\n{dump}");
@@ -4641,23 +4648,5 @@ mod tests {
                 let _ = wrap_frame(&doc, w, mode, None);
             }
         }
-    }
-
-    #[test]
-    fn preview_wrap_frames_temporary() {
-        let doc = wrap_doc();
-        let ex: Doc = serde_json::from_str(include_str!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/skills/dagr-producer/examples/09-purpose-phases-and-team.json"
-        )))
-        .unwrap();
-        let mut out = String::new();
-        for w in [37usize, 58, 81, 160] {
-            out.push_str(&format!("\n===== wrap w={w} compact A1\n"));
-            out.push_str(&plain_text(&wrap_frame(&doc, w, InspectorMode::Compact, Some("A1·a1"))).join("\n"));
-            out.push_str(&format!("\n===== ex09 w={w}\n"));
-            out.push_str(&plain_text(&wrap_frame(&ex, w, InspectorMode::Compact, None)).join("\n"));
-        }
-        panic!("PREVIEW{out}\nEND PREVIEW");
     }
 }
