@@ -441,20 +441,39 @@ impl Alerts {
         }
     }
 
-    /// One lease step. Taking the lease over is a restart: the view forgets
-    /// its alerts and clears and reads the journal as it is now (it keeps
-    /// only the Herdr state changes it saw). Losing the lease forgets too.
+    /// One lease step. A view on standby observes like the holder (its
+    /// conditions, onsets and clears) but journals and sends nothing. On
+    /// taking the lease over it reads the journal as it is now, like a
+    /// restart, except that an open entry no newer than a clear it saw is
+    /// stale: its return is a new alert.
     fn lease_step(&mut self, now: SystemTime) -> bool {
         let was = *self.lease.state() == Lease::Held;
         let held = *self.lease.poll(now) == Lease::Held;
         if held != was {
-            self.tracks.clear();
-            self.cleared_at.clear();
             self.inflight = None;
             self.hold_until = None;
             self.last_error = None;
-            self.inherited =
-                if held { open_alerts(&self.path, self.run_id.as_deref()) } else { HashMap::new() };
+            self.inherited = HashMap::new();
+            if held {
+                let cleared = &self.cleared_at;
+                let open: HashMap<String, Open> = open_alerts(&self.path, self.run_id.as_deref())
+                    .into_iter()
+                    .filter(|(base, o)| cleared.get(base).map_or(true, |c| o.since > *c))
+                    .collect();
+                // A condition watched on standby takes the journal's episode.
+                for (base, o) in open {
+                    match self.tracks.get_mut(&base) {
+                        Some(t) => {
+                            t.since = o.since;
+                            t.queued = true;
+                            t.delivered = o.delivered;
+                        }
+                        None => {
+                            self.inherited.insert(base, o);
+                        }
+                    }
+                }
+            }
         }
         held
     }
@@ -486,28 +505,14 @@ impl Alerts {
     /// is evaluated and every held condition keeps its state.
     pub fn observe(&mut self, doc: &Doc, agents: Option<&Agents>, now: SystemTime) {
         self.orchestrator = message::orchestrator_target(doc).is_some();
-        let held = self.lease_step(now);
+        // Without the lease this view journals nothing (and never sends).
+        let holder = self.lease_step(now);
         let Some(agents) = agents else {
             self.live = false;
             return;
         };
         self.live = true;
         let subjects = subjects(doc, agents);
-        // Herdr state changes are activity. Every view keeps them, so one
-        // that takes the lease over measures silence like the one before.
-        for s in &subjects {
-            if let Some(status) = agents.get(&s.pane).map(|seen| live_state(&seen.status)) {
-                let seen = self.seen.entry(s.pane.clone()).or_insert(Seen { status, changed: None, first: now });
-                if seen.status != status {
-                    seen.status = status;
-                    seen.changed = Some(now);
-                }
-            }
-        }
-        if !held {
-            // another view sends: this one judges and journals nothing
-            return;
-        }
         let mut active: HashSet<String> = HashSet::new();
         let mut unread: HashSet<String> = HashSet::new();
         for s in &subjects {
@@ -516,7 +521,11 @@ impl Alerts {
                 unread.insert(s.pane.clone());
                 continue;
             };
-            let Some(seen) = self.seen.get(&s.pane) else { continue };
+            let seen = self.seen.entry(s.pane.clone()).or_insert(Seen { status, changed: None, first: now });
+            if seen.status != status {
+                seen.status = status;
+                seen.changed = Some(now);
+            }
             let real_activity = [s.record_activity, seen.changed.map(epoch_secs)].into_iter().flatten().max();
             let last_activity = real_activity.unwrap_or_else(|| epoch_secs(seen.first));
             let quiet = epoch_secs(now).saturating_sub(last_activity).max(0) as u64;
@@ -595,7 +604,7 @@ impl Alerts {
             .collect();
         for base in ended {
             if let Some(t) = self.tracks.remove(&base) {
-                if t.queued {
+                if t.queued && holder {
                     self.journal_clear(&base, t.since);
                 }
             }
@@ -608,7 +617,9 @@ impl Alerts {
             .collect();
         for (base, since) in stale {
             self.inherited.remove(&base);
-            self.journal_clear(&base, since);
+            if holder {
+                self.journal_clear(&base, since);
+            }
         }
     }
 
@@ -1316,7 +1327,7 @@ mod tests {
     }
 
     #[test]
-    fn a_view_does_not_adopt_an_entry_older_than_a_clear_it_saw() {
+    fn a_late_receipt_older_than_a_clear_is_not_adopted() {
         let path = temp_run("stale-adopt", &run_doc());
         let d = doc(run_doc());
         let mut b = engine(&path, quick());
@@ -1590,6 +1601,79 @@ mod tests {
             assert_eq!(race(at(100)), 1, "a stale lease, round {round}");
             let _ = std::fs::remove_dir_all(path.parent().unwrap());
         }
+    }
+
+    #[test]
+    fn a_return_seen_on_standby_is_sent_after_a_stale_takeover() {
+        let path = temp_run("lease-return-stale", &run_doc());
+        let d = doc(run_doc());
+        let mut a = engine(&path, quick());
+        let mut b = engine(&path, quick());
+        assert_eq!(drive(&mut a, &d, &[(0, Some(WRITER_DONE)), (60, Some(WRITER_DONE))]).len(), 1);
+        // B, on standby, sees the writer working again, then stopped again.
+        assert!(drive(&mut b, &d, &[(61, Some(WRITER_DONE)), (62, Some(WORKERS_WORKING)), (64, Some(WRITER_DONE))]).is_empty());
+        assert!(!b.holds_lease());
+        // A hangs; B takes over at 71 and sends that return once.
+        let steps: Vec<(u64, Option<&[(&str, &str)]>)> = (65..=600).map(|s| (s, Some(WRITER_DONE))).collect();
+        let sent = drive(&mut b, &d, &steps);
+        assert_eq!(sent.iter().map(|s| s.0).collect::<Vec<_>>(), [124], "{sent:?}");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn a_return_seen_on_standby_is_sent_after_a_clean_release() {
+        let path = temp_run("lease-return-release", &run_doc());
+        let d = doc(run_doc());
+        let mut a = engine(&path, quick());
+        let mut b = engine(&path, quick());
+        assert_eq!(drive(&mut a, &d, &[(0, Some(WRITER_DONE)), (60, Some(WRITER_DONE))]).len(), 1);
+        assert!(drive(&mut b, &d, &[(61, Some(WRITER_DONE)), (62, Some(WORKERS_WORKING)), (64, Some(WRITER_DONE))]).is_empty());
+        drop(a);
+        let steps: Vec<(u64, Option<&[(&str, &str)]>)> = (65..=600).map(|s| (s, Some(WRITER_DONE))).collect();
+        let sent = drive(&mut b, &d, &steps);
+        assert!(b.holds_lease());
+        assert_eq!(sent.iter().map(|s| s.0).collect::<Vec<_>>(), [124], "{sent:?}");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn a_standby_view_does_not_adopt_an_entry_older_than_a_clear_it_saw() {
+        let path = temp_run("lease-stale-adopt", &run_doc());
+        let d = doc(run_doc());
+        let mut a = engine(&path, quick());
+        let mut b = engine(&path, quick());
+        // A sees the writer stopped and delivers; B (standby) reads Herdr a
+        // moment later and sees it working (a clear) before A quits.
+        assert_eq!(drive(&mut a, &d, &[(0, Some(WRITER_DONE)), (60, Some(WRITER_DONE))]).len(), 1);
+        assert!(drive(&mut a, &d, &[(100, Some(WRITER_DONE))]).is_empty());
+        assert!(drive(&mut b, &d, &[(100, Some(WORKERS_WORKING))]).is_empty());
+        assert!(!b.holds_lease());
+        drop(a);
+        // The writer stops again: B takes over and sends the return, not
+        // adopting A's older entry.
+        let steps: Vec<(u64, Option<&[(&str, &str)]>)> = (101..=400).step_by(30).map(|s| (s, Some(WRITER_DONE))).collect();
+        let sent = drive(&mut b, &d, &steps);
+        assert_eq!(sent.iter().map(|s| s.0).collect::<Vec<_>>(), [161], "{sent:?}");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn a_holder_that_cannot_renew_stops_counting_as_the_holder() {
+        let path = temp_run("lease-failsafe", &run_doc());
+        let mut lease = AlertLease::new(&path, Some("r"));
+        assert_eq!(*lease.poll(at(0)), Lease::Held);
+        // Another view is stuck inside its lease step: the file stays locked.
+        let stuck = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(message::lease_path(&path, Some("r")))
+            .unwrap();
+        stuck.try_lock().unwrap();
+        assert_eq!(*lease.poll(at(5)), Lease::Held, "a short wait keeps the role");
+        assert_ne!(*lease.poll(at(8)), Lease::Held, "7 s without a renewal: stop sending");
+        drop(stuck);
+        assert_eq!(*lease.poll(at(9)), Lease::Held, "renewed once the file is free");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
     #[test]
