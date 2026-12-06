@@ -4532,7 +4532,18 @@ mod tests {
             } else {
                 flowing(&plain[frame.graph_end..frame.team_end])
             };
-            let all = flowing(body);
+            // in the sidecar the graph reads from its own (left) column
+            let all = if w >= FOLD_WIDTH {
+                let left = w - (w / 3).max(QUEUE_W) - 2;
+                let graph = plain[frame.header_end..frame.graph_end]
+                    .iter()
+                    .map(|l| crate::select::slice(l, 0, left))
+                    .collect::<Vec<_>>();
+                [flowing(&plain[..frame.header_end]), flowing(&graph), flowing(&plain[frame.graph_end..frame.detail_end])]
+                    .join(" ")
+            } else {
+                flowing(body)
+            };
             // wide glyphs wrap without spaces: compare them without spacing
             let dense: String = all.chars().filter(|c| !c.is_whitespace()).collect();
             assert!(dense.contains("数据迁移计划和验证步骤说明🚀launch"), "w={w}: {dump}");
