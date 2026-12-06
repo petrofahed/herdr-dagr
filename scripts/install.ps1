@@ -122,7 +122,13 @@ if (-not $Expected -or $Expected -notmatch '^[0-9a-f]{64}$') {
     Clear-DagrTemp
     exit 1
 }
-$Actual = (Get-FileHash -LiteralPath $ArchivePath -Algorithm SHA256).Hash.ToLowerInvariant()
+# .NET instead of Get-FileHash and Expand-Archive: Windows PowerShell 5.1 started
+# from PowerShell 7 (a Herdr pane) inherits PSModulePath and cannot load the
+# modules that hold those cmdlets.
+$Sha = [System.Security.Cryptography.SHA256]::Create()
+$Stream = [System.IO.File]::OpenRead($ArchivePath)
+try { $HashBytes = $Sha.ComputeHash($Stream) } finally { $Stream.Dispose(); $Sha.Dispose() }
+$Actual = ([System.BitConverter]::ToString($HashBytes) -replace '-', '').ToLowerInvariant()
 if ($Actual -ne $Expected) {
     [Console]::Error.WriteLine("${Name}: checksum mismatch (expected $Expected, got $Actual)")
     Clear-DagrTemp
@@ -131,7 +137,8 @@ if ($Actual -ne $Expected) {
 
 $Unpack = Join-Path $script:TmpDir 'unpack'
 New-Item -ItemType Directory -Path $Unpack -Force | Out-Null
-Expand-Archive -LiteralPath $ArchivePath -DestinationPath $Unpack -Force
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+[System.IO.Compression.ZipFile]::ExtractToDirectory($ArchivePath, $Unpack)
 $SourceBin = Join-Path $Unpack 'dagr.exe'
 if (-not (Test-Path -LiteralPath $SourceBin -PathType Leaf)) {
     [Console]::Error.WriteLine("${Name}: release archive does not contain dagr.exe")
