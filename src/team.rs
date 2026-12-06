@@ -244,6 +244,29 @@ fn folder_of(m: &TeamMember, agents: Option<&Agents>) -> Option<String> {
     })
 }
 
+/// Pane folders as listing entries without a state, for [`branch_folders`].
+fn folders_only(cwds: &HashMap<String, String>) -> Agents {
+    cwds.iter()
+        .map(|(pane, cwd)| (pane.clone(), Seen { status: "unknown".into(), cwd: Some(cwd.clone()) }))
+        .collect()
+}
+
+/// The live state while the unix socket link is connected: each team
+/// pane's state and folder from the link, with the branches the git
+/// thread read (`polled`).
+pub fn from_socket(team: &[TeamMember], hints: &crate::herdr::Hints, polled: Live) -> Live {
+    let agents = team
+        .iter()
+        .filter_map(|m| {
+            let pane = text(&m.pane);
+            let status = hints.pane_status.get(pane)?;
+            let cwd = hints.pane_cwd.get(pane).cloned();
+            Some((pane.to_string(), Seen { status: status.clone(), cwd }))
+        })
+        .collect();
+    Live { agents: Some(agents), branches: polled.branches, record_only: false }
+}
+
 // ── the view model ──────────────────────────────────────────────────
 
 pub const FLAG_RECORD_WORKING: &str = "⚠ record says working";
@@ -440,8 +463,9 @@ struct Inner {
 pub struct Shared {
     inner: Mutex<Inner>,
     generation: AtomicU64,
-    /// The unix socket link is connected: skip the CLI read.
-    paused: AtomicBool,
+    /// `Some` while the unix socket link is connected: skip the CLI read
+    /// and take each pane's folder (pane id → cwd) from the link instead.
+    socket: Mutex<Option<HashMap<String, String>>>,
     /// Read Herdr even without a team pane: `--alert-lead` watches working
     /// attempts' panes too.
     extra: AtomicBool,
@@ -473,14 +497,17 @@ impl Shared {
 
     /// Read Herdr once and publish its states with whatever branches are
     /// cached; never waits on git. One failed read keeps the last good
-    /// states; a second in a row leaves the team to the record.
+    /// states; a second in a row leaves the team to the record. While the
+    /// socket link is connected there is no read: the link's pane folders
+    /// still feed the branch lookup.
     pub(crate) fn read_herdr(&self, read: &mut dyn FnMut() -> Option<Agents>) {
         let Some((team, panes)) = self.inner.lock().ok().map(|i| (i.team.clone(), has_pane(&i.team)))
         else {
             return;
         };
         let panes = panes || self.extra.load(Ordering::SeqCst);
-        let paused = self.paused.load(Ordering::SeqCst);
+        let socket = self.socket.lock().ok().and_then(|s| s.clone());
+        let paused = socket.is_some();
         let fresh = if panes && !paused { read() } else { None };
         let Ok(mut inner) = self.inner.lock() else { return };
         let agents = if paused || !panes {
@@ -491,7 +518,10 @@ impl Shared {
             inner.good = fresh.clone();
             fresh
         };
-        inner.folders = branch_folders(&team, agents.as_ref());
+        inner.folders = match &socket {
+            Some(cwds) => branch_folders(&team, Some(&folders_only(cwds))),
+            None => branch_folders(&team, agents.as_ref()),
+        };
         inner.record_only = agents.is_none() && panes && !paused;
         inner.agents = agents;
         self.publish(&mut inner);
@@ -593,9 +623,12 @@ impl TeamLive {
         }
     }
 
-    /// Skip the CLI read while the unix socket link already has the states.
-    pub fn set_paused(&self, paused: bool) {
-        self.shared.paused.store(paused, Ordering::SeqCst);
+    /// `Some(pane folders)` while the unix socket link already has the
+    /// states: skip the CLI read and look up branches for those folders.
+    pub fn set_socket(&self, cwds: Option<HashMap<String, String>>) {
+        if let Ok(mut socket) = self.shared.socket.lock() {
+            *socket = cwds;
+        }
     }
 
     /// Keep reading Herdr for panes outside the team (alerts on working
@@ -1245,10 +1278,10 @@ pub(crate) mod tests {
         // fallback note, and the last good read survives the pause.
         let shared = Shared::with_team(team_of(team_doc()));
         shared.read_herdr(&mut || Some(agents(&[("w1:p1", "idle")])));
-        shared.paused.store(true, Ordering::SeqCst);
+        *shared.socket.lock().unwrap() = Some(HashMap::new());
         shared.read_herdr(&mut || panic!("paused, no read"));
         assert_eq!((shared.state().agents, shared.state().record_only), (None, false));
-        shared.paused.store(false, Ordering::SeqCst);
+        *shared.socket.lock().unwrap() = None;
         shared.read_herdr(&mut || None);
         assert_eq!(shared.state().agents, Some(agents(&[("w1:p1", "idle")])));
     }
@@ -1270,6 +1303,61 @@ pub(crate) mod tests {
             assert_eq!(branches["F:/cwd/w1:p1"].as_deref(), Some(expected), "at {now}s");
         }
         assert_eq!(calls, vec!["F:/cwd/w1:p1", "F:/cwd/w1:p1"]);
+    }
+
+    /// While the unix socket link is connected there is no CLI read, yet
+    /// the folder the link reports for a pane still gets its branch.
+    #[test]
+    fn socket_folders_reach_the_branch_lookup() {
+        let d = doc(team_doc());
+        let team = members(&d);
+        let shared = Shared::with_team(team.clone());
+        let cwds: HashMap<String, String> = [("w1:p1".to_string(), "/work/lead".to_string())].into();
+        *shared.socket.lock().unwrap() = Some(cwds.clone());
+        shared.read_herdr(&mut || panic!("the socket link has the states"));
+        let mut asked = Vec::new();
+        shared.read_branches(
+            &mut |f| {
+                asked.push(f.to_string());
+                Some("main".into())
+            },
+            Duration::ZERO,
+        );
+        assert_eq!(asked, vec!["/work/lead"], "only the Lead lacks a branch");
+        let hints = crate::herdr::Hints {
+            connected: true,
+            pane_status: [("w1:p1".to_string(), "working".to_string())].into(),
+            pane_cwd: cwds,
+        };
+        let live = from_socket(&team, &hints, shared.state());
+        assert_eq!(member(&view(&d, &live).unwrap(), "Lead").place.as_deref(), Some("/work/lead · main"));
+        // A pane the link reports no folder for has no place, as before.
+        let bare = crate::herdr::Hints { pane_cwd: HashMap::new(), ..hints };
+        let live = from_socket(&team, &bare, Live::default());
+        assert_eq!(member(&view(&d, &live).unwrap(), "Lead").place, None);
+    }
+
+    /// The whole unix path without a socket: a snapshot's pane folder goes
+    /// through the link's hints to git and back to the team line.
+    #[cfg(unix)]
+    #[test]
+    fn on_unix_the_socket_snapshot_folder_gets_a_branch() {
+        let (status, cwd) = crate::herdr::parse_snapshot(
+            r#"{"id":"dagr-snap","result":{"snapshot":{"panes":[
+                {"pane_id":"w1:p1","agent_status":"working","cwd":"/home/u/lead"},
+                {"pane_id":"w1:p2","agent_status":"idle","cwd":null}]}}}"#,
+        )
+        .expect("snapshot parses");
+        let hints = crate::herdr::Hints { connected: true, pane_status: status, pane_cwd: cwd };
+        let d = doc(team_doc());
+        let team = members(&d);
+        let shared = Shared::with_team(team.clone());
+        *shared.socket.lock().unwrap() = Some(hints.pane_cwd.clone());
+        shared.read_herdr(&mut || panic!("the socket link has the states"));
+        shared.read_branches(&mut |f| (f == "/home/u/lead").then(|| "claude/lead".to_string()), Duration::ZERO);
+        let v = view(&d, &from_socket(&team, &hints, shared.state())).unwrap();
+        assert_eq!(member(&v, "Lead").place.as_deref(), Some("/home/u/lead · claude/lead"));
+        assert_eq!(member(&v, "Lead").state, "working");
     }
 
     #[test]

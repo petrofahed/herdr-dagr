@@ -34,6 +34,10 @@ pub struct Hints {
     /// snapshot; the field is present on every pane). A missing key while
     /// `connected` means the pane is GONE — the one fact worth shouting.
     pub pane_status: HashMap<String, String>,
+    /// pane_id → the folder Herdr reports for the pane (`cwd`), when it
+    /// reports one: from each snapshot and from pane created/updated
+    /// events. The team's branch lookup uses it on unix.
+    pub pane_cwd: HashMap<String, String>,
 }
 
 impl Hints {
@@ -127,6 +131,7 @@ fn worker(
         if let Ok(mut h) = state.lock() {
             h.connected = false;
             h.pane_status.clear();
+            h.pane_cwd.clear();
         }
         if r.is_err() {
             // exponential backoff, 5s → 60s cap: a dead daemon should not
@@ -160,11 +165,13 @@ fn worker(
 #[cfg(unix)]
 const MAX_LINE: usize = 1 << 20;
 
-/// One `session.snapshot` round-trip → pane map. Strict on identity: a
-/// snapshot pane without a string `pane_id` fails the WHOLE snapshot
-/// (skipping it would silently turn a live pane into GONE).
+/// pane_id → agent_status, and pane_id → cwd for panes that report one.
 #[cfg(unix)]
-fn fetch_snapshot(sock: &str) -> Result<HashMap<String, String>, ()> {
+type Snapshot = (HashMap<String, String>, HashMap<String, String>);
+
+/// One `session.snapshot` round-trip → pane maps.
+#[cfg(unix)]
+fn fetch_snapshot(sock: &str) -> Result<Snapshot, ()> {
     use std::io::{BufRead, BufReader, Write};
     use std::os::unix::net::UnixStream;
 
@@ -174,7 +181,16 @@ fn fetch_snapshot(sock: &str) -> Result<HashMap<String, String>, ()> {
         .map_err(|_| ())?;
     let mut line = String::new();
     BufReader::new(&conn).read_line(&mut line).map_err(|_| ())?;
-    let v: serde_json::Value = serde_json::from_str(&line).map_err(|_| ())?;
+    parse_snapshot(&line)
+}
+
+/// Parse a `session.snapshot` response. Strict on identity: a snapshot
+/// pane without a string `pane_id` fails the WHOLE snapshot (skipping it
+/// would silently turn a live pane into GONE). `cwd` is optional: a pane
+/// without a string `cwd` simply has no folder.
+#[cfg(unix)]
+pub(crate) fn parse_snapshot(line: &str) -> Result<Snapshot, ()> {
+    let v: serde_json::Value = serde_json::from_str(line).map_err(|_| ())?;
     if v.get("error").is_some() {
         return Err(());
     }
@@ -183,6 +199,7 @@ fn fetch_snapshot(sock: &str) -> Result<HashMap<String, String>, ()> {
         .and_then(|p| p.as_array())
         .ok_or(())?;
     let mut map = HashMap::new();
+    let mut cwd = HashMap::new();
     for p in panes {
         let id = p.get("pane_id").and_then(|x| x.as_str()).ok_or(())?;
         let st = p
@@ -190,8 +207,11 @@ fn fetch_snapshot(sock: &str) -> Result<HashMap<String, String>, ()> {
             .and_then(|x| x.as_str())
             .unwrap_or("unknown");
         map.insert(id.to_string(), st.to_string());
+        if let Some(dir) = p.get("cwd").and_then(|x| x.as_str()).filter(|d| !d.trim().is_empty()) {
+            cwd.insert(id.to_string(), dir.to_string());
+        }
     }
-    Ok(map)
+    Ok((map, cwd))
 }
 
 #[cfg(unix)]
@@ -216,7 +236,7 @@ fn session(
     // the per-pane subscriptions — subscribing to a nonexistent pane_id is
     // an API error that would kill the link, and a dead locator needs no
     // subscription (its absence from the snapshot IS the answer).
-    let known = fetch_snapshot(sock)?;
+    let (known, _) = fetch_snapshot(sock)?;
     let panes: Vec<String> = wanted
         .into_iter()
         .filter(|p| known.contains_key(p))
@@ -301,9 +321,10 @@ fn session(
 
     // 5) seed from a FRESH snapshot, taken after the replay drained: from
     // here the stream is a genuine delta. Only now do hints go live.
-    let map = fetch_snapshot(sock)?;
+    let (map, cwd) = fetch_snapshot(sock)?;
     if let Ok(mut h) = state.lock() {
         h.pane_status = map;
+        h.pane_cwd = cwd;
         h.connected = true;
     }
 
@@ -397,6 +418,7 @@ fn apply_event(state: &Arc<Mutex<Hints>>, event: &str, data: Option<&serde_json:
         // focusable, so it becomes a status fact, never a GONE claim.
         "pane_closed" | "pane.closed" => {
             h.pane_status.remove(&pane);
+            h.pane_cwd.remove(&pane);
         }
         "pane_exited" | "pane.exited" => {
             if h.pane_status.contains_key(&pane) {
@@ -405,6 +427,17 @@ fn apply_event(state: &Arc<Mutex<Hints>>, event: &str, data: Option<&serde_json:
         }
         "pane_created" | "pane_updated" | "pane.created" | "pane.updated" => {
             let st = evt_status(data).unwrap_or_else(|| "unknown".into());
+            // A full PaneInfo carries the pane's folder; null means Herdr
+            // no longer knows it.
+            match data.and_then(|d| d.pointer("/pane/cwd")) {
+                Some(serde_json::Value::String(dir)) if !dir.trim().is_empty() => {
+                    h.pane_cwd.insert(pane.clone(), dir.clone());
+                }
+                Some(_) => {
+                    h.pane_cwd.remove(&pane);
+                }
+                None => {}
+            }
             h.pane_status.insert(pane, st);
         }
         // Parameterized subscriptions arrive dotted; the global variant of
@@ -662,7 +695,7 @@ mod tests {
     use super::*;
 
     fn hints_with(pairs: &[(&str, &str)]) -> Arc<Mutex<Hints>> {
-        let mut h = Hints { connected: true, pane_status: HashMap::new() };
+        let mut h = Hints { connected: true, ..Hints::default() };
         for (k, v) in pairs {
             h.pane_status.insert((*k).into(), (*v).into());
         }
@@ -760,6 +793,54 @@ mod tests {
             r#"{"data":{"pane_id":"known","agent":"claude","released":true,"final_status":"done","type":"pane_agent_detected"},"event":"pane_agent_detected"}"#,
         );
         assert_eq!(status(&st, "known").as_deref(), Some("unknown"));
+    }
+
+    #[test]
+    fn snapshot_reads_each_panes_folder() {
+        let (status, cwd) = parse_snapshot(
+            r#"{"id":"dagr-snap","result":{"snapshot":{"panes":[
+                {"pane_id":"wF:pA","agent_status":"working","cwd":"/home/u/a"},
+                {"pane_id":"wF:pB","agent_status":"idle","cwd":null},
+                {"pane_id":"wF:pC","cwd":"  "},
+                {"pane_id":"wF:pD","agent_status":"done"}]}}}"#,
+        )
+        .expect("snapshot parses");
+        assert_eq!(status.len(), 4);
+        assert_eq!(status["wF:pC"], "unknown");
+        assert_eq!(cwd.len(), 1, "a missing, null or blank cwd is no folder: {cwd:?}");
+        assert_eq!(cwd["wF:pA"], "/home/u/a");
+        // Identity stays strict; an error or another shape fails.
+        assert!(parse_snapshot(r#"{"result":{"snapshot":{"panes":[{"cwd":"/x"}]}}}"#).is_err());
+        assert!(parse_snapshot(r#"{"error":{"code":"x"}}"#).is_err());
+        assert!(parse_snapshot("not json").is_err());
+    }
+
+    #[test]
+    fn pane_events_keep_the_folder_map() {
+        let st = hints_with(&[("wF:pA", "idle")]);
+        st.lock().unwrap().pane_cwd.insert("wF:pA".into(), "/old".into());
+        let cwd = |pane: &str| st.lock().unwrap().pane_cwd.get(pane).cloned();
+        apply(
+            &st,
+            r#"{"data":{"pane":{"pane_id":"wF:pN","agent_status":"idle","cwd":"/home/u/new"},"type":"pane_created"},"event":"pane_created"}"#,
+        );
+        assert_eq!(cwd("wF:pN").as_deref(), Some("/home/u/new"));
+        apply(
+            &st,
+            r#"{"data":{"pane":{"pane_id":"wF:pA","agent_status":"working","cwd":"/home/u/moved"},"type":"pane_updated"},"event":"pane_updated"}"#,
+        );
+        assert_eq!(cwd("wF:pA").as_deref(), Some("/home/u/moved"));
+        // A status event carries no folder: the folder stays.
+        apply(&st, r#"{"data":{"pane_id":"wF:pA","agent_status":"idle"},"event":"pane.agent_status_changed"}"#);
+        assert_eq!(cwd("wF:pA").as_deref(), Some("/home/u/moved"));
+        // null means Herdr no longer knows the folder; closing drops it.
+        apply(
+            &st,
+            r#"{"data":{"pane":{"pane_id":"wF:pA","agent_status":"idle","cwd":null},"type":"pane_updated"},"event":"pane_updated"}"#,
+        );
+        assert_eq!(cwd("wF:pA"), None);
+        apply(&st, r#"{"data":{"pane_id":"wF:pN","type":"pane_closed"},"event":"pane_closed"}"#);
+        assert_eq!(cwd("wF:pN"), None);
     }
 
     #[test]
@@ -889,6 +970,8 @@ mod tests {
         let listener = match UnixListener::bind(&sock) {
             Ok(l) => l,
             Err(e) => {
+                // CI must run it: a skip there would hide the folder proof.
+                assert!(std::env::var_os("CI").is_none(), "cannot bind a unix socket in CI: {e}");
                 eprintln!("SKIPPED session_against_fake_daemon: cannot bind a unix socket here ({e})");
                 return;
             }
@@ -920,8 +1003,11 @@ mod tests {
             // replayed history: a pane that was created and closed long ago
             w.write_all(b"{\"event\":\"pane_created\",\"data\":{\"pane\":{\"pane_id\":\"wF:pOld\"},\"type\":\"pane_created\"}}\n").unwrap();
             w.write_all(b"{\"event\":\"pane_closed\",\"data\":{\"pane_id\":\"wF:pOld\",\"type\":\"pane_closed\"}}\n").unwrap();
-            // 3) post-drain seed snapshot
-            snap(listener.accept().unwrap().0, r#"{"pane_id":"wF:pA","agent_status":"idle"}"#);
+            // 3) post-drain seed snapshot, with the pane's folder
+            snap(
+                listener.accept().unwrap().0,
+                r#"{"pane_id":"wF:pA","agent_status":"idle","cwd":"/home/u/a"}"#,
+            );
             // 4) live delta on the held subscription
             std::thread::sleep(Duration::from_millis(600));
             let mut w = r.get_ref();
@@ -953,6 +1039,7 @@ mod tests {
             let h = state.lock().unwrap();
             assert!(!h.pane_status.contains_key("wF:pOld"));
             assert_eq!(h.pane_status.get("wF:pA").map(String::as_str), Some("idle"));
+            assert_eq!(h.pane_cwd.get("wF:pA").map(String::as_str), Some("/home/u/a"));
         }
         // the live dotted event lands
         let mut saw_working = false;
