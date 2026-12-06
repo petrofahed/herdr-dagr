@@ -2901,38 +2901,58 @@ fn summary_band(scene: &Scene, w: usize) -> Vec<String> {
     out
 }
 
-/// The run header: title, zoom breadcrumb, meta and data age, wrapped.
-fn header_segs(scene: &Scene, stale_min: Option<i64>) -> Vec<Seg> {
-    let mut segs = vec![Seg(scene.run_title.clone(), Style::bold(style::TEXT))];
+/// The run header's two parts: the title (with the zoom breadcrumb) and
+/// the meta line (with the data age).
+fn header_segs(scene: &Scene, stale_min: Option<i64>) -> (Vec<Seg>, Vec<Seg>) {
+    let mut title = vec![Seg(scene.run_title.clone(), Style::bold(style::TEXT))];
     if let Some(z) = &scene.zoom {
         // the breadcrumb keeps a zoomed view from passing as the whole
         // run — and names what attention the zoom cropped out
-        segs.push(Seg(" ".into(), Style::plain()));
-        segs.push(Seg(format!("▸ {}", z.root), Style::bold(style::ACCENT)));
+        title.push(Seg(" ".into(), Style::plain()));
+        title.push(Seg(format!("▸ {}", z.root), Style::bold(style::ACCENT)));
         if z.outside > 0 {
-            segs.push(Seg("  ".into(), Style::plain()));
-            segs.push(Seg(format!("+{} need eyes outside", z.outside), Style::bold(style::BLOCKED)));
+            title.push(Seg("  ".into(), Style::plain()));
+            title.push(Seg(format!("+{} need eyes outside", z.outside), Style::bold(style::BLOCKED)));
         }
     }
+    let mut meta = Vec::new();
     if !scene.run_meta.is_empty() {
-        segs.push(Seg("   ".into(), Style::plain()));
-        segs.push(Seg(scene.run_meta.clone(), Style::dim(style::MUTED)));
+        meta.push(Seg(scene.run_meta.clone(), Style::dim(style::MUTED)));
     }
     if let Some(s) = stale_min {
         if s >= 3 {
-            segs.push(Seg("   ".into(), Style::plain()));
-            segs.push(Seg(format!("⚠ data {s}m old"), Style::bold(style::REVIEW)));
+            if !meta.is_empty() {
+                meta.push(Seg("   ".into(), Style::plain()));
+            }
+            meta.push(Seg(format!("⚠ data {s}m old"), Style::bold(style::REVIEW)));
         }
     }
-    segs
+    (title, meta)
 }
 
-/// Lines the run header and the banner may wrap to.
+/// Lines the run title, the run meta and the banner may each wrap to.
 const HEADER_LINES: usize = 3;
 const BANNER_LINES: usize = 5;
 
+/// The run header: on one line when it fits (exactly as before); else the
+/// title wraps on its own lines and the meta (counts such as `blk` and
+/// `rework`) on its own, each with its own cap.
 pub(crate) fn header_lines(scene: &Scene, stale_min: Option<i64>, w: usize) -> Vec<String> {
-    text_block(&header_segs(scene, stale_min), 1, 1, w, HEADER_LINES)
+    let (title, meta) = header_segs(scene, stale_min);
+    let mut all = title.clone();
+    if !meta.is_empty() {
+        all.push(Seg("   ".into(), Style::plain()));
+        all.extend(meta.iter().cloned());
+    }
+    let width = w.saturating_sub(2);
+    if width < 8 || wrap_segs(&all, width, width).len() == 1 {
+        return text_block(&all, 1, 1, w, HEADER_LINES);
+    }
+    let mut out = text_block(&title, 1, 1, w, HEADER_LINES);
+    if !meta.is_empty() {
+        out.extend(text_block(&meta, 1, 1, w, HEADER_LINES));
+    }
+    out
 }
 
 pub(crate) fn banner_lines(banner: &str, w: usize) -> Vec<String> {
@@ -4847,6 +4867,28 @@ pub(crate) mod tests {
                                       "deps": (1..=7).map(|i| format!("L{i}")).collect::<Vec<_>>(),
                                       "attempts": []}));
         serde_json::from_value(serde_json::json!({"dagr": 3, "run": {"id": "join"}, "tasks": tasks})).unwrap()
+    }
+
+    #[test]
+    fn the_run_meta_wraps_apart_from_a_long_title() {
+        let doc = wrap_doc();
+        let mut scene = model::build(&doc, None, None, None, &model::ViewOpts::default());
+        scene.run_title = "ProjectLoop sample run 87: dashboard phase 4 with owner filters and saved views".into();
+        scene.run_meta = "pl-sample-87 · started 10:36 · now +76m · wip 0 · blk 0 · rework 0%".into();
+        for w in [37usize, 58] {
+            let lines = plain_lines(&header_lines(&scene, Some(5), w));
+            let dump = lines.join("\n");
+            assert!(!lines.iter().any(|l| l.contains('…')), "w={w}:\n{dump}");
+            let text = flowing(&lines);
+            for want in [scene.run_title.as_str(), scene.run_meta.as_str(), "⚠ data 5m old"] {
+                assert!(text.contains(want), "w={w}: missing {want:?}\n{dump}");
+            }
+            assert!(lines.iter().all(|l| l.width() < w), "w={w}:\n{dump}");
+        }
+        // a header that fits stays one line, as before
+        scene.run_title = "Short".into();
+        scene.run_meta = "run · blk 0".into();
+        assert_eq!(plain_lines(&header_lines(&scene, None, 37)), vec![" Short   run · blk 0"]);
     }
 
     #[test]
