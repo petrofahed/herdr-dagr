@@ -446,6 +446,8 @@ Cargo is required only when building from source.
 
 ## Status
 
+**v0.4.2** (this fork). The Windows installer checks the release checksum and unpacks the archive with .NET instead of `Get-FileHash` and `Expand-Archive`, so `herdr plugin install` and `update` also work when Herdr runs inside PowerShell 7, whose module path Windows PowerShell 5.1 would otherwise inherit.
+
 **v0.4.1** (this fork). `dagr view` wraps long text onto the next lines instead of cutting it with "…": the run title and meta, the purpose and phase lines, task titles, notes and criteria (rows stack in narrow panes), the team section and the inspector. Each block keeps its row budget; only the footer key hints are still shortened. Records that fit at wide widths render exactly as in v0.4.0.
 
 **v0.4.0** (this fork). Contract v3 gains optional descriptive fields:
