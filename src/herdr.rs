@@ -998,6 +998,7 @@ mod tests {
             r.read_line(&mut line).unwrap();
             assert!(line.contains("events.subscribe"));
             assert!(line.contains("\"pane_id\":\"wF:pA\"")); // watched, known
+            let subscribed = line.clone();
             let mut w = r.get_ref();
             w.write_all(b"{\"id\":\"dagr-sub\",\"result\":{\"type\":\"subscription_started\"}}\n").unwrap();
             // replayed history: a pane that was created and closed long ago
@@ -1012,8 +1013,12 @@ mod tests {
             std::thread::sleep(Duration::from_millis(600));
             let mut w = r.get_ref();
             w.write_all(b"{\"event\":\"pane.agent_status_changed\",\"data\":{\"pane_id\":\"wF:pA\",\"agent_status\":\"working\",\"agent\":\"claude\"}}\n").unwrap();
+            // the pane moves to another folder
+            let moved = r#"{"event":"pane_updated","data":{"pane":{"pane_id":"wF:pA","agent_status":"working","cwd":"/home/u/a-wt"},"type":"pane_updated"}}"#;
+            w.write_all(format!("{moved}\n").as_bytes()).unwrap();
             std::thread::sleep(Duration::from_millis(400));
             // dropping the stream ends the session
+            subscribed
         });
 
         let state = Arc::new(Mutex::new(Hints::default()));
@@ -1053,11 +1058,23 @@ mod tests {
             }
         }
         assert!(saw_working, "live dotted status event was not applied");
+        // the pane's new folder lands too
+        let mut moved = false;
+        for _ in 0..40 {
+            if state.lock().unwrap().pane_cwd.get("wF:pA").map(String::as_str) == Some("/home/u/a-wt") {
+                moved = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(moved, "pane_updated folder was not applied");
 
         // server hangs up → session ends as an error (worker would retry)
-        server.join().unwrap();
+        let subscribed = server.join().unwrap();
         assert!(client.join().unwrap().is_err());
         let _ = std::fs::remove_file(&sock);
+        // Herdr only sends a pane's new folder to a pane.updated subscriber.
+        assert!(subscribed.contains(r#"{"type":"pane.updated"}"#), "not subscribed to pane.updated: {subscribed}");
     }
 
     /// A subscription peer that never acknowledges must never go live.
