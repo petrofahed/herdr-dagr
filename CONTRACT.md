@@ -241,7 +241,8 @@ on Unix); it contains operator prose and should be treated as run data, not
 committed casually. Reads are filtered by `run.id`, so sibling run files may
 share the directory without showing each other's messages. Dagr enqueues one
 addressed Herdr message and stops; it has no scheduler, daemon, supervisor,
-cron service, lock service, or arbitrary subprocess execution path.
+cron service, lock service, or arbitrary subprocess execution path (the
+`--alert-lead` lease is one small file, not a service).
 
 The orchestrator correlates the eventual result by appending an event with
 `message_id` (or `source_messages[]` when several messages informed it).
@@ -378,8 +379,8 @@ condition is seen clear, an `alert_cleared` line with the same key follows.
 An alert counts as sent only once a message holding it was delivered (its
 `alert_queued` id has a `message_delivered` receipt). The same unbroken
 condition is delivered once, also across a restart of the view, and a
-second view of the run does not resend what the first one delivered (but see
-the edges below): a delivered alert whose key is still open (no later
+view that takes over from another does not resend what that one delivered
+(but see the edges below): a delivered alert whose key is still open (no later
 `alert_cleared`) is not sent again, and the journal is re-read just before
 each send. A view does not take over another view's open entry older than a
 clear it saw itself. Once a condition clears, its return is a new alert.
@@ -389,12 +390,24 @@ prompt call over 5 s, leaves its alerts undelivered: each retries 30 s and
 60 s later, then every 5 minutes, while its condition lasts, and a restarted
 view re-sends it; the heading shows `alerts: N undelivered (error)`. A clear
 drops a pending alert, and an alert backing off never delays a new one,
-which goes in the next message. Run exactly one `--alert-lead` view per
-run. Known edges: a second view adopts only entries with a
-`message_delivered` receipt, so it sends an alert again while the first
-view's delivery is in flight (up to 5 s) or backing off after a failure. A
-restarted view sends again an alert whose latest `alert_queued` entry has
-no receipt: the receipt was not written, or the `message_delivered` receipt
+which goes in the next message. Only one `--alert-lead` view per run sends:
+the holder of the run's alert lease, a file beside `messages.jsonl` named
+`alerts-<16 hex digits>.lock` (an FNV-1a hash of `run.id`, so sibling runs
+do not share it). Its content is one JSON object `{holder, pid, run,
+heartbeat_ms}`; empty means free. Each lease step opens it, takes an OS file
+lock for that step only, reads, decides and writes, so two views starting
+at once never both win. The holder writes a new heartbeat every 3 s; a
+heartbeat older than 10 s is stale and another view may take the lease
+over. The holder is told by its token, not by its pid, which may be reused.
+A clean exit empties the file, so the next view takes over at once, except
+while a delivery is in flight: then the lease goes stale after 10 s, after
+its receipt. A view without the lease draws as usual, sends and journals
+nothing, and its team heading says `alerts held by another view (pid N)`.
+A view that takes the lease over starts from the journal like a restart:
+delivered open alerts are not resent, undelivered ones are. Known edges: a
+holder that hangs for over 10 s while a delivery is in flight can have that
+alert sent again by the view that takes over. A restarted view sends again
+an alert whose latest `alert_queued` entry has no receipt: the receipt was not written, or the `message_delivered` receipt
 names an older onset than a later `alert_queued` for the same condition. A
 Herdr that accepts a prompt after the 5 s limit receives it again on the
 retry.

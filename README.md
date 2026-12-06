@@ -275,17 +275,24 @@ other than the orchestrator:
   `last_output_at`, `started_at`, `ended_at` and events, and any Herdr state
   change the view sees.
 
-Each state change is delivered once, also across a restart, when one view
-watches the run (see the edges below): alerts are journaled in `messages.jsonl` first, and a
+Each state change is delivered once, also across a restart and with several
+views of the run (see the edges below): alerts are journaled in `messages.jsonl` first, and a
 condition seen clear is journaled too, so its return is sent again. An
 alert counts as sent only once Herdr took it: a failed delivery (a Herdr
 call over 5 s counts) retries 30 s and 60 s later, then every 5 minutes,
 for as long as its condition lasts (a restarted view sends it too), and the
 heading shows `alerts: N undelivered (error)`. A failed alert never holds up
-a new one. Run exactly one `--alert-lead` view per run: a second view only
-takes over alerts the first one has already delivered, so it sends the same
-alert again while the first view's delivery is still running (up to 5 s) or
-backing off after a failure. A restarted view can also send an alert again
+a new one. Only one `--alert-lead` view per run sends: the first one takes
+the run's alert lease (`alerts-<hash>.lock` beside `messages.jsonl`) and
+renews it every 3 s. Another view keeps drawing but sends and journals
+nothing; its team heading says `alerts held by another view (pid N)`. When
+the holder quits, the next view takes over at once; when it stops renewing
+for 10 s, the lease is stale and the next view takes over. A view that takes
+over starts from the journal, like a restart: it does not resend delivered
+alerts and does send undelivered ones. A view that quits during a delivery
+keeps the lease until it goes stale, so its receipt lands first; a holder
+that hangs for over 10 s during a delivery can see that alert sent again by
+the next view. A restarted view can also send an alert again
 when its last journal entry is still undelivered: a receipt that was not
 written, or a delivery receipt that names an older onset than a later entry
 for the same condition. A Herdr that takes a prompt after the 5 s limit gets
