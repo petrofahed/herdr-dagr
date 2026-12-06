@@ -446,6 +446,8 @@ Cargo is required only when building from source.
 
 ## Status
 
+**v0.4.1** (this fork). `dagr view` wraps long text onto the next lines instead of cutting it with "…": the run title and meta, the purpose and phase lines, task titles, notes and criteria (rows stack in narrow panes), the team section and the inspector. Each block keeps its row budget; only the footer key hints are still shortened. Records that fit at wide widths render exactly as in v0.4.0.
+
 **v0.4.0** (this fork). Contract v3 gains optional descriptive fields:
 `run.purpose`, project and task `description`, and a `team` list. A summary
 band under the title shows the purpose and one line per phase; it stays
