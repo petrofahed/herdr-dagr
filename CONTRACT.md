@@ -345,8 +345,9 @@ the member; never for the orchestrator, the member on
 `run.orchestrator.pane`, else one whose role contains the word "lead").
 Like every Herdr hint, these never change task state. A missing `branch` is
 read from git for the member's `worktree` (or Herdr's folder for its pane),
-with a 0.8 s limit per call; on Windows a timed-out `git` launcher can leave
-the real git running until it exits.
+with a 0.8 s limit per call; a timed-out call ends git and every process it
+started (on Windows the real git behind a `git` launcher too). Over the
+socket link that folder comes from the session snapshot and pane events.
 
 **Alerts to the Lead (opt-in).** `dagr view --alert-lead` (or
 `DAGR_ALERT_LEAD=1`) makes the view a read-only PM for the orchestrator. It
