@@ -50,7 +50,7 @@ fn version_reports_the_current_contract_and_compatibility() {
         .expect("dagr runs");
     assert!(out.status.success());
     let version = String::from_utf8_lossy(&out.stdout);
-    assert!(version.contains("dagr 0.4.0 (contract v3; reads v1/v2)"), "{version}");
+    assert!(version.contains("dagr 0.4.1 (contract v3; reads v1/v2)"), "{version}");
 }
 
 /// A minimal valid document: one done task, one verified attempt.
@@ -796,14 +796,23 @@ fn snapshot_draws_purpose_and_phase_band_under_the_title() {
     assert_eq!(code, 0);
     let lines: Vec<String> = strip_ansi(&out).lines().map(|l| l.trim_end().to_string()).collect();
     assert!(lines[0].contains("example: purpose, phase sentences and team"), "{out}");
-    assert!(lines[1].starts_with(" We add saved searches to the app"), "{:?}", lines[1]);
-    assert!(lines[1].ends_with('…'), "a long purpose line is cut to the pane: {:?}", lines[1]);
-    assert_eq!(lines[2], " The API lands first, then the UI, then one gate ships both.");
-    assert!(lines[3].starts_with(" 1. CURRENT   Phase 1: API — We store"), "{:?}", lines[3]);
-    assert!(lines[4].starts_with(" 2. WAITING   Phase 2: UI · after 1 — We show"), "{:?}", lines[4]);
-    assert_eq!(lines[5], "");
-    for line in &lines[1..5] {
+    // the title's meta wraps onto a second line, then the purpose wraps
+    // instead of being cut with …
+    let at = lines.iter().position(|l| l.starts_with(" We add saved searches to the app")).expect("purpose");
+    assert!(at >= 1 && at <= 3, "{out}");
+    assert_eq!(
+        format!("{} {}", lines[at].trim(), lines[at + 1].trim()),
+        "We add saved searches to the app so people find their reports again in one click.",
+        "{out}"
+    );
+    assert_eq!(lines[at + 2], " The API lands first, then the UI, then one gate ships both.");
+    assert!(lines[at + 3].starts_with(" 1. CURRENT   Phase 1: API — We store"), "{:?}", lines[at + 3]);
+    let phase2 = lines.iter().position(|l| l.starts_with(" 2. WAITING   Phase 2: UI · after 1 — We show")).expect("phase 2");
+    let spacer = lines.iter().position(|l| l.is_empty()).expect("spacer");
+    assert!(spacer > phase2, "{out}");
+    for line in &lines[..spacer] {
         assert!(line.chars().count() <= 71, "band line overruns 72 columns: {line:?}");
+        assert!(!line.contains('…'), "nothing is cut at 72 columns: {line:?}");
     }
 }
 
@@ -1055,7 +1064,9 @@ fn join_strip_degrades_from_inputs_to_counts_to_total() {
     let (_, compact) = run_snapshot(&doc, &["--width", "28"]);
     let (_, tiny) = run_snapshot(&doc, &["--width", "20"]);
     assert!(strip_ansi(&wide).contains("○○○○○○○→◎ G"), "wide strip:\n{wide}");
-    assert!(strip_ansi(&compact).contains("○7→◎ G"), "counted strip:\n{compact}");
+    // at 28 columns the gate row stacks: its status moves to its own line,
+    // which leaves room for the whole per-input strip
+    assert!(strip_ansi(&compact).contains("○○○○○○○→◎ G"), "stacked strip:\n{compact}");
     assert!(strip_ansi(&tiny).contains("7→1 ◎ G"), "tiny strip:\n{tiny}");
 }
 
