@@ -1884,7 +1884,7 @@ pub struct Frame {
     pub sel_line: Option<usize>,
     /// End of the run header (title, banner, summary band and spacer) at
     /// the top of the graph region. The interactive view pins these rows
-    /// while the graph rows under them scroll; 0 when there is none.
+    /// while the graph rows under them scroll; 0 when no band is drawn.
     pub header_end: usize,
     /// End of the independently scrollable graph region. Selection
     /// details live after this boundary so the interactive view can dock
@@ -2086,9 +2086,13 @@ pub fn compose_with_inspector(input: &FrameInput, w: usize, inspector: Inspector
     }
     // summary band: purpose + phases, before the graph's first row so
     // hits and the selection line stay relative to the rows below
-    out.extend(summary_band(scene, w));
+    let band = summary_band(scene, w);
+    let banded = !band.is_empty();
+    out.extend(band);
     out.push(String::new()); // spacer
-    let header_end = out.len();
+    // Only a drawn band pins the header: runs without one (or with it
+    // hidden) scroll their title away as before.
+    let header_end = if banded { out.len() } else { 0 };
 
     let sel = input.selected;
     let mut hits: Vec<Hit> = Vec::new();

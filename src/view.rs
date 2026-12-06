@@ -1832,8 +1832,8 @@ fn screen_frame_mode(
         let team_take = team_len.min(detail_budget - detail_take);
         (remaining.saturating_sub(detail_take + team_take), team_take, detail_take)
     };
-    // The run header (title, banner, summary band, spacer) stays pinned
-    // while the graph rows under it scroll, as long as at least
+    // When a summary band is drawn, the run header (title, banner, band,
+    // spacer) stays pinned while the graph rows under it scroll, as long as at least
     // `MIN_GRAPH_ROWS` rows are left to scroll; on a pane too short for
     // that, the header scrolls with the graph as before. Focus mode keeps
     // its own fixed lens and never pins.
@@ -2690,6 +2690,16 @@ mod tests {
         assert_eq!(screen.body_rows, screen.graph_rows, "nothing pinned");
         let plain = screen.lines.iter().map(|l| select::plain(l)).collect::<Vec<_>>();
         assert!(!plain[0].contains("Banded"), "the title scrolled away: {:?}", plain[0]);
+        assert!(plain.iter().any(|l| l.contains("T39")));
+
+        // A run without a band renders as before: nothing is pinned.
+        let plain_doc = tall_doc(None);
+        let frame = composed_with(&plain_doc, "T39", 72, render::InspectorMode::Compact);
+        assert_eq!(frame.header_end, 0);
+        let screen = screen_frame_mode(&frame, visible, 72, 0, false, 0);
+        assert_eq!(screen.body_rows, screen.graph_rows);
+        let plain = screen.lines.iter().map(|l| select::plain(l)).collect::<Vec<_>>();
+        assert!(!plain[0].contains("tall"), "the title scrolls with the graph: {:?}", plain[0]);
         assert!(plain.iter().any(|l| l.contains("T39")));
     }
 
