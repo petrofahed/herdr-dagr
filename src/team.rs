@@ -19,7 +19,7 @@
 use crate::contract::{Doc, TeamMember};
 use std::collections::HashMap;
 use std::ffi::OsString;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -637,18 +637,42 @@ impl Drop for TeamLive {
 
 // ── subprocesses ────────────────────────────────────────────────────
 
+/// A child started for one bounded call, together with every process it
+/// starts in turn. `git` on Windows is often Git for Windows' launcher,
+/// which runs the real git as its own child; killing only the launcher
+/// would leave that git running. [`Tree::kill`] ends them all.
+pub(crate) struct Tree {
+    pub(crate) child: Child,
+}
+
+impl Tree {
+    pub(crate) fn spawn(cmd: &mut Command) -> std::io::Result<Tree> {
+        Ok(Tree { child: cmd.spawn()? })
+    }
+
+    /// Kill the child and everything it started, then reap the child.
+    pub(crate) fn kill(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
 /// Run `cmd` with no stdin and no stderr, and return its stdout if it exits
-/// successfully within `timeout`; otherwise kill it and return `None`.
-/// Stdout is drained on a helper thread so a large listing cannot fill the
-/// pipe and stall the child; that thread is never joined, so a grandchild
-/// holding the pipe open cannot wedge the caller.
+/// successfully within `timeout`; otherwise kill it (and every process it
+/// started) and return `None`.
 pub fn run_bounded(mut cmd: Command, timeout: Duration) -> Option<Vec<u8>> {
-    let start = Instant::now();
     cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
-    let mut child = cmd.spawn().ok()?;
-    let Some(mut pipe) = child.stdout.take() else {
-        let _ = child.kill();
-        let _ = child.wait();
+    collect_bounded(Tree::spawn(&mut cmd).ok()?, timeout)
+}
+
+/// The rest of [`run_bounded`] once `tree` is running. Stdout is drained
+/// on a helper thread so a large listing cannot fill the pipe and stall
+/// the child; that thread is never joined, so a grandchild holding the
+/// pipe open cannot wedge the caller.
+pub(crate) fn collect_bounded(mut tree: Tree, timeout: Duration) -> Option<Vec<u8>> {
+    let start = Instant::now();
+    let Some(mut pipe) = tree.child.stdout.take() else {
+        tree.kill();
         return None;
     };
     let (tx, rx) = std::sync::mpsc::channel();
@@ -656,7 +680,7 @@ pub fn run_bounded(mut cmd: Command, timeout: Duration) -> Option<Vec<u8>> {
         let _ = tx.send(read_capped(&mut pipe, STDOUT_CAP).ok());
     });
     loop {
-        match child.try_wait() {
+        match tree.child.try_wait() {
             Ok(Some(status)) => {
                 if !status.success() {
                     return None;
@@ -667,8 +691,7 @@ pub fn run_bounded(mut cmd: Command, timeout: Duration) -> Option<Vec<u8>> {
             }
             Ok(None) if start.elapsed() < timeout => std::thread::sleep(Duration::from_millis(5)),
             _ => {
-                let _ = child.kill();
-                let _ = child.wait();
+                tree.kill();
                 return None;
             }
         }
@@ -1241,5 +1264,121 @@ pub(crate) mod tests {
         assert_eq!(run_bounded(cmd, HERDR_TIMEOUT), None);
         assert!(start.elapsed() < ms(1500), "returned after {:?}", start.elapsed());
         assert_eq!(run_bounded(Command::new("dagr-test-no-such-binary"), HERDR_TIMEOUT), None);
+    }
+
+    /// A launcher like Git for Windows' `cmd\git.exe`: `cmd` starts `ping`
+    /// as its own child and waits for it. A timed-out call must end both.
+    #[cfg(windows)]
+    #[test]
+    fn a_timed_out_launcher_leaves_no_process_behind() {
+        let mut cmd = Command::new("cmd");
+        cmd.args(["/C", "ping -n 30 127.0.0.1 >NUL"]);
+        cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+        let tree = Tree::spawn(&mut cmd).expect("cmd starts");
+        let kids = tree_watch::children_of(&tree.child, ms(3000));
+        assert!(!kids.pids().is_empty(), "the launcher started its child");
+        let start = Instant::now();
+        assert_eq!(collect_bounded(tree, ms(300)), None, "the call timed out");
+        assert!(start.elapsed() < ms(2000), "returned after {:?}", start.elapsed());
+        assert_eq!(kids.survivors(ms(2000)), Vec::<u32>::new(), "no child of the launcher survives");
+    }
+
+    /// Watch processes a test started, through handles it holds so their
+    /// ids cannot be reused under it; any still alive on drop are ended.
+    #[cfg(windows)]
+    pub(crate) mod tree_watch {
+        use std::os::windows::io::AsRawHandle;
+        use std::time::{Duration, Instant};
+        use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0};
+        use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+            CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
+        };
+        use windows_sys::Win32::System::Threading::{
+            GetProcessTimes, OpenProcess, TerminateProcess, WaitForSingleObject, PROCESS_QUERY_LIMITED_INFORMATION,
+            PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
+        };
+
+        pub(crate) struct Watched(Vec<(u32, HANDLE)>);
+
+        fn created(h: HANDLE) -> Option<u64> {
+            let (mut c, mut e, mut k, mut u) =
+                (FILETIME::default(), FILETIME::default(), FILETIME::default(), FILETIME::default());
+            let ok = unsafe { GetProcessTimes(h, &mut c, &mut e, &mut k, &mut u) } != 0;
+            ok.then(|| (u64::from(c.dwHighDateTime) << 32) | u64::from(c.dwLowDateTime))
+        }
+
+        /// The children of `parent` (a live process this test started),
+        /// opened by handle. Only processes created after `parent` count,
+        /// so a stale parent id from an older process never matches.
+        fn children_now(parent: &std::process::Child) -> Watched {
+            let mut out = Watched(Vec::new());
+            let Some(born) = created(parent.as_raw_handle() as HANDLE) else { return out };
+            let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+            if snap == INVALID_HANDLE_VALUE {
+                return out;
+            }
+            let mut e = PROCESSENTRY32W { dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
+            let mut more = unsafe { Process32FirstW(snap, &mut e) } != 0;
+            while more {
+                if e.th32ParentProcessID == parent.id() {
+                    let access = PROCESS_SYNCHRONIZE | PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION;
+                    let h = unsafe { OpenProcess(access, 0, e.th32ProcessID) };
+                    if !h.is_null() {
+                        if created(h).is_some_and(|t| t >= born) {
+                            out.0.push((e.th32ProcessID, h));
+                        } else {
+                            unsafe { CloseHandle(h) };
+                        }
+                    }
+                }
+                more = unsafe { Process32NextW(snap, &mut e) } != 0;
+            }
+            unsafe { CloseHandle(snap) };
+            out
+        }
+
+        /// The children of `parent`, waiting up to `limit` for the first.
+        pub(crate) fn children_of(parent: &std::process::Child, limit: Duration) -> Watched {
+            let start = Instant::now();
+            loop {
+                let kids = children_now(parent);
+                if !kids.0.is_empty() || start.elapsed() >= limit {
+                    return kids;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+
+        impl Watched {
+            pub(crate) fn pids(&self) -> Vec<u32> {
+                self.0.iter().map(|(pid, _)| *pid).collect()
+            }
+
+            /// The watched processes still running after up to `limit`.
+            pub(crate) fn survivors(&self, limit: Duration) -> Vec<u32> {
+                let start = Instant::now();
+                self.0
+                    .iter()
+                    .filter(|(_, h)| {
+                        let left = limit.saturating_sub(start.elapsed()).as_millis() as u32;
+                        (unsafe { WaitForSingleObject(*h, left) }) != WAIT_OBJECT_0
+                    })
+                    .map(|(pid, _)| *pid)
+                    .collect()
+            }
+        }
+
+        impl Drop for Watched {
+            fn drop(&mut self) {
+                for (_, h) in self.0.drain(..) {
+                    unsafe {
+                        if WaitForSingleObject(h, 0) != WAIT_OBJECT_0 {
+                            TerminateProcess(h, 1);
+                        }
+                        CloseHandle(h);
+                    }
+                }
+            }
+        }
     }
 }

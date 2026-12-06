@@ -545,21 +545,28 @@ fn prompt_cli_scoped(
 pub(crate) const PROMPT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Run a prompt command with no stdin or stdout, bounded by `timeout`.
-/// Stderr (capped) becomes the error detail. Its reader thread is never
-/// joined, so a grandchild holding the pipe cannot wedge the caller.
+/// A timed-out call ends the command and every process it started (a
+/// `.cmd` wrapper's real herdr too).
 fn run_prompt_bounded(mut cmd: std::process::Command, timeout: std::time::Duration) -> Result<(), String> {
     use std::process::Stdio;
-    let start = std::time::Instant::now();
     cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
-    let mut child = cmd.spawn().map_err(|e| format!("cannot launch herdr: {e}"))?;
+    let tree = crate::team::Tree::spawn(&mut cmd).map_err(|e| format!("cannot launch herdr: {e}"))?;
+    wait_prompt(tree, timeout)
+}
+
+/// The rest of [`run_prompt_bounded`] once `tree` is running. Stderr
+/// (capped) becomes the error detail. Its reader thread is never joined,
+/// so a grandchild holding the pipe cannot wedge the caller.
+fn wait_prompt(mut tree: crate::team::Tree, timeout: std::time::Duration) -> Result<(), String> {
+    let start = std::time::Instant::now();
     let (tx, rx) = std::sync::mpsc::channel();
-    if let Some(mut pipe) = child.stderr.take() {
+    if let Some(mut pipe) = tree.child.stderr.take() {
         std::thread::spawn(move || {
             let _ = tx.send(crate::team::read_capped(&mut pipe, 64 * 1024).unwrap_or_default());
         });
     }
     loop {
-        match child.try_wait() {
+        match tree.child.try_wait() {
             Ok(Some(status)) if status.success() => return Ok(()),
             Ok(Some(_)) => {
                 let err = rx.recv_timeout(std::time::Duration::from_millis(200)).unwrap_or_default();
@@ -568,13 +575,11 @@ fn run_prompt_bounded(mut cmd: std::process::Command, timeout: std::time::Durati
             }
             Ok(None) if start.elapsed() < timeout => std::thread::sleep(std::time::Duration::from_millis(10)),
             Ok(None) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                tree.kill();
                 return Err(format!("herdr prompt timed out after {}s", timeout.as_secs()));
             }
             Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                tree.kill();
                 return Err(format!("herdr prompt: {e}"));
             }
         }
@@ -629,6 +634,24 @@ mod bounded_tests {
         assert_eq!(run_prompt_bounded(failing, PROMPT_TIMEOUT), Err("nope".to_string()));
         let missing = std::process::Command::new("dagr-test-no-such-herdr");
         assert!(run_prompt_bounded(missing, PROMPT_TIMEOUT).unwrap_err().starts_with("cannot launch herdr"));
+    }
+
+    /// `HERDR_BIN_PATH` may name a `.cmd` wrapper: `cmd` runs the real
+    /// herdr as its child. A timed-out prompt ends that child too.
+    #[cfg(windows)]
+    #[test]
+    fn a_hung_prompt_leaves_no_process_behind() {
+        use crate::team::tests::tree_watch;
+        let mut slow = shell("", "ping -n 30 127.0.0.1 >NUL");
+        slow.stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped());
+        let tree = crate::team::Tree::spawn(&mut slow).expect("cmd starts");
+        let kids = tree_watch::children_of(&tree.child, std::time::Duration::from_secs(3));
+        assert!(!kids.pids().is_empty(), "the wrapper started its child");
+        let r = wait_prompt(tree, std::time::Duration::from_millis(300));
+        assert!(r.unwrap_err().contains("timed out"));
+        assert_eq!(kids.survivors(std::time::Duration::from_secs(2)), Vec::<u32>::new());
     }
 }
 
