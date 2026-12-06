@@ -462,7 +462,7 @@ fn chip_blocks(chips: &[Seg], width: usize) -> Vec<Vec<Seg>> {
     }
     out
 }
-const ROW_META_LINES: usize = 2;
+const ROW_META_LINES: usize = 4;
 
 /// Recursive projects are structural scope nodes, not task records. Keep the
 /// fold caret outside the graph; the aggregate-state node then occupies the
@@ -962,7 +962,7 @@ fn stacked_row(row: &Row, w: usize, selected: bool) -> (Vec<String>, Option<(usi
         meta.push(Seg(tag.clone(), Style::bold(style::ACCENT)));
     }
     if !meta.is_empty() {
-        more.extend(wrap_capped(&meta, rest, rest, ROW_META_LINES));
+        more.extend(wrap_capped(&meta, rest, rest, note_lines(rest)));
     }
     let stem = child_stem(row, &rail);
     let mut out = vec![l.render(bg, true)];
@@ -1984,10 +1984,21 @@ pub fn focus_card(
 
     // frame it
     let disp = attempt.and_then(|a| a.id.clone()).unwrap_or_else(|| tid.to_string());
-    let label = match attempt.and_then(|a| a.n) {
-        Some(n) => format!("─ {disp} · attempt {n} · {} ", state.to_uppercase()),
-        None => format!("─ {disp} · {} ", state.to_uppercase()),
-    };
+    // The STATE word outlasts the attempt number and then the identity.
+    let state_up = state.to_uppercase();
+    let mut labels = Vec::new();
+    if let Some(n) = attempt.and_then(|a| a.n) {
+        labels.push(format!("─ {disp} · attempt {n} · {state_up} "));
+    }
+    labels.push(format!("─ {disp} · {state_up} "));
+    let label = labels
+        .into_iter()
+        .find(|l| l.width() <= cw.saturating_sub(2))
+        .unwrap_or_else(|| {
+            let tail = format!(" · {state_up} ");
+            let room = cw.saturating_sub(4 + tail.width());
+            format!("─ {}{tail}", trunc(&disp, room.max(1)))
+        });
     let mut lines = Vec::new();
     let label = trunc(&label, cw.saturating_sub(2));
     let dash_n = cw.saturating_sub(2 + label.width());
@@ -1995,12 +2006,17 @@ pub fn focus_card(
     lines.extend(focus_body_rows(body, cw, col));
     // The action is structural, not producer detail: keep it available even
     // when a pathological field consumes the entire safety budget.
-    lines.push(focus_body_row(
-        cw,
-        col,
+    // A hint, like the footer keys: it shortens instead of being cut.
+    let action = [
         "[m] message orchestrator  [enter] focus pane",
-        Style::fg(style::ACCENT),
-    ));
+        "[m] message orchestrator  [enter] focus",
+        "[m] message orchestrator",
+        "[m] message",
+    ]
+    .into_iter()
+    .find(|a| a.width() <= cw.saturating_sub(4))
+    .unwrap_or("[m] message");
+    lines.push(focus_body_row(cw, col, action, Style::fg(style::ACCENT)));
     lines.push(paint(&format!("└{}┘", "─".repeat(cw.saturating_sub(2))), Style::fg(col)));
     lines
 }
@@ -4777,6 +4793,12 @@ pub(crate) mod tests {
                 let dump = plain.join("\n");
                 let graph = &plain[..frame.graph_end];
                 assert!(!graph.iter().any(|l| l.contains('…')), "w={w}: cut in the graph\n{dump}");
+                if mode == InspectorMode::Full {
+                    // the detail card keeps its STATE word and cuts nothing
+                    assert!(!plain.iter().any(|l| l.contains('…')), "w={w}: cut in the card");
+                    assert!(plain.iter().any(|l| l.contains("F12OWNER·a1") && l.contains("WORKING")), "w={w}: card label");
+                    assert!(plain.iter().any(|l| l.contains("[m] message orchestrator")), "w={w}: action");
+                }
                 let text = dense(&flowing(graph));
                 assert!(text.contains(&dense(&format!("⇠ {note}"))), "w={w}: note\n{dump}");
                 assert!(text.contains(&dense(&format!("✓ {criteria}"))), "w={w}: criteria\n{dump}");
