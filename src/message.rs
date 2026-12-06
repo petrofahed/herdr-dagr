@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const CONFIG_LIMIT: u64 = 64 * 1024;
 pub const MESSAGE_LIMIT: usize = 32 * 1024;
@@ -738,6 +738,196 @@ pub fn journal_alert_cleared(run_path: &Path, run_id: Option<&str>, key: &str) -
         &journal_path(run_path),
         &serde_json::json!({"type": "alert_cleared", "run": run, "key": key, "at_ms": millis()}),
     )
+}
+
+// ── the alert lease: one sending `--alert-lead` view per run ─────────
+
+/// How often the view holding the alert lease renews it.
+pub const LEASE_RENEW: Duration = Duration::from_secs(3);
+/// A lease not renewed for longer than this is stale: another view may
+/// take it over. Over 3× the renew time and over the 5 s delivery limit.
+pub const LEASE_TIMEOUT: Duration = Duration::from_secs(10);
+static LEASE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+/// The alert lease of run `run_id`, beside `messages.jsonl`: one file per
+/// run id, since sibling runs may share the directory.
+pub fn lease_path(run_path: &Path, run_id: Option<&str>) -> PathBuf {
+    let tag = fnv64(&[run_id.unwrap_or("").as_bytes()]);
+    run_path.parent().unwrap_or_else(|| Path::new(".")).join(format!("alerts-{tag:016x}.lock"))
+}
+
+/// What a view knows of its run's alert lease.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Lease {
+    /// Not looked at yet.
+    Unknown,
+    /// This view holds it: it alone sends alerts.
+    Held,
+    /// Another live view holds it (its process id, for the heading).
+    Other(Option<u32>),
+    /// The lease file could not be used.
+    Failed(String),
+}
+
+/// The lease file's content. An empty file is a free lease.
+#[derive(Deserialize, Serialize)]
+struct LeaseRecord {
+    holder: String,
+    pid: Option<u32>,
+    run: Option<String>,
+    heartbeat_ms: u64,
+}
+
+/// A single-holder lease for sending alerts. The holder writes a heartbeat
+/// (`now`, so tests run on a fake clock); a heartbeat older than
+/// [`LEASE_TIMEOUT`] is stale. Each step reads, decides and writes under an
+/// OS file lock held only for that step, so two views never both win; the
+/// token, not the process id, says who holds it.
+pub struct AlertLease {
+    path: PathBuf,
+    token: String,
+    run: Option<String>,
+    state: Lease,
+    renewed: Option<SystemTime>,
+    /// Content that does not parse, and when this view first saw it.
+    bad: Option<(Vec<u8>, SystemTime)>,
+}
+
+fn epoch_ms(t: SystemTime) -> u64 {
+    t.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
+}
+
+fn open_lease(path: &Path, create: bool) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).write(true).create(create).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(path)
+}
+
+/// Replace the whole lease content through the locked handle.
+fn write_lease(file: &mut std::fs::File, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Seek;
+    file.set_len(0)?;
+    file.seek(std::io::SeekFrom::Start(0))?;
+    file.write_all(bytes)?;
+    file.sync_data()
+}
+
+impl AlertLease {
+    pub fn new(run_path: &Path, run_id: Option<&str>) -> AlertLease {
+        let sequence = LEASE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        AlertLease {
+            path: lease_path(run_path, run_id),
+            token: format!("{}-{}-{sequence}", std::process::id(), millis()),
+            run: run_id.map(str::to_string),
+            state: Lease::Unknown,
+            renewed: None,
+            bad: None,
+        }
+    }
+
+    pub fn state(&self) -> &Lease {
+        &self.state
+    }
+
+    /// One lease step at `now`: hold on (renewing every [`LEASE_RENEW`]),
+    /// take a free or stale lease, or see another holder. A lease file
+    /// another view is using this instant keeps the last state.
+    pub fn poll(&mut self, now: SystemTime) -> &Lease {
+        match self.step(now) {
+            Ok(Some(state)) => self.state = state,
+            Ok(None) => {}
+            Err(e) => self.state = Lease::Failed(e),
+        }
+        &self.state
+    }
+
+    fn step(&mut self, now: SystemTime) -> Result<Option<Lease>, String> {
+        let mut file = open_lease(&self.path, true).map_err(|e| e.to_string())?;
+        match file.try_lock() {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) => return Ok(None),
+            Err(std::fs::TryLockError::Error(e)) => return Err(e.to_string()),
+        }
+        let mut raw = Vec::new();
+        std::io::Read::read_to_end(&mut file, &mut raw).map_err(|e| e.to_string())?;
+        let current: Option<LeaseRecord> = serde_json::from_slice(&raw).ok();
+        let stale = |heartbeat_ms: u64| epoch_ms(now).saturating_sub(heartbeat_ms) > LEASE_TIMEOUT.as_millis() as u64;
+        let free = match &current {
+            Some(c) if c.holder == self.token => {
+                let due = self.renewed.map_or(true, |r| now.duration_since(r).map_or(true, |d| d >= LEASE_RENEW));
+                if !due {
+                    return Ok(Some(Lease::Held));
+                }
+                true
+            }
+            Some(c) => stale(c.heartbeat_ms),
+            None if raw.iter().all(u8::is_ascii_whitespace) => true,
+            None => {
+                // unreadable: stale once it stayed the same for the timeout
+                match &self.bad {
+                    Some((seen, since)) if *seen == raw => {
+                        now.duration_since(*since).is_ok_and(|d| d > LEASE_TIMEOUT)
+                    }
+                    _ => {
+                        self.bad = Some((raw.clone(), now));
+                        false
+                    }
+                }
+            }
+        };
+        if !free {
+            return Ok(Some(Lease::Other(current.and_then(|c| c.pid))));
+        }
+        let record = LeaseRecord {
+            holder: self.token.clone(),
+            pid: Some(std::process::id()),
+            run: self.run.clone(),
+            heartbeat_ms: epoch_ms(now),
+        };
+        let bytes = serde_json::to_vec(&record).map_err(|e| e.to_string())?;
+        write_lease(&mut file, &bytes).map_err(|e| e.to_string())?;
+        self.renewed = Some(now);
+        self.bad = None;
+        Ok(Some(Lease::Held))
+    }
+
+    /// Give the lease up if this view holds it, so another view takes it
+    /// over at once. Best effort: else it goes stale after the timeout.
+    pub fn release(&mut self) {
+        if self.state != Lease::Held {
+            return;
+        }
+        self.state = Lease::Unknown;
+        self.renewed = None;
+        let Ok(mut file) = open_lease(&self.path, false) else { return };
+        let mut locked = false;
+        for _ in 0..20 {
+            match file.try_lock() {
+                Ok(()) => {
+                    locked = true;
+                    break;
+                }
+                Err(std::fs::TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(5)),
+                Err(std::fs::TryLockError::Error(_)) => return,
+            }
+        }
+        if !locked {
+            return;
+        }
+        let mut raw = Vec::new();
+        if std::io::Read::read_to_end(&mut file, &mut raw).is_err() {
+            return;
+        }
+        let mine = serde_json::from_slice::<LeaseRecord>(&raw).is_ok_and(|c| c.holder == self.token);
+        if mine {
+            let _ = write_lease(&mut file, b"");
+        }
+    }
 }
 
 #[cfg(test)]
