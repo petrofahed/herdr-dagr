@@ -864,8 +864,9 @@ fn stacked_row(row: &Row, w: usize, selected: bool) -> (Vec<String>, Option<(usi
         l.put(0, "▍", Style::bold(style::ACCENT));
     }
     let rail_style = if row.dotted { Style::fg(style::GHOST) } else { Style::fg(style::EDGE) };
-    // the rail yields first so the head and some title keep their room
-    let max_rail = limit.saturating_sub(1 + head_min_width(row, 4) + 8);
+    // the rail keeps the compact row's geometry; the title moves down
+    // a line when the head leaves it no room
+    let max_rail = limit.saturating_sub(2 + head_min_width(row, 4));
     let rail = fit_rail(&row.rail, max_rail);
     let mut x = l.put(1, &rail, rail_style);
     if row.reentry && !rail.is_empty() {
@@ -2197,8 +2198,11 @@ fn focus_lens(doc: &Doc, scene: &Scene, key: &str, width: usize) -> (Vec<String>
 
 // ── attention queue panel ───────────────────────────────────────────
 
-pub fn queue_panel(scene: &Scene, qw: usize) -> Vec<String> {
+/// The attention queue and, per line, the queue item it belongs to. A
+/// label too long for its row wraps under itself (three lines at most).
+fn queue_panel_lines(scene: &Scene, qw: usize) -> (Vec<String>, Vec<Option<usize>>) {
     let mut lines = Vec::new();
+    let mut owners = Vec::new();
     let mut head = paint(" attention", Style::bold(style::ACCENT))
         + &paint(&format!("  {} need eyes", scene.queue.len()), Style::dim(style::MUTED));
     if let Some(z) = &scene.zoom {
@@ -2208,7 +2212,8 @@ pub fn queue_panel(scene: &Scene, qw: usize) -> Vec<String> {
         }
     }
     lines.push(head);
-    for item in &scene.queue {
+    owners.push(None);
+    for (i, item) in scene.queue.iter().enumerate() {
         let mut l = Line::new(qw);
         // the selection is an attempt/future key; the queue thinks in
         // tasks — compare against the normalized owner (gpt F18)
@@ -2219,16 +2224,35 @@ pub fn queue_panel(scene: &Scene, qw: usize) -> Vec<String> {
         x = l.put(x, &format!(" {}", item.task_id), Style::bold(col));
         let short = item.label.split_once(": ").map(|(_, t)| t).unwrap_or(&item.label);
         let room = qw.saturating_sub(x + 2 + 14);
-        l.put(x + 1, &trunc(short, room), Style::fg(style::TEXT));
+        let label_x = x + 1;
+        let rest = qw.saturating_sub(1 + label_x);
+        let mut more = Vec::new();
+        if short.width() <= room || room < 4 || rest < 4 {
+            l.put(label_x, &trunc(short, room), Style::fg(style::TEXT));
+        } else {
+            let wrapped = wrap_capped(&[Seg(short.to_string(), Style::fg(style::TEXT))], room, rest, 3);
+            if let Some(first) = wrapped.first() {
+                seg_put(&mut l, label_x, first, label_x + room);
+            }
+            more.extend(wrapped.into_iter().skip(1));
+        }
         let right = format!("{} {}m", item.who, item.minutes);
         let rx = qw.saturating_sub(right.width() + 1);
         l.put(rx, &right, Style::dim(style::MUTED));
         lines.push(l.render(None, true));
+        owners.push(Some(i));
+        for segs in &more {
+            let mut c = Line::new(qw);
+            seg_put(&mut c, label_x, segs, qw.saturating_sub(1));
+            lines.push(c.render(None, true));
+            owners.push(Some(i));
+        }
     }
     if scene.queue.is_empty() {
         lines.push(paint("  (all quiet)", Style::dim(style::MUTED)));
+        owners.push(None);
     }
-    lines
+    (lines, owners)
 }
 
 // ── team section ────────────────────────────────────────────────────
@@ -2315,7 +2339,19 @@ fn team_heading(team: &TeamView, w: usize) -> String {
 fn team_head(m: &MemberView, w: usize) -> String {
     let limit = w.saturating_sub(1);
     let mut l = Line::new(w);
-    let mut x = seg_put(&mut l, 1, &team_head_lead(m), limit);
+    // The flag and the STATE word outrank the agent name and then the role.
+    let flag_w = m.flag.map_or(0, |f| f.width() + 2);
+    let mut lead = team_head_lead(m);
+    if m.flag.is_some() && 1 + seg_width(&lead) + flag_w > limit {
+        let state = m.state.to_uppercase();
+        let room = limit.saturating_sub(1 + flag_w + 2 + state.width());
+        lead = vec![
+            Seg(trunc(&m.role, room.max(1)), Style::bold(style::TEXT)),
+            Seg("  ".into(), Style::plain()),
+            Seg(state, team_state_style(m.state)),
+        ];
+    }
+    let mut x = seg_put(&mut l, 1, &lead, limit);
     let reserve = m.flag.map_or(0, |f| f.width() + 1);
     let room = limit.saturating_sub(x + 2 + reserve);
     let mut gap = 2;
@@ -2722,7 +2758,7 @@ fn phase_segs(p: &PhaseSummary, number_w: usize) -> Vec<Seg> {
 }
 
 /// Lines one band item may wrap to before it ends with `…`.
-const BAND_ITEM_LINES: usize = 4;
+const BAND_ITEM_LINES: usize = 6;
 
 /// The summary band under the run title: `run.purpose` and the phases,
 /// bounded by `scene.band_rows`. Empty for records without the
@@ -2826,13 +2862,14 @@ fn header_segs(scene: &Scene, stale_min: Option<i64>) -> Vec<Seg> {
 
 /// Lines the run header and the banner may wrap to.
 const HEADER_LINES: usize = 3;
+const BANNER_LINES: usize = 5;
 
 pub(crate) fn header_lines(scene: &Scene, stale_min: Option<i64>, w: usize) -> Vec<String> {
     text_block(&header_segs(scene, stale_min), 1, 1, w, HEADER_LINES)
 }
 
 pub(crate) fn banner_lines(banner: &str, w: usize) -> Vec<String> {
-    text_block(&[Seg(format!("⚠ {banner}"), Style::bold(style::BLOCKED))], 1, 3, w, HEADER_LINES)
+    text_block(&[Seg(format!("⚠ {banner}"), Style::bold(style::BLOCKED))], 1, 3, w, BANNER_LINES)
 }
 
 /// The sidecar's right column: the attention queue's 48 columns, wider
@@ -2889,7 +2926,7 @@ pub fn compose_with_inspector(input: &FrameInput, w: usize, inspector: Inspector
         // docked across the full frame after the graph in both layouts.
         let right_w = sidecar_width(scene, w);
         let left_w = w - right_w - 2;
-        let mut right: Vec<String> = queue_panel(scene, right_w);
+        let (mut right, queue_owner) = queue_panel_lines(scene, right_w);
         // The team panel stacks under the queue and scrolls with it.
         if let Some(team) = &scene.team {
             let lines = team_section(team, right_w, scene.team_rows.unwrap_or(usize::MAX));
@@ -2926,14 +2963,16 @@ pub fn compose_with_inspector(input: &FrameInput, w: usize, inspector: Inspector
             left.extend(lines);
         }
         let rows_n = left.len().max(right.len());
-        // queue_panel: one header line, then one line per item
-        for (i, item) in scene.queue.iter().enumerate() {
-            hits.push(Hit {
-                line: base + 1 + i,
-                x0: left_w + 2,
-                x1: w,
-                target: HitTarget::Task(item.task_id.clone()),
-            });
+        // queue panel: one header line, then each item's lines
+        for (line, owner) in queue_owner.iter().enumerate() {
+            if let Some(item) = owner.and_then(|i| scene.queue.get(i)) {
+                hits.push(Hit {
+                    line: base + line,
+                    x0: left_w + 2,
+                    x1: w,
+                    target: HitTarget::Task(item.task_id.clone()),
+                });
+            }
         }
         for i in 0..rows_n {
             let l = left
@@ -3255,15 +3294,20 @@ mod tests {
         let doc = sample();
         for w in [150usize, 72] {
             let (f, scene) = frame(&doc, w);
+            // a wrapped row is clickable on each of its lines
             let rows = f
                 .hits
                 .iter()
-                .filter(|h| matches!(h.target, HitTarget::Row(_)))
-                .count();
+                .filter_map(|h| match &h.target {
+                    HitTarget::Row(k) => Some(k.clone()),
+                    _ => None,
+                })
+                .collect::<std::collections::BTreeSet<_>>()
+                .len();
             assert_eq!(
                 rows,
                 scene.rows.iter().filter(|r| r.selectable).count(),
-                "w={w}: one hit per selectable row"
+                "w={w}: every selectable row has hits"
             );
             let queue = f
                 .hits
@@ -3918,22 +3962,32 @@ mod tests {
     }
 
     #[test]
-    fn band_truncates_to_width_and_never_writes_the_last_cell() {
+    fn band_wraps_to_width_and_never_writes_the_last_cell() {
         let doc = band_doc(Some(&"long purpose words ".repeat(20)));
         for w in [20usize, 28, 40, 72, 96] {
             let lines = plain_lines(&band_lines(&doc, w, None));
-            for (i, line) in lines[1..5].iter().enumerate() {
+            let spacer = lines.iter().position(|l| l.is_empty()).expect("spacer");
+            for (i, line) in lines[1..spacer].iter().enumerate() {
                 assert!(
                     line.width() <= w - 1,
                     "w={w} band line {i} overruns: {line:?} ({} cells)",
                     line.width()
                 );
             }
-            assert!(lines[1].ends_with('…'), "w={w}: long purpose is cut with an ellipsis");
+            let phase = lines.iter().position(|l| l.starts_with(" 1. CURRENT")).expect("phase 1");
+            let purpose = &lines[1..phase];
+            // the purpose wraps; only a purpose longer than its six lines
+            // ends with …
+            assert!(purpose.len() > 1 && purpose.len() <= BAND_ITEM_LINES, "w={w}: {purpose:#?}");
+            let cut = purpose.last().unwrap().ends_with('…');
+            assert_eq!(cut, w < 72, "w={w}: {purpose:#?}");
+            assert!(purpose.iter().all(|l| l.starts_with(" long") || l.starts_with(" purpose") || l.starts_with(" words")));
         }
+        // the description wraps under the phase title instead of going
         let narrow = plain_lines(&band_lines(&doc, 28, None));
-        assert!(narrow[2].starts_with(" 1. CURRENT   Phase 1"), "{:?}", narrow[2]);
-        assert!(!narrow[2].contains('—'), "the description goes before the title is cut");
+        let at = narrow.iter().position(|l| l.starts_with(" 1. CURRENT   Phase 1")).unwrap();
+        assert!(narrow[at + 1].starts_with(&format!("{}— We", " ".repeat(14))) || narrow[at].contains('—'), "{narrow:#?}");
+        assert!(narrow[at..].iter().any(|l| l.contains("the app.")), "{narrow:#?}");
     }
 
     #[test]
@@ -4108,13 +4162,19 @@ mod tests {
         assert!(plain.contains(&" Writer  pl-writer  IDLE  Implementing the change ⚠ record says working".to_string()), "{plain:#?}");
         assert!(plain.contains(&" Lead  pl-lead  IDLE  Coordinating".to_string()), "{plain:#?}");
 
+        // narrower panes wrap the work text; the flag follows it whole
         let plain = team_plain(&team_frame(&doc, &live, 60, InspectorMode::Compact, None));
-        assert!(
-            plain.contains(&" Writer  pl-writer  IDLE  Implementi… ⚠ record says working".to_string()),
-            "the work text is cut before the flag: {plain:#?}"
-        );
+        assert!(plain.contains(&" Writer  pl-writer  IDLE  Implementing the change ⚠ record".to_string()), "{plain:#?}");
+        assert!(plain.contains(&"                          says working".to_string()), "{plain:#?}");
         let plain = team_plain(&team_frame(&doc, &live, 50, InspectorMode::Compact, None));
-        assert!(plain.contains(&" Writer  pl-writer  IDLE  ⚠ record says working".to_string()), "{plain:#?}");
+        assert!(plain.contains(&" Writer  pl-writer  IDLE  Implementing the".to_string()), "{plain:#?}");
+        assert!(plain.contains(&"   change ⚠ record says working".to_string()), "{plain:#?}");
+        // a budget too small for the wrapped head keeps the flag on one line
+        let view = team::view(&doc, &live).unwrap();
+        let heads = plain_lines(&team_section(&view, 50, 3));
+        assert!(heads.iter().any(|l| l.contains("Writer") && l.ends_with("IDLE  ⚠ record says working")), "{heads:#?}");
+        let tiny = plain_lines(&team_section(&view, 30, 3));
+        assert!(tiny.iter().any(|l| l.contains("IDLE  ⚠ record says working")), "{tiny:#?}");
 
         let mut raw = team::tests::team_doc();
         raw["team"][2]["pane"] = serde_json::json!("w1:p3");
@@ -4219,8 +4279,10 @@ mod tests {
         let plain = plain_lines(&with.lines);
         let right: Vec<String> = plain[..with.graph_end]
             .iter()
-            .map(|l| crate::select::slice(l, w - QUEUE_W, w).trim_end().to_string())
+            .map(|l| crate::select::slice(l, w - w / 3, w).trim_end().to_string())
             .collect();
+        // with a team, the right column grows with the pane: a third of it
+        assert_eq!(sidecar_width(&model::build(&doc, None, None, None, &model::ViewOpts::default()), w), QUEUE_W);
         let attention = right.iter().position(|l| l.starts_with(" attention")).expect("queue heading");
         let heading = right.iter().position(|l| l == " team  3 sessions · 2 active").expect("team heading");
         assert!(heading > attention + 1, "{right:#?}");
@@ -4503,7 +4565,7 @@ mod tests {
         let head = plain.iter().position(|l| l.contains("A1 store")).expect(&dump);
         let col = column_of(&plain[head], "store");
         let block: Vec<&String> = plain[head + 1..].iter().take_while(|l| l.width() > col && !l.contains(" A2")).collect();
-        assert!(block.iter().any(|l| column_of(l, "⇠") == col), "{dump}");
+        assert!(block.iter().any(|l| l.contains('⇠') && column_of(l, "⇠") == col), "{dump}");
         let meta = block.iter().find(|l| l.contains("api-writer")).expect(&dump);
         assert_eq!(column_of(meta, "api-writer").min(column_of(meta, "working")), col, "{dump}");
         assert!(meta.contains("working") || block.iter().any(|l| l.contains("working")), "{dump}");

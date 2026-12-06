@@ -175,8 +175,10 @@ One responsive pane with a stable selected-item inspector below the graph:
 - **At ~146 columns and up** (the sidecar shown below): trace left and a
   compact attention queue right. lazygit's grammar.
 
-At either width, cursor movement updates a fixed four-line inspector without
-moving the graph. Its rounded, state-colored frame is deliberately distinct
+At either width, cursor movement updates a fixed-height inspector without
+moving the graph: four lines from 64 columns up, six below that and eight
+below 40 (title and summary wrap inside it; its height depends on the pane
+width only, never on the selected task). Its rounded, state-colored frame is deliberately distinct
 from graph rails: identity and status live in the top border, task content and
 the most useful operational signal occupy the body, and actor/timing plus
 `model·thinking` live in the bottom border:
@@ -229,6 +231,28 @@ takes at most a third of the pane, and folds idle members first, then keeps
 one line per active member. It gives way to the detail view and an open
 prompt. `t` hides or shows it. Runs without `team` render as before and
 start no threads.
+
+**Long text wraps.** dagr wraps text onto the next lines instead of cutting
+it with `…`, so it reads in a narrow, tall pane (a 37-column Herdr side
+column, say). Lines break at spaces; only a word wider than the line is
+broken, never inside a wide character. Continuation lines start under their
+field: a phase under its title, a member's work under the work text, `Goal:`
+text under itself, a task's title under the title. This covers the run
+title and meta line, the banner, the purpose and phase lines, the team
+heading (with the alert status), every member line and its `⚠` flag, task
+rows and the inspector. In the cockpit below 96 columns a task row that does
+not fit on one line stacks: id and title first, then its notes (`⇠ …`,
+`✓ …`), then `state · agent · model`, the tree rails carried down beside it.
+At full width a row keeps its columns and wraps a long title, note, model or
+agent inside its own column. The band, the team section and the inspector
+keep their row budgets: wrapping spends rows inside a budget, and only when a
+budget runs out does a line end with `…` (the band keeps the purpose and the
+CURRENT phase whole longest, the team its active members; the `⚠` flag and
+STATE words are never dropped). Each stacked task row also has a few lines
+per part. The key hints in the footer stay on one line and are shortened, not
+wrapped: they are hints, and `?` lists every key. In the sidecar a run with a
+team gets a right column of a third of the pane (at least 48 columns), so
+goals and paths have room.
 
 Live team state comes from Herdr's socket link where it is connected (unix).
 On Windows, and whenever the link is down, dagr runs `herdr agent list`
