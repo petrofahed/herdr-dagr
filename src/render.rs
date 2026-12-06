@@ -195,14 +195,14 @@ fn wrap_capped(segs: &[Seg], first: usize, rest: usize, max: usize) -> Vec<Vec<S
 }
 
 /// The column continuation lines start at: the field's own start, unless
-/// that would leave less than half the pane, then `base`.
+/// that is past half the pane, then `base`; and never so deep that fewer
+/// than `MIN_WRAP` columns are left (a deep rail then yields to the text).
 fn cap_indent(indent: usize, base: usize, w: usize) -> usize {
-    if indent > w / 2 {
-        base.min(indent)
-    } else {
-        indent
-    }
+    let indent = if indent > w / 2 { base.min(indent) } else { indent };
+    indent.min(w.saturating_sub(1 + MIN_WRAP)).max(1.min(indent))
 }
+
+const MIN_WRAP: usize = 12;
 
 /// Draw wrapped lines: the first at `x0`, the rest at `indent`, each kept
 /// left of `limit` (so the terminal's last cell stays empty).
@@ -260,9 +260,12 @@ fn continuation_line(
         l.put(0, "▍", Style::bold(style::ACCENT));
     }
     let rail_style = if row.dotted { Style::fg(style::GHOST) } else { Style::fg(style::EDGE) };
-    l.put(1, &rail_continuation(rail), rail_style);
+    // text that had to start inside a deep rail wins over the verticals
+    let text_x = pieces.iter().map(|(x, _, _)| *x).min().unwrap_or(w);
+    let carried: String = rail_continuation(rail).chars().take(text_x.saturating_sub(1)).collect();
+    l.put(1, &carried, rail_style);
     if let Some(x) = stem {
-        if x < w {
+        if x < text_x {
             l.put(x, "│", Style::fg(style::EDGE));
         }
     }

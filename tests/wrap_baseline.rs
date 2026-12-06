@@ -87,11 +87,8 @@ fn frames_that_fit_render_byte_identical_to_v040() {
         let doc = RECORDS.iter().find(|(n, _)| n == name).expect("record").1;
         let out = snapshot(doc, *width);
         if fnv(&out) != *want {
-            changed.push(format!("{name}@{width}:
-{}", String::from_utf8_lossy(&out)));
+            changed.push(format!("{name}@{width}:\n{}", String::from_utf8_lossy(&out)));
         }
     }
-    assert!(changed.is_empty(), "frames changed although everything fits:
-{}", changed.join("
-"));
+    assert!(changed.is_empty(), "frames changed although everything fits:\n{}", changed.join("\n"));
 }
