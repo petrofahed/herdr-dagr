@@ -2499,7 +2499,9 @@ mod tests {
                 .iter()
                 .filter(|h| matches!(&h.target, render::HitTarget::Row(k) if k == "A1·a1"))
                 .count();
-            assert_eq!(hits, end - first, "{at}: selection partly off screen\n{dump}");
+            // a block taller than the scrolling rows shows from its start
+            assert_eq!(hits, (end - first).min(screen.body_rows), "{at}: selection partly off screen\n{dump}");
+            assert!(plain.iter().any(|l| l.contains("A1 store")), "{at}: the selected row's head is on screen\n{dump}");
             if h >= 56 {
                 let text = plain.join(" ").split_whitespace().collect::<Vec<_>>().join(" ");
                 for want in ["⚠ record says working", "⚠ not in record", "WORKING", "IDLE", "1. CURRENT", "2. WAITING"] {
