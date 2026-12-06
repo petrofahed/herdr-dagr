@@ -407,8 +407,9 @@ A view that takes the lease over starts from the journal like a restart:
 delivered open alerts are not resent, undelivered ones are. Known edges: a
 holder that hangs for over 10 s while a delivery is in flight can have that
 alert sent again by the view that takes over. A restarted view sends again
-an alert whose latest `alert_queued` entry has no receipt: the receipt was not written, or the `message_delivered` receipt
-names an older onset than a later `alert_queued` for the same condition. A
+an alert whose latest `alert_queued` entry has no receipt: the receipt was
+not written, or the `message_delivered` receipt names an older onset than a
+later `alert_queued` for the same condition. A
 Herdr that accepts a prompt after the 5 s limit receives it again on the
 retry.
 Without `run.orchestrator` nothing is sent and the team heading says
