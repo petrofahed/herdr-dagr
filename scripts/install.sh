@@ -6,7 +6,7 @@
 set -euo pipefail
 
 name="dagr"
-repo="aemrebarut/herdr-dagr"
+repo="petrofahed/herdr-dagr"
 root="$(cd "$(dirname "$0")/.." && pwd)"
 bin_dir="${DAGR_INSTALL_BIN_DIR:-$root/bin}"
 version="$(sed -nE 's/^version = "([^"]+)"/\1/p' "$root/herdr-plugin.toml" | head -1)"

@@ -461,6 +461,13 @@ impl App {
         self.detail_scroll_max = 0;
     }
 
+    /// `p`: hide or show the summary band, with the graph or details open.
+    fn toggle_band(&mut self) {
+        self.band_hidden = !self.band_hidden;
+        let word = if self.band_hidden { "hidden" } else { "shown" };
+        self.flash = Some((format!("phase band {word}"), 6));
+    }
+
     fn move_detail(&mut self, delta: i64) {
         self.detail_scroll = (self.detail_scroll as i64 + delta)
             .clamp(0, self.detail_scroll_max as i64) as usize;
@@ -1275,6 +1282,7 @@ fn event_loop(app: &mut App, stdout: &mut std::io::Stdout) -> Result<(), String>
                             Char('G') | End => app.detail_scroll = app.detail_scroll_max,
                             Enter => app.focus(),
                             Char('m') => app.start_message(),
+                            Char('p') => app.toggle_band(),
                             Char('y') => {
                                 if let Some(key) = app.selected.clone() {
                                     write!(stdout, "{}", select::osc52(&key))
@@ -1348,11 +1356,7 @@ fn event_loop(app: &mut App, stdout: &mut std::io::Stdout) -> Result<(), String>
                         }
                         Char('?') => app.help = !app.help,
                         Char('m') => app.start_message(),
-                        Char('p') => {
-                            app.band_hidden = !app.band_hidden;
-                            let word = if app.band_hidden { "hidden" } else { "shown" };
-                            app.flash = Some((format!("phase band {word}"), 6));
-                        }
+                        Char('p') => app.toggle_band(),
                         Char('t') => {
                             app.team_hidden = !app.team_hidden;
                             let word = if app.team_hidden { "hidden" } else { "shown" };
@@ -1578,8 +1582,15 @@ enum ScreenLine {
 struct ScreenFrame {
     lines: Vec<String>,
     hits: Vec<render::Hit>,
+    /// First frame line of the scrolled graph rows (after the pinned run
+    /// header when it is pinned).
     graph_start: usize,
+    /// Screen rows of the whole graph region, pinned header included.
+    #[cfg_attr(not(test), allow(dead_code))]
     graph_rows: usize,
+    /// Screen rows that scroll: `graph_rows` less the pinned header. Page
+    /// navigation moves by these.
+    body_rows: usize,
     detail_scroll: usize,
     detail_scroll_max: usize,
     detail_page_rows: usize,
@@ -1789,6 +1800,7 @@ fn screen_frame_mode(
             hits: Vec::new(),
             graph_start: 0,
             graph_rows: 0,
+            body_rows: 0,
             detail_scroll: 0,
             detail_scroll_max: 0,
             detail_page_rows: 0,
@@ -1820,6 +1832,18 @@ fn screen_frame_mode(
         let team_take = team_len.min(detail_budget - detail_take);
         (remaining.saturating_sub(detail_take + team_take), team_take, detail_take)
     };
+    // When a summary band is drawn, the run header (title, banner, band,
+    // spacer) stays pinned while the graph rows under it scroll, as long as at least
+    // `MIN_GRAPH_ROWS` rows are left to scroll; on a pane too short for
+    // that, the header scrolls with the graph as before. Focus mode keeps
+    // its own fixed lens and never pins.
+    let header = frame.header_end.min(graph_end);
+    let pinned = if !details_open && header > 0 && graph_rows >= header + MIN_GRAPH_ROWS.min(graph_end - header) {
+        header
+    } else {
+        0
+    };
+    let body_rows = graph_rows - pinned;
     let graph_start = if details_open {
         // The causal lens is the final six graph rows. On very short panes,
         // sacrifice the run heading/spacer before sacrificing either side of
@@ -1827,13 +1851,15 @@ fn screen_frame_mode(
         // outputs together.
         graph_end.saturating_sub(graph_rows)
     } else {
-        viewport_start(graph_end, graph_rows, frame.sel_line, scroll)
+        let sel = frame.sel_line.and_then(|s| s.checked_sub(pinned));
+        pinned + viewport_start(graph_end - pinned, body_rows, sel, scroll.saturating_sub(pinned))
     };
 
     let mut planned = Vec::with_capacity(visible);
+    planned.extend((0..pinned).map(ScreenLine::Frame));
     planned.extend(
         (graph_start..graph_end)
-            .take(graph_rows)
+            .take(body_rows)
             .map(ScreenLine::Frame),
     );
     while planned.len() < graph_rows {
@@ -1877,6 +1903,7 @@ fn screen_frame_mode(
         hits,
         graph_start,
         graph_rows,
+        body_rows,
         detail_scroll,
         detail_scroll_max,
         detail_page_rows,
@@ -1890,6 +1917,7 @@ fn draw(app: &mut App, stdout: &mut std::io::Stdout) -> Result<(), String> {
     let frame = if app.help {
         let lines = render::help_lines();
         render::Frame {
+            header_end: 0,
             graph_end: lines.len(),
             team_end: lines.len(),
             detail_end: lines.len(),
@@ -1900,6 +1928,7 @@ fn draw(app: &mut App, stdout: &mut std::io::Stdout) -> Result<(), String> {
     } else if let Mode::Picker(st) = &app.mode {
         let (lines, sel) = picker::lines(st, w);
         render::Frame {
+            header_end: 0,
             graph_end: lines.len(),
             team_end: lines.len(),
             detail_end: lines.len(),
@@ -1986,7 +2015,7 @@ fn draw(app: &mut App, stdout: &mut std::io::Stdout) -> Result<(), String> {
     );
     app.hits = screen.hits;
     app.view_rows = visible;
-    app.page_rows = screen.graph_rows;
+    app.page_rows = screen.body_rows;
     app.detail_scroll = screen.detail_scroll;
     app.detail_scroll_max = screen.detail_scroll_max;
     app.detail_page_rows = screen.detail_page_rows;
@@ -2611,6 +2640,67 @@ mod tests {
                 "visible={visible}: title, band and the six-row lens all fit"
             );
         }
+    }
+
+    #[test]
+    fn the_band_stays_pinned_while_the_graph_scrolls() {
+        let doc = banded_doc();
+        let visible = 24;
+        let budget = band_budget(visible, false);
+        for selected in ["T00", "T25", "T39"] {
+            let frame = banded_frame(&doc, selected, budget, render::InspectorMode::Compact);
+            let header = frame.header_end;
+            assert_eq!(header, 1 + 6 + 1, "title, two purpose lines, four phases, spacer");
+            let logical = frame.lines.iter().map(|l| select::plain(l)).collect::<Vec<_>>();
+            for scroll in [0, 10, 1000] {
+                let screen = screen_frame_mode(&frame, visible, 72, scroll, false, 0);
+                let plain = screen.lines.iter().map(|l| select::plain(l)).collect::<Vec<_>>();
+                let at = format!("selected={selected} scroll={scroll}");
+                assert_eq!(plain.len(), visible, "{at}");
+                assert_eq!(&plain[..header], &logical[..header], "{at}: the header is pinned");
+                assert!(plain[0].contains("Banded"), "{at}");
+                assert!(plain[1].contains("Why the run exists."), "{at}");
+                assert!(plain[3].contains("1. ") && plain[3].contains("Phase 1"), "{at}: {:?}", plain[3]);
+                assert!(screen.graph_start >= header, "{at}");
+                assert_eq!(screen.body_rows, screen.graph_rows - header, "{at}");
+                // the selected row is on screen under the header, and its
+                // hit names the screen line it is drawn on
+                let hit = screen
+                    .hits
+                    .iter()
+                    .find(|h| matches!(&h.target, render::HitTarget::Row(k) if k == selected))
+                    .unwrap_or_else(|| panic!("{at}: selected row off screen"));
+                assert!(hit.line >= header && hit.line < screen.graph_rows, "{at}");
+                assert!(plain[hit.line].contains(selected), "{at}: {:?}", plain[hit.line]);
+            }
+        }
+        // Deep in the graph the rows did scroll: the first task is gone,
+        // the band is not.
+        let frame = banded_frame(&doc, "T39", budget, render::InspectorMode::Compact);
+        let screen = screen_frame_mode(&frame, visible, 72, 0, false, 0);
+        assert!(screen.graph_start > frame.header_end, "the graph scrolled");
+        assert!(!screen.hits.iter().any(|h| matches!(&h.target, render::HitTarget::Row(k) if k == "T00")));
+        let plain = screen.lines.iter().map(|l| select::plain(l)).collect::<Vec<_>>();
+        assert!(plain[1].contains("Why the run exists."));
+
+        // A pane too short to keep MIN_GRAPH_ROWS under the header lets the
+        // header scroll with the graph, as before.
+        let short = banded_frame(&doc, "T39", band_budget(9, false), render::InspectorMode::Compact);
+        let screen = screen_frame_mode(&short, 9, 72, 0, false, 0);
+        assert_eq!(screen.body_rows, screen.graph_rows, "nothing pinned");
+        let plain = screen.lines.iter().map(|l| select::plain(l)).collect::<Vec<_>>();
+        assert!(!plain[0].contains("Banded"), "the title scrolled away: {:?}", plain[0]);
+        assert!(plain.iter().any(|l| l.contains("T39")));
+
+        // A run without a band renders as before: nothing is pinned.
+        let plain_doc = tall_doc(None);
+        let frame = composed_with(&plain_doc, "T39", 72, render::InspectorMode::Compact);
+        assert_eq!(frame.header_end, 0);
+        let screen = screen_frame_mode(&frame, visible, 72, 0, false, 0);
+        assert_eq!(screen.body_rows, screen.graph_rows);
+        let plain = screen.lines.iter().map(|l| select::plain(l)).collect::<Vec<_>>();
+        assert!(!plain[0].contains("tall"), "the title scrolls with the graph: {:?}", plain[0]);
+        assert!(plain.iter().any(|l| l.contains("T39")));
     }
 
     fn team_doc() -> Doc {

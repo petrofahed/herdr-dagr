@@ -1882,6 +1882,10 @@ pub struct Hit {
 pub struct Frame {
     pub lines: Vec<String>,
     pub sel_line: Option<usize>,
+    /// End of the run header (title, banner, summary band and spacer) at
+    /// the top of the graph region. The interactive view pins these rows
+    /// while the graph rows under them scroll; 0 when no band is drawn.
+    pub header_end: usize,
     /// End of the independently scrollable graph region. Selection
     /// details live after this boundary so the interactive view can dock
     /// them instead of pretending the whole screen is one long document.
@@ -2082,8 +2086,13 @@ pub fn compose_with_inspector(input: &FrameInput, w: usize, inspector: Inspector
     }
     // summary band: purpose + phases, before the graph's first row so
     // hits and the selection line stay relative to the rows below
-    out.extend(summary_band(scene, w));
+    let band = summary_band(scene, w);
+    let banded = !band.is_empty();
+    out.extend(band);
     out.push(String::new()); // spacer
+    // Only a drawn band pins the header: runs without one (or with it
+    // hidden) scroll their title away as before.
+    let header_end = if banded { out.len() } else { 0 };
 
     let sel = input.selected;
     let mut hits: Vec<Hit> = Vec::new();
@@ -2304,7 +2313,7 @@ pub fn compose_with_inspector(input: &FrameInput, w: usize, inspector: Inspector
         }
         out.push(l.render(None, false));
     }
-    Frame { lines: out, sel_line, graph_end, team_end, detail_end, hits }
+    Frame { lines: out, sel_line, header_end, graph_end, team_end, detail_end, hits }
 }
 
 pub fn help_lines() -> Vec<String> {
@@ -2324,7 +2333,7 @@ pub fn help_lines() -> Vec<String> {
         ("/", "find a row by id, title, or agent · n/N cycle the matches"),
         ("y", "copy the selected row id to the clipboard"),
         ("r", "reload the run file now"),
-        ("p", "hide or show the run purpose and phase band under the title"),
+        ("p", "hide or show the run purpose and phase band under the title (also in details)"),
         ("t", "hide or show the team (role, agent, live state, work, goal, branch)"),
         ("mouse", "click selects · click inspector opens details · wheel moves/scrolls detail"),
         ("drag", "select text · copied to the clipboard when you let go"),

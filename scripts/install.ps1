@@ -5,7 +5,7 @@
 $ErrorActionPreference = 'Stop'
 
 $Name = 'dagr'
-$Repo = 'aemrebarut/herdr-dagr'
+$Repo = 'petrofahed/herdr-dagr'
 $Root = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
 if ($Root.StartsWith('\\?\')) { $Root = $Root.Substring(4) }
 $BinDir = if ($env:DAGR_INSTALL_BIN_DIR) { $env:DAGR_INSTALL_BIN_DIR } else { Join-Path $Root 'bin' }
