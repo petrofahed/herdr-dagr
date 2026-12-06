@@ -2626,6 +2626,9 @@ pub struct FrameInput<'a> {
     pub watching: bool,
     /// herdr liveness hints (M2); `None` outside herdr or in snapshots.
     pub herdr: Option<&'a crate::herdr::Hints>,
+    /// The footer's Herdr indicator: `None` draws none, `Some(true)` a
+    /// live read (socket link or CLI poll), `Some(false)` neither.
+    pub herdr_link: Option<bool>,
     /// Contextual message-composer prompt.
     pub prompt: Option<String>,
     /// Append-only operator-message state reconstructed once per reload.
@@ -3187,56 +3190,170 @@ pub fn compose_with_inspector(input: &FrameInput, w: usize, inspector: Inspector
             out.push(l.render(None, false));
         }
     }
-    {
-        let mut l = Line::new(w);
-        // Link health is the one disclosure that must survive a narrow
-        // pane: reserve it right-aligned BEFORE the key legend claims the
-        // row, and shrink the legend into what remains.
-        let mut avail = w.saturating_sub(1);
-        if let Some(h) = input.herdr {
-            let (txt, st) = if h.connected {
-                ("⟂ herdr", Style::dim(style::WORKING))
-            } else {
-                ("⟂ herdr off", Style::dim(style::MUTED))
-            };
-            let tw = txt.width();
-            if w > tw + 2 {
+    out.extend(footer_lines(
+        &Footer {
+            focus: inspector == InspectorMode::Focus,
+            watching: input.watching,
+            flash: input.flash.as_deref(),
+            herdr: input.herdr_link,
+        },
+        w,
+    ));
+    Frame { lines: out, sel_line, sel_end, row_starts, row_end, header_end, graph_end, team_end, detail_end, hits }
+}
+
+/// What the key footer shows besides the key legend.
+pub(crate) struct Footer<'a> {
+    /// The focus view's legend instead of the browse view's.
+    pub focus: bool,
+    pub watching: bool,
+    pub flash: Option<&'a str>,
+    /// The Herdr indicator: see [`FrameInput::herdr_link`].
+    pub herdr: Option<bool>,
+}
+
+/// The key footer: one line while the legend, `⟳ watching`, the flash
+/// and the Herdr indicator fit on it (the full legend, else the shorter
+/// one), otherwise the shorter legend wrapped onto more lines. Nothing in
+/// it is cut. The view budgets its rows from this same function.
+pub(crate) fn footer_lines(f: &Footer<'_>, w: usize) -> Vec<String> {
+    let herdr = f.herdr.map(|on| {
+        if on {
+            ("⟂ herdr", Style::dim(style::WORKING))
+        } else {
+            ("⟂ herdr off", Style::dim(style::MUTED))
+        }
+    });
+    // curated, not complete — `?` holds the full list
+    let (full, mid) = if f.focus {
+        (
+            "j/k scroll · ctrl-u/d page · d/esc close · enter focus · m message · ? help · q quit",
+            "j/k scroll · d/esc close · enter · m message · ? · q",
+        )
+    } else {
+        (
+            "j/k move · ←/→ fold/zoom · d details · tab queue · enter focus · m message · f open · ? help · q quit",
+            "j/k · ←/→ · d details · tab · enter · m message · f · ? · q",
+        )
+    };
+    for keys in [full, mid] {
+        if let Some(line) = footer_one_line(f, keys, herdr, w) {
+            return vec![line];
+        }
+    }
+    footer_wrapped(f, mid, herdr, w)
+}
+
+/// The footer on one line, or `None` when something on it would be cut.
+fn footer_one_line(f: &Footer<'_>, keys: &str, herdr: Option<(&str, Style)>, w: usize) -> Option<String> {
+    let mut l = Line::new(w);
+    // Link health is the one disclosure that must survive a narrow
+    // pane: reserve it right-aligned BEFORE the key legend claims the
+    // row, and fit the legend into what remains.
+    let mut avail = w.saturating_sub(1);
+    if let Some((txt, st)) = herdr {
+        let tw = txt.width();
+        if w > tw + 2 {
+            l.put(w - tw - 1, txt, st);
+            avail = w - tw - 3;
+        }
+    }
+    if keys.width() >= avail {
+        return None;
+    }
+    let mut x = l.put(1, keys, Style::dim(style::MUTED)) + 2;
+    if f.watching {
+        if x + 10 > avail {
+            return None;
+        }
+        x = l.put(x, "⟳ watching", Style::dim(style::WORKING));
+    }
+    if let Some(flash) = f.flash {
+        if x + 2 + style::terminal_safe(flash).width() > avail {
+            return None;
+        }
+        seg_put(&mut l, x + 2, &[Seg(flash.to_string(), Style::bold(style::ACCENT))], avail);
+    }
+    Some(l.render(None, false))
+}
+
+/// The footer wrapped: legend entries never split, `⟳ watching` after
+/// them, the flash word-wrapped after that, and the Herdr indicator
+/// right-aligned on the last line (or a line of its own).
+fn footer_wrapped(f: &Footer<'_>, keys: &str, herdr: Option<(&str, Style)>, w: usize) -> Vec<String> {
+    let limit = w.saturating_sub(1);
+    let width = limit.saturating_sub(1).max(1);
+    let mut lines: Vec<Vec<Seg>> = Vec::new();
+    let mut cur: Vec<Seg> = Vec::new();
+    let mut cur_w = 0usize;
+    let unit = |lines: &mut Vec<Vec<Seg>>, cur: &mut Vec<Seg>, cur_w: &mut usize, sep: &str, seg: Seg| {
+        let sw = seg_width(std::slice::from_ref(&seg));
+        if !cur.is_empty() && *cur_w + sep.width() + sw > width {
+            lines.push(std::mem::take(cur));
+            *cur_w = 0;
+        }
+        if !cur.is_empty() {
+            cur.push(Seg(sep.to_string(), seg.1));
+            *cur_w += sep.width();
+        }
+        *cur_w += sw;
+        cur.push(seg);
+    };
+    let muted = Style::dim(style::MUTED);
+    for item in keys.split(" · ") {
+        unit(&mut lines, &mut cur, &mut cur_w, " · ", Seg(item.to_string(), muted));
+    }
+    if f.watching {
+        unit(&mut lines, &mut cur, &mut cur_w, "  ", Seg("⟳ watching".to_string(), Style::dim(style::WORKING)));
+    }
+    if let Some(flash) = f.flash {
+        let seg = Seg(flash.to_string(), Style::bold(style::ACCENT));
+        let first_word = style::terminal_safe(flash).split(' ').next().unwrap_or("").width();
+        let room = width.saturating_sub(cur_w + 2);
+        let first = if cur.is_empty() {
+            width
+        } else if first_word <= room {
+            room
+        } else {
+            lines.push(std::mem::take(&mut cur));
+            cur_w = 0;
+            width
+        };
+        let mut wrapped = wrap_segs(&[seg], first, width).into_iter();
+        if let Some(head) = wrapped.next() {
+            if !cur.is_empty() {
+                cur.push(Seg("  ".to_string(), Style::plain()));
+            }
+            cur_w += seg_width(&head);
+            cur.extend(head);
+        }
+        for line in wrapped {
+            lines.push(std::mem::take(&mut cur));
+            cur_w = seg_width(&line);
+            cur = line;
+        }
+    }
+    lines.push(cur);
+    let mut out: Vec<Line> = lines
+        .iter()
+        .map(|segs| {
+            let mut l = Line::new(w);
+            seg_put(&mut l, 1, segs, limit);
+            l
+        })
+        .collect();
+    if let Some((txt, st)) = herdr {
+        let tw = txt.width();
+        if w > tw + 2 {
+            if cur_w + tw + 4 > w {
+                out.push(Line::new(w));
+            }
+            if let Some(l) = out.last_mut() {
                 l.put(w - tw - 1, txt, st);
-                avail = w - tw - 3;
             }
         }
-        // curated, not complete — the flash shares this row and must keep
-        // room to speak; `?` holds the full list
-        let (full, mid, tiny) = if inspector == InspectorMode::Focus {
-            (
-                "j/k scroll · ctrl-u/d page · d/esc close · enter focus · m message · ? help · q quit",
-                "j/k scroll · d/esc close · enter · m message · ? · q",
-                "d/esc close · ? help",
-            )
-        } else {
-            (
-                "j/k move · ←/→ fold/zoom · d details · tab queue · enter focus · m message · f open · ? help · q quit",
-                "j/k · ←/→ · d details · tab · enter · m message · f · ? · q",
-                "d details · ? help",
-            )
-        };
-        let keys = if full.width() < avail {
-            full
-        } else if mid.width() < avail {
-            mid
-        } else {
-            tiny
-        };
-        let mut x = l.put(1, keys, Style::dim(style::MUTED)) + 2;
-        if input.watching && x + 10 <= avail {
-            x = l.put(x, "⟳ watching", Style::dim(style::WORKING));
-        }
-        if let Some(f) = &input.flash {
-            seg_put(&mut l, x + 2, &[Seg(f.clone(), Style::bold(style::ACCENT))], avail);
-        }
-        out.push(l.render(None, false));
     }
-    Frame { lines: out, sel_line, sel_end, row_starts, row_end, header_end, graph_end, team_end, detail_end, hits }
+    out.iter().map(|l| l.render(None, false)).collect()
 }
 
 pub fn help_lines() -> Vec<String> {
@@ -3305,6 +3422,7 @@ pub(crate) mod tests {
                 stale_min: None,
                 watching: false,
                 herdr: None,
+                herdr_link: None,
                 prompt: None,
                 messages: &[],
             },
@@ -3516,6 +3634,7 @@ pub(crate) mod tests {
                     stale_min: None,
                     watching: false,
                     herdr: None,
+                    herdr_link: None,
                     prompt: None,
                     messages: &[],
                 },
@@ -3577,6 +3696,7 @@ pub(crate) mod tests {
                     stale_min: None,
                     watching: false,
                     herdr: None,
+                    herdr_link: None,
                     prompt: None,
                     messages: &[],
                 },
@@ -3768,6 +3888,7 @@ pub(crate) mod tests {
                 stale_min: None,
                 watching: false,
                 herdr: None,
+                herdr_link: None,
                 prompt: None,
                 messages: &[],
             },
@@ -3902,6 +4023,7 @@ pub(crate) mod tests {
                 stale_min: None,
                 watching: false,
                 herdr: None,
+                herdr_link: None,
                 prompt: None,
                 messages: &[],
             },
@@ -3958,6 +4080,7 @@ pub(crate) mod tests {
                     stale_min: None,
                     watching: false,
                     herdr: None,
+                    herdr_link: None,
                     prompt: None,
                     messages: &[],
                 },
@@ -4017,6 +4140,7 @@ pub(crate) mod tests {
                 stale_min: None,
                 watching: false,
                 herdr: None,
+                herdr_link: None,
                 prompt: None,
                 messages: &[],
             },
@@ -4156,6 +4280,7 @@ pub(crate) mod tests {
                 stale_min: None,
                 watching: false,
                 herdr: None,
+                herdr_link: None,
                 prompt: None,
                 messages: &[],
             },
@@ -4230,6 +4355,7 @@ pub(crate) mod tests {
                     stale_min: None,
                     watching: false,
                     herdr: None,
+                    herdr_link: None,
                     prompt: None,
                     messages: &[],
                 },
@@ -4418,6 +4544,7 @@ pub(crate) mod tests {
                     stale_min: None,
                     watching: false,
                     herdr: None,
+                    herdr_link: None,
                     prompt: None,
                     messages: &[],
                 },
@@ -4577,6 +4704,7 @@ pub(crate) mod tests {
                 stale_min: None,
                 watching: false,
                 herdr: None,
+                herdr_link: None,
                 prompt: None,
                 messages: &[],
             },
@@ -4803,6 +4931,7 @@ pub(crate) mod tests {
                         stale_min: None,
                         watching: false,
                         herdr: None,
+                        herdr_link: None,
                         prompt: None,
                         messages: &[],
                     },
@@ -4889,6 +5018,75 @@ pub(crate) mod tests {
         scene.run_title = "Short".into();
         scene.run_meta = "run · blk 0".into();
         assert_eq!(plain_lines(&header_lines(&scene, None, 37)), vec![" Short   run · blk 0"]);
+    }
+
+    fn footer_plain(f: &Footer<'_>, w: usize) -> Vec<String> {
+        plain_lines(&footer_lines(f, w))
+    }
+
+    #[test]
+    fn the_footer_wraps_instead_of_cutting() {
+        let mid = ["j/k", "←/→", "d details", "tab", "enter", "m message", "f", "?", "q"];
+        let flash = "copied T07 to the clipboard: run the reviewer once the build is green";
+        for focus in [false, true] {
+            for herdr in [None, Some(false), Some(true)] {
+                for flash in [None, Some(flash)] {
+                    for w in 20..=200usize {
+                        let f = Footer { focus, watching: true, flash, herdr };
+                        let lines = footer_plain(&f, w);
+                        let dump = lines.join("\n");
+                        assert!(flash.is_some() || lines.len() <= 6, "w={w}:\n{dump}");
+                        for l in &lines {
+                            assert!(l.width() < w, "w={w}: {l:?}\n{dump}");
+                            assert!(!l.ends_with('…'), "w={w}: {l:?}\n{dump}");
+                        }
+                        let text = lines.join(" ");
+                        assert!(text.contains("⟳ watching"), "w={w}:\n{dump}");
+                        if !focus {
+                            for item in mid {
+                                assert!(text.contains(item), "w={w}: missing {item}\n{dump}");
+                            }
+                        }
+                        if let Some(flash) = flash {
+                            assert!(flowing(&lines).contains(flash), "w={w}:\n{dump}");
+                        }
+                        if let Some(on) = herdr {
+                            let txt = if on { "⟂ herdr" } else { "⟂ herdr off" };
+                            let last = lines.last().unwrap();
+                            assert!(last.ends_with(txt) && last.width() == w - 1, "w={w}:\n{dump}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_footer_that_fits_stays_one_line() {
+        let browse = |watching, flash, herdr| Footer { focus: false, watching, flash, herdr };
+        // wide: the full legend on one line, the indicator at the right
+        let wide = footer_plain(&browse(true, None, Some(true)), 160);
+        assert_eq!(wide.len(), 1);
+        assert!(wide[0].starts_with(" j/k move · ←/→ fold/zoom") && wide[0].ends_with("⟂ herdr"));
+        // the shorter legend while that fits (the snapshots' 100 columns)
+        let hundred = footer_plain(&browse(false, None, None), 100);
+        assert_eq!(hundred, vec![" j/k · ←/→ · d details · tab · enter · m message · f · ? · q"]);
+        // the live footer of the owner's 87-column pane
+        let live = footer_plain(&browse(true, None, Some(false)), 87);
+        assert_eq!(live.len(), 1, "{live:?}");
+        assert!(live[0].contains("⟳ watching") && live[0].ends_with("⟂ herdr off"));
+        // narrow panes wrap the shorter legend, entries whole
+        let narrow = footer_plain(&browse(true, None, Some(false)), 37);
+        assert_eq!(
+            narrow,
+            vec![
+                " j/k · ←/→ · d details · tab · enter",
+                " m message · f · ? · q  ⟳ watching",
+                "                         ⟂ herdr off",
+            ]
+        );
+        let mid = footer_plain(&browse(true, None, Some(false)), 55);
+        assert_eq!(mid.len(), 2, "{mid:?}");
     }
 
     #[test]
