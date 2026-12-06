@@ -87,7 +87,7 @@ jobs:
           $assets = Join-Path $env:RUNNER_TEMP 'dagr-assets'
           $install = Join-Path $env:RUNNER_TEMP 'dagr-install-pwsh'
           New-Item -ItemType Directory -Path $install -Force | Out-Null
-          if ($env:PSModulePath -notmatch 'PowerShell[\/]7|powershell[\/]Modules') {
+          if ($env:PSModulePath -notmatch 'PowerShell[\\/]7') {
             throw "PSModulePath does not carry PowerShell 7 paths: $env:PSModulePath"
           }
           $gitDir = Split-Path -Parent (Get-Command git).Source
