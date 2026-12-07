@@ -27,8 +27,6 @@ git -C "$source_tree" -c commit.gpgsign=false commit -qm fixture
 head_commit=$(git -C "$source_tree" rev-parse HEAD)
 
 case "$(uname -s)-$(uname -m)" in
-  Darwin-arm64) target=aarch64-apple-darwin ;;
-  Darwin-x86_64) target=x86_64-apple-darwin ;;
   Linux-aarch64 | Linux-arm64) target=aarch64-unknown-linux-musl ;;
   Linux-x86_64) target=x86_64-unknown-linux-musl ;;
   *) echo "unsupported release-test host" >&2; exit 1 ;;
@@ -109,4 +107,21 @@ PATH="$safe_path" \
 test "$(sed -n '1p' "$unsupported_marker")" = 'source-fallback'
 grep -q 'no prebuilt exists for Plan9-mips64' "$work/unsupported.log"
 
-echo "Unix release install OK: exact no-Cargo, checksum refusal, unreleased/unsupported fallback"
+# Releases ship no macOS binary for now: macOS must build from source.
+printf '%s\n' \
+  '#!/bin/sh' \
+  'case "$1" in' \
+  '  -s) printf "%s\n" Darwin ;;' \
+  '  -m) printf "%s\n" arm64 ;;' \
+  'esac' \
+  > "$safe_path/uname"
+macos_marker="$work/macos"
+PATH="$safe_path" \
+  DAGR_RELEASE_BASE="file://$assets" \
+  DAGR_INSTALL_BIN_DIR="$install_dir" \
+  DAGR_TEST_FALLBACK_MARKER="$macos_marker" \
+  "$safe_path/bash" "$source_tree/scripts/install.sh" >"$work/macos.log" 2>&1
+test "$(sed -n '1p' "$macos_marker")" = 'source-fallback'
+grep -q 'no prebuilt exists for Darwin-arm64' "$work/macos.log"
+
+echo "Unix release install OK: exact no-Cargo, checksum refusal, unreleased/unsupported/macOS fallback"
