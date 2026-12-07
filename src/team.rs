@@ -767,10 +767,13 @@ mod job {
     /// step of the job failing leaves the child running without one.
     pub(super) fn spawn(cmd: &mut Command) -> std::io::Result<(Child, Option<Job>)> {
         let Some(job) = Job::new() else { return Ok((cmd.spawn()?, None)) };
+        // This replaces any creation flags: std cannot read them back, and
+        // no bounded call sets one.
         cmd.creation_flags(CREATE_SUSPENDED);
         let mut child = cmd.spawn()?;
         let joined = unsafe { AssignProcessToJobObject(job.0, child.as_raw_handle() as HANDLE) } != 0;
-        if !resume(child.id()) {
+        // A failed try resumed nothing, so one retry is safe.
+        if !resume(child.id()) && !resume(child.id()) {
             let _ = child.kill();
             let _ = child.wait();
             return Err(std::io::Error::other("cannot resume the child process"));
@@ -1476,8 +1479,8 @@ pub(crate) mod tests {
         cmd.args(["/C", "ping -n 30 127.0.0.1 >NUL"]);
         cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
         let tree = Tree::spawn(&mut cmd).expect("cmd starts");
-        let kids = tree_watch::children_of(&tree.child, ms(3000));
-        assert!(!kids.pids().is_empty(), "the launcher started its child");
+        let kids = tree_watch::children_of(&tree.child, "ping.exe", ms(3000));
+        assert!(kids.has("ping.exe"), "the launcher started ping: {:?}", kids.pids());
         let start = Instant::now();
         assert_eq!(collect_bounded(tree, ms(300)), None, "the call timed out");
         assert!(start.elapsed() < ms(2000), "returned after {:?}", start.elapsed());
@@ -1499,7 +1502,8 @@ pub(crate) mod tests {
             PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
         };
 
-        pub(crate) struct Watched(Vec<(u32, HANDLE)>);
+        /// (pid, exe name, handle) per watched process.
+        pub(crate) struct Watched(Vec<(u32, String, HANDLE)>);
 
         fn created(h: HANDLE) -> Option<u64> {
             let (mut c, mut e, mut k, mut u) =
@@ -1526,7 +1530,9 @@ pub(crate) mod tests {
                     let h = unsafe { OpenProcess(access, 0, e.th32ProcessID) };
                     if !h.is_null() {
                         if created(h).is_some_and(|t| t >= born) {
-                            out.0.push((e.th32ProcessID, h));
+                            let len = e.szExeFile.iter().position(|c| *c == 0).unwrap_or(e.szExeFile.len());
+                            let exe = String::from_utf16_lossy(&e.szExeFile[..len]);
+                            out.0.push((e.th32ProcessID, exe, h));
                         } else {
                             unsafe { CloseHandle(h) };
                         }
@@ -1538,21 +1544,34 @@ pub(crate) mod tests {
             out
         }
 
-        /// The children of `parent`, waiting up to `limit` for the first.
-        pub(crate) fn children_of(parent: &std::process::Child, limit: Duration) -> Watched {
+        /// The children of `parent`, waiting up to `limit` for one named
+        /// `exe` (not just any child, such as a console host).
+        pub(crate) fn children_of(parent: &std::process::Child, exe: &str, limit: Duration) -> Watched {
             let start = Instant::now();
             loop {
                 let kids = children_now(parent);
-                if !kids.0.is_empty() || start.elapsed() >= limit {
+                if kids.has(exe) || start.elapsed() >= limit {
                     return kids;
                 }
+                kids.release();
                 std::thread::sleep(Duration::from_millis(20));
             }
         }
 
         impl Watched {
+            /// Stop watching without ending anything (an early poll).
+            fn release(mut self) {
+                for (_, _, h) in self.0.drain(..) {
+                    unsafe { CloseHandle(h) };
+                }
+            }
+
+            pub(crate) fn has(&self, exe: &str) -> bool {
+                self.0.iter().any(|(_, name, _)| name.eq_ignore_ascii_case(exe))
+            }
+
             pub(crate) fn pids(&self) -> Vec<u32> {
-                self.0.iter().map(|(pid, _)| *pid).collect()
+                self.0.iter().map(|(pid, _, _)| *pid).collect()
             }
 
             /// The watched processes still running after up to `limit`.
@@ -1560,18 +1579,18 @@ pub(crate) mod tests {
                 let start = Instant::now();
                 self.0
                     .iter()
-                    .filter(|(_, h)| {
+                    .filter(|(_, _, h)| {
                         let left = limit.saturating_sub(start.elapsed()).as_millis() as u32;
                         (unsafe { WaitForSingleObject(*h, left) }) != WAIT_OBJECT_0
                     })
-                    .map(|(pid, _)| *pid)
+                    .map(|(pid, _, _)| *pid)
                     .collect()
             }
         }
 
         impl Drop for Watched {
             fn drop(&mut self) {
-                for (_, h) in self.0.drain(..) {
+                for (_, _, h) in self.0.drain(..) {
                     unsafe {
                         if WaitForSingleObject(h, 0) != WAIT_OBJECT_0 {
                             TerminateProcess(h, 1);
