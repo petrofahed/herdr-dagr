@@ -19,7 +19,7 @@
 use crate::contract::{Doc, TeamMember};
 use std::collections::HashMap;
 use std::ffi::OsString;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -244,6 +244,29 @@ fn folder_of(m: &TeamMember, agents: Option<&Agents>) -> Option<String> {
     })
 }
 
+/// Pane folders as listing entries without a state, for [`branch_folders`].
+fn folders_only(cwds: &HashMap<String, String>) -> Agents {
+    cwds.iter()
+        .map(|(pane, cwd)| (pane.clone(), Seen { status: "unknown".into(), cwd: Some(cwd.clone()) }))
+        .collect()
+}
+
+/// The live state while the unix socket link is connected: each team
+/// pane's state and folder from the link, with the branches the git
+/// thread read (`polled`).
+pub fn from_socket(team: &[TeamMember], hints: &crate::herdr::Hints, polled: Live) -> Live {
+    let agents = team
+        .iter()
+        .filter_map(|m| {
+            let pane = text(&m.pane);
+            let status = hints.pane_status.get(pane)?;
+            let cwd = hints.pane_cwd.get(pane).cloned();
+            Some((pane.to_string(), Seen { status: status.clone(), cwd }))
+        })
+        .collect();
+    Live { agents: Some(agents), branches: polled.branches, record_only: false }
+}
+
 // ── the view model ──────────────────────────────────────────────────
 
 pub const FLAG_RECORD_WORKING: &str = "⚠ record says working";
@@ -440,8 +463,9 @@ struct Inner {
 pub struct Shared {
     inner: Mutex<Inner>,
     generation: AtomicU64,
-    /// The unix socket link is connected: skip the CLI read.
-    paused: AtomicBool,
+    /// `Some` while the unix socket link is connected: skip the CLI read
+    /// and take each pane's folder (pane id → cwd) from the link instead.
+    socket: Mutex<Option<HashMap<String, String>>>,
     /// Read Herdr even without a team pane: `--alert-lead` watches working
     /// attempts' panes too.
     extra: AtomicBool,
@@ -473,14 +497,17 @@ impl Shared {
 
     /// Read Herdr once and publish its states with whatever branches are
     /// cached; never waits on git. One failed read keeps the last good
-    /// states; a second in a row leaves the team to the record.
+    /// states; a second in a row leaves the team to the record. While the
+    /// socket link is connected there is no read: the link's pane folders
+    /// still feed the branch lookup.
     pub(crate) fn read_herdr(&self, read: &mut dyn FnMut() -> Option<Agents>) {
         let Some((team, panes)) = self.inner.lock().ok().map(|i| (i.team.clone(), has_pane(&i.team)))
         else {
             return;
         };
         let panes = panes || self.extra.load(Ordering::SeqCst);
-        let paused = self.paused.load(Ordering::SeqCst);
+        let socket = self.socket.lock().ok().and_then(|s| s.clone());
+        let paused = socket.is_some();
         let fresh = if panes && !paused { read() } else { None };
         let Ok(mut inner) = self.inner.lock() else { return };
         let agents = if paused || !panes {
@@ -491,7 +518,10 @@ impl Shared {
             inner.good = fresh.clone();
             fresh
         };
-        inner.folders = branch_folders(&team, agents.as_ref());
+        inner.folders = match &socket {
+            Some(cwds) => branch_folders(&team, Some(&folders_only(cwds))),
+            None => branch_folders(&team, agents.as_ref()),
+        };
         inner.record_only = agents.is_none() && panes && !paused;
         inner.agents = agents;
         self.publish(&mut inner);
@@ -593,9 +623,12 @@ impl TeamLive {
         }
     }
 
-    /// Skip the CLI read while the unix socket link already has the states.
-    pub fn set_paused(&self, paused: bool) {
-        self.shared.paused.store(paused, Ordering::SeqCst);
+    /// `Some(pane folders)` while the unix socket link already has the
+    /// states: skip the CLI read and look up branches for those folders.
+    pub fn set_socket(&self, cwds: Option<HashMap<String, String>>) {
+        if let Ok(mut socket) = self.shared.socket.lock() {
+            *socket = cwds;
+        }
     }
 
     /// Keep reading Herdr for panes outside the team (alerts on working
@@ -637,18 +670,158 @@ impl Drop for TeamLive {
 
 // ── subprocesses ────────────────────────────────────────────────────
 
+/// A child started for one bounded call, together with every process it
+/// starts in turn. `git` on Windows is often Git for Windows' launcher,
+/// which runs the real git as its own child; killing only the launcher
+/// would leave that git running. [`Tree::kill`] ends them all.
+///
+/// On Windows the child starts suspended, joins a job object, and only
+/// then runs, so everything it starts is in the job too. If the job cannot
+/// be set up, the child runs without one and a kill reaches it alone.
+pub(crate) struct Tree {
+    pub(crate) child: Child,
+    #[cfg(windows)]
+    job: Option<job::Job>,
+}
+
+impl Tree {
+    #[cfg(not(windows))]
+    pub(crate) fn spawn(cmd: &mut Command) -> std::io::Result<Tree> {
+        Ok(Tree { child: cmd.spawn()? })
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn spawn(cmd: &mut Command) -> std::io::Result<Tree> {
+        let (child, job) = job::spawn(cmd)?;
+        Ok(Tree { child, job })
+    }
+
+    /// Kill the child and everything it started, then reap the child.
+    pub(crate) fn kill(&mut self) {
+        #[cfg(windows)]
+        if let Some(job) = &self.job {
+            job.terminate();
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[cfg(windows)]
+mod job {
+    use std::os::windows::io::AsRawHandle;
+    use std::os::windows::process::CommandExt;
+    use std::process::{Child, Command};
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Thread32First, Thread32Next, TH32CS_SNAPTHREAD, THREADENTRY32,
+    };
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation, SetInformationJobObject,
+        TerminateJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT,
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    };
+    use windows_sys::Win32::System::Threading::{OpenThread, ResumeThread, CREATE_SUSPENDED, THREAD_SUSPEND_RESUME};
+
+    /// A job object whose processes all die when its last handle closes
+    /// (so also if dagr itself dies mid-call).
+    pub(super) struct Job(HANDLE);
+
+    // The handle is owned by this value alone; the kernel object may be
+    // used from any thread.
+    unsafe impl Send for Job {}
+
+    impl Job {
+        fn new() -> Option<Job> {
+            let h = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+            if h.is_null() {
+                return None;
+            }
+            let job = Job(h);
+            job.limit(JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE).then_some(job)
+        }
+
+        fn limit(&self, flags: JOB_OBJECT_LIMIT) -> bool {
+            let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+            info.BasicLimitInformation.LimitFlags = flags;
+            let size = std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32;
+            let info = &info as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION as *const core::ffi::c_void;
+            unsafe { SetInformationJobObject(self.0, JobObjectExtendedLimitInformation, info, size) != 0 }
+        }
+
+        pub(super) fn terminate(&self) {
+            unsafe { TerminateJobObject(self.0, 1) };
+        }
+    }
+
+    impl Drop for Job {
+        fn drop(&mut self) {
+            // Only a timed-out call kills: a call that ended on its own
+            // leaves whatever it started on purpose alone.
+            self.limit(0);
+            unsafe { CloseHandle(self.0) };
+        }
+    }
+
+    /// Start `cmd` suspended, put it in a fresh job, then let it run. Any
+    /// step of the job failing leaves the child running without one.
+    pub(super) fn spawn(cmd: &mut Command) -> std::io::Result<(Child, Option<Job>)> {
+        let Some(job) = Job::new() else { return Ok((cmd.spawn()?, None)) };
+        // This replaces any creation flags: std cannot read them back, and
+        // no bounded call sets one.
+        cmd.creation_flags(CREATE_SUSPENDED);
+        let mut child = cmd.spawn()?;
+        let joined = unsafe { AssignProcessToJobObject(job.0, child.as_raw_handle() as HANDLE) } != 0;
+        // A failed try resumed nothing, so one retry is safe.
+        if !resume(child.id()) && !resume(child.id()) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(std::io::Error::other("cannot resume the child process"));
+        }
+        Ok((child, joined.then_some(job)))
+    }
+
+    /// Resume every thread of process `pid` (a suspended new process has
+    /// one). `false` when none could be resumed.
+    fn resume(pid: u32) -> bool {
+        let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
+        if snap == INVALID_HANDLE_VALUE {
+            return false;
+        }
+        let mut resumed = false;
+        let mut t = THREADENTRY32 { dwSize: std::mem::size_of::<THREADENTRY32>() as u32, ..Default::default() };
+        let mut more = unsafe { Thread32First(snap, &mut t) } != 0;
+        while more {
+            if t.th32OwnerProcessID == pid {
+                let h = unsafe { OpenThread(THREAD_SUSPEND_RESUME, 0, t.th32ThreadID) };
+                if !h.is_null() {
+                    resumed |= unsafe { ResumeThread(h) } != u32::MAX;
+                    unsafe { CloseHandle(h) };
+                }
+            }
+            more = unsafe { Thread32Next(snap, &mut t) } != 0;
+        }
+        unsafe { CloseHandle(snap) };
+        resumed
+    }
+}
+
 /// Run `cmd` with no stdin and no stderr, and return its stdout if it exits
-/// successfully within `timeout`; otherwise kill it and return `None`.
-/// Stdout is drained on a helper thread so a large listing cannot fill the
-/// pipe and stall the child; that thread is never joined, so a grandchild
-/// holding the pipe open cannot wedge the caller.
+/// successfully within `timeout`; otherwise kill it (and every process it
+/// started) and return `None`.
 pub fn run_bounded(mut cmd: Command, timeout: Duration) -> Option<Vec<u8>> {
-    let start = Instant::now();
     cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
-    let mut child = cmd.spawn().ok()?;
-    let Some(mut pipe) = child.stdout.take() else {
-        let _ = child.kill();
-        let _ = child.wait();
+    collect_bounded(Tree::spawn(&mut cmd).ok()?, timeout)
+}
+
+/// The rest of [`run_bounded`] once `tree` is running. Stdout is drained
+/// on a helper thread so a large listing cannot fill the pipe and stall
+/// the child; that thread is never joined, so a grandchild holding the
+/// pipe open cannot wedge the caller.
+pub(crate) fn collect_bounded(mut tree: Tree, timeout: Duration) -> Option<Vec<u8>> {
+    let start = Instant::now();
+    let Some(mut pipe) = tree.child.stdout.take() else {
+        tree.kill();
         return None;
     };
     let (tx, rx) = std::sync::mpsc::channel();
@@ -656,7 +829,7 @@ pub fn run_bounded(mut cmd: Command, timeout: Duration) -> Option<Vec<u8>> {
         let _ = tx.send(read_capped(&mut pipe, STDOUT_CAP).ok());
     });
     loop {
-        match child.try_wait() {
+        match tree.child.try_wait() {
             Ok(Some(status)) => {
                 if !status.success() {
                     return None;
@@ -667,8 +840,7 @@ pub fn run_bounded(mut cmd: Command, timeout: Duration) -> Option<Vec<u8>> {
             }
             Ok(None) if start.elapsed() < timeout => std::thread::sleep(Duration::from_millis(5)),
             _ => {
-                let _ = child.kill();
-                let _ = child.wait();
+                tree.kill();
                 return None;
             }
         }
@@ -1109,10 +1281,10 @@ pub(crate) mod tests {
         // fallback note, and the last good read survives the pause.
         let shared = Shared::with_team(team_of(team_doc()));
         shared.read_herdr(&mut || Some(agents(&[("w1:p1", "idle")])));
-        shared.paused.store(true, Ordering::SeqCst);
+        *shared.socket.lock().unwrap() = Some(HashMap::new());
         shared.read_herdr(&mut || panic!("paused, no read"));
         assert_eq!((shared.state().agents, shared.state().record_only), (None, false));
-        shared.paused.store(false, Ordering::SeqCst);
+        *shared.socket.lock().unwrap() = None;
         shared.read_herdr(&mut || None);
         assert_eq!(shared.state().agents, Some(agents(&[("w1:p1", "idle")])));
     }
@@ -1134,6 +1306,61 @@ pub(crate) mod tests {
             assert_eq!(branches["F:/cwd/w1:p1"].as_deref(), Some(expected), "at {now}s");
         }
         assert_eq!(calls, vec!["F:/cwd/w1:p1", "F:/cwd/w1:p1"]);
+    }
+
+    /// While the unix socket link is connected there is no CLI read, yet
+    /// the folder the link reports for a pane still gets its branch.
+    #[test]
+    fn socket_folders_reach_the_branch_lookup() {
+        let d = doc(team_doc());
+        let team = members(&d);
+        let shared = Shared::with_team(team.clone());
+        let cwds: HashMap<String, String> = [("w1:p1".to_string(), "/work/lead".to_string())].into();
+        *shared.socket.lock().unwrap() = Some(cwds.clone());
+        shared.read_herdr(&mut || panic!("the socket link has the states"));
+        let mut asked = Vec::new();
+        shared.read_branches(
+            &mut |f| {
+                asked.push(f.to_string());
+                Some("main".into())
+            },
+            Duration::ZERO,
+        );
+        assert_eq!(asked, vec!["/work/lead"], "only the Lead lacks a branch");
+        let hints = crate::herdr::Hints {
+            connected: true,
+            pane_status: [("w1:p1".to_string(), "working".to_string())].into(),
+            pane_cwd: cwds,
+        };
+        let live = from_socket(&team, &hints, shared.state());
+        assert_eq!(member(&view(&d, &live).unwrap(), "Lead").place.as_deref(), Some("/work/lead · main"));
+        // A pane the link reports no folder for has no place, as before.
+        let bare = crate::herdr::Hints { pane_cwd: HashMap::new(), ..hints };
+        let live = from_socket(&team, &bare, Live::default());
+        assert_eq!(member(&view(&d, &live).unwrap(), "Lead").place, None);
+    }
+
+    /// The whole unix path without a socket: a snapshot's pane folder goes
+    /// through the link's hints to git and back to the team line.
+    #[cfg(unix)]
+    #[test]
+    fn on_unix_the_socket_snapshot_folder_gets_a_branch() {
+        let (status, cwd) = crate::herdr::parse_snapshot(
+            r#"{"id":"dagr-snap","result":{"snapshot":{"panes":[
+                {"pane_id":"w1:p1","agent_status":"working","cwd":"/home/u/lead"},
+                {"pane_id":"w1:p2","agent_status":"idle","cwd":null}]}}}"#,
+        )
+        .expect("snapshot parses");
+        let hints = crate::herdr::Hints { connected: true, pane_status: status, pane_cwd: cwd };
+        let d = doc(team_doc());
+        let team = members(&d);
+        let shared = Shared::with_team(team.clone());
+        *shared.socket.lock().unwrap() = Some(hints.pane_cwd.clone());
+        shared.read_herdr(&mut || panic!("the socket link has the states"));
+        shared.read_branches(&mut |f| (f == "/home/u/lead").then(|| "claude/lead".to_string()), Duration::ZERO);
+        let v = view(&d, &from_socket(&team, &hints, shared.state())).unwrap();
+        assert_eq!(member(&v, "Lead").place.as_deref(), Some("/home/u/lead · claude/lead"));
+        assert_eq!(member(&v, "Lead").state, "working");
     }
 
     #[test]
@@ -1241,5 +1468,137 @@ pub(crate) mod tests {
         assert_eq!(run_bounded(cmd, HERDR_TIMEOUT), None);
         assert!(start.elapsed() < ms(1500), "returned after {:?}", start.elapsed());
         assert_eq!(run_bounded(Command::new("dagr-test-no-such-binary"), HERDR_TIMEOUT), None);
+    }
+
+    /// A launcher like Git for Windows' `cmd\git.exe`: `cmd` starts `ping`
+    /// as its own child and waits for it. A timed-out call must end both.
+    #[cfg(windows)]
+    #[test]
+    fn a_timed_out_launcher_leaves_no_process_behind() {
+        let mut cmd = Command::new("cmd");
+        cmd.args(["/C", "ping -n 30 127.0.0.1 >NUL"]);
+        cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+        let tree = Tree::spawn(&mut cmd).expect("cmd starts");
+        let kids = tree_watch::children_of(&tree.child, "ping.exe", ms(3000));
+        assert!(kids.has("ping.exe"), "the launcher started ping: {:?}", kids.pids());
+        let start = Instant::now();
+        assert_eq!(collect_bounded(tree, ms(300)), None, "the call timed out");
+        assert!(start.elapsed() < ms(2000), "returned after {:?}", start.elapsed());
+        assert_eq!(kids.survivors(ms(2000)), Vec::<u32>::new(), "no child of the launcher survives");
+    }
+
+    /// Watch processes a test started, through handles it holds so their
+    /// ids cannot be reused under it; any still alive on drop are ended.
+    #[cfg(windows)]
+    pub(crate) mod tree_watch {
+        use std::os::windows::io::AsRawHandle;
+        use std::time::{Duration, Instant};
+        use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0};
+        use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+            CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
+        };
+        use windows_sys::Win32::System::Threading::{
+            GetProcessTimes, OpenProcess, TerminateProcess, WaitForSingleObject, PROCESS_QUERY_LIMITED_INFORMATION,
+            PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
+        };
+
+        /// (pid, exe name, handle) per watched process.
+        pub(crate) struct Watched(Vec<(u32, String, HANDLE)>);
+
+        fn created(h: HANDLE) -> Option<u64> {
+            let (mut c, mut e, mut k, mut u) =
+                (FILETIME::default(), FILETIME::default(), FILETIME::default(), FILETIME::default());
+            let ok = unsafe { GetProcessTimes(h, &mut c, &mut e, &mut k, &mut u) } != 0;
+            ok.then(|| (u64::from(c.dwHighDateTime) << 32) | u64::from(c.dwLowDateTime))
+        }
+
+        /// The children of `parent` (a live process this test started),
+        /// opened by handle. Only processes created after `parent` count,
+        /// so a stale parent id from an older process never matches.
+        fn children_now(parent: &std::process::Child) -> Watched {
+            let mut out = Watched(Vec::new());
+            let Some(born) = created(parent.as_raw_handle() as HANDLE) else { return out };
+            let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+            if snap == INVALID_HANDLE_VALUE {
+                return out;
+            }
+            let mut e = PROCESSENTRY32W { dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
+            let mut more = unsafe { Process32FirstW(snap, &mut e) } != 0;
+            while more {
+                if e.th32ParentProcessID == parent.id() {
+                    let access = PROCESS_SYNCHRONIZE | PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION;
+                    let h = unsafe { OpenProcess(access, 0, e.th32ProcessID) };
+                    if !h.is_null() {
+                        if created(h).is_some_and(|t| t >= born) {
+                            let len = e.szExeFile.iter().position(|c| *c == 0).unwrap_or(e.szExeFile.len());
+                            let exe = String::from_utf16_lossy(&e.szExeFile[..len]);
+                            out.0.push((e.th32ProcessID, exe, h));
+                        } else {
+                            unsafe { CloseHandle(h) };
+                        }
+                    }
+                }
+                more = unsafe { Process32NextW(snap, &mut e) } != 0;
+            }
+            unsafe { CloseHandle(snap) };
+            out
+        }
+
+        /// The children of `parent`, waiting up to `limit` for one named
+        /// `exe` (not just any child, such as a console host).
+        pub(crate) fn children_of(parent: &std::process::Child, exe: &str, limit: Duration) -> Watched {
+            let start = Instant::now();
+            loop {
+                let kids = children_now(parent);
+                if kids.has(exe) || start.elapsed() >= limit {
+                    return kids;
+                }
+                kids.release();
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+
+        impl Watched {
+            /// Stop watching without ending anything (an early poll).
+            fn release(mut self) {
+                for (_, _, h) in self.0.drain(..) {
+                    unsafe { CloseHandle(h) };
+                }
+            }
+
+            pub(crate) fn has(&self, exe: &str) -> bool {
+                self.0.iter().any(|(_, name, _)| name.eq_ignore_ascii_case(exe))
+            }
+
+            pub(crate) fn pids(&self) -> Vec<u32> {
+                self.0.iter().map(|(pid, _, _)| *pid).collect()
+            }
+
+            /// The watched processes still running after up to `limit`.
+            pub(crate) fn survivors(&self, limit: Duration) -> Vec<u32> {
+                let start = Instant::now();
+                self.0
+                    .iter()
+                    .filter(|(_, _, h)| {
+                        let left = limit.saturating_sub(start.elapsed()).as_millis() as u32;
+                        (unsafe { WaitForSingleObject(*h, left) }) != WAIT_OBJECT_0
+                    })
+                    .map(|(pid, _, _)| *pid)
+                    .collect()
+            }
+        }
+
+        impl Drop for Watched {
+            fn drop(&mut self) {
+                for (_, _, h) in self.0.drain(..) {
+                    unsafe {
+                        if WaitForSingleObject(h, 0) != WAIT_OBJECT_0 {
+                            TerminateProcess(h, 1);
+                        }
+                        CloseHandle(h);
+                    }
+                }
+            }
+        }
     }
 }

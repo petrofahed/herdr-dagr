@@ -392,7 +392,8 @@ impl App {
     /// Tell the poller whether the socket link already has the states.
     fn sync_team_source(&self) {
         if let Some(live) = &self.team_live {
-            live.set_paused(self.socket_live(self.hints().as_ref()));
+            let hints = self.hints().filter(|h| self.socket_live(Some(h)));
+            live.set_socket(hints.map(|h| h.pane_cwd));
         }
     }
 
@@ -405,17 +406,7 @@ impl App {
     fn team_state(&self, hints: Option<&herdr::Hints>) -> team::Live {
         let polled = self.team_live.as_ref().map(team::TeamLive::state).unwrap_or_default();
         match hints {
-            Some(h) if self.socket_live(Some(h)) => {
-                let agents = team::members(&self.loaded.doc)
-                    .iter()
-                    .filter_map(|m| {
-                        let pane = m.pane.as_deref()?.trim();
-                        let status = h.pane_status.get(pane)?;
-                        Some((pane.to_string(), team::Seen { status: status.clone(), cwd: None }))
-                    })
-                    .collect();
-                team::Live { agents: Some(agents), branches: polled.branches, record_only: false }
-            }
+            Some(h) if self.socket_live(Some(h)) => team::from_socket(&team::members(&self.loaded.doc), h, polled),
             _ => polled,
         }
     }
