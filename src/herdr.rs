@@ -249,6 +249,8 @@ fn session(
         serde_json::json!({"type": "pane.closed"}),
         serde_json::json!({"type": "pane.exited"}),
         serde_json::json!({"type": "pane.agent_detected"}),
+        // a pane's new folder (cwd) arrives only as pane_updated
+        serde_json::json!({"type": "pane.updated"}),
     ];
     for p in &panes {
         subs.push(serde_json::json!({"type": "pane.agent_status_changed", "pane_id": p}));
@@ -680,8 +682,8 @@ mod bounded_tests {
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::piped());
         let tree = crate::team::Tree::spawn(&mut slow).expect("cmd starts");
-        let kids = tree_watch::children_of(&tree.child, std::time::Duration::from_secs(3));
-        assert!(!kids.pids().is_empty(), "the wrapper started its child");
+        let kids = tree_watch::children_of(&tree.child, "ping.exe", std::time::Duration::from_secs(3));
+        assert!(kids.has("ping.exe"), "the wrapper started ping: {:?}", kids.pids());
         let r = wait_prompt(tree, std::time::Duration::from_millis(300));
         assert!(r.unwrap_err().contains("timed out"));
         assert_eq!(kids.survivors(std::time::Duration::from_secs(2)), Vec::<u32>::new());
