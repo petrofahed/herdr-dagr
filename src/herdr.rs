@@ -429,16 +429,14 @@ fn apply_event(state: &Arc<Mutex<Hints>>, event: &str, data: Option<&serde_json:
         }
         "pane_created" | "pane_updated" | "pane.created" | "pane.updated" => {
             let st = evt_status(data).unwrap_or_else(|| "unknown".into());
-            // A full PaneInfo carries the pane's folder; null means Herdr
-            // no longer knows it.
-            match data.and_then(|d| d.pointer("/pane/cwd")) {
-                Some(serde_json::Value::String(dir)) if !dir.trim().is_empty() => {
-                    h.pane_cwd.insert(pane.clone(), dir.clone());
-                }
-                Some(_) => {
-                    h.pane_cwd.remove(&pane);
-                }
-                None => {}
+            // A full PaneInfo carries the pane's folder. Herdr leaves `cwd`
+            // out when it does not know it, so a PaneInfo without a usable
+            // `cwd` drops the old folder. No PaneInfo: nothing to learn.
+            if let Some(info) = data.and_then(|d| d.get("pane")).filter(|p| p.is_object()) {
+                match info.get("cwd").and_then(|c| c.as_str()).filter(|d| !d.trim().is_empty()) {
+                    Some(dir) => h.pane_cwd.insert(pane.clone(), dir.to_string()),
+                    None => h.pane_cwd.remove(&pane),
+                };
             }
             h.pane_status.insert(pane, st);
         }
@@ -835,10 +833,11 @@ mod tests {
         // A status event carries no folder: the folder stays.
         apply(&st, r#"{"data":{"pane_id":"wF:pA","agent_status":"idle"},"event":"pane.agent_status_changed"}"#);
         assert_eq!(cwd("wF:pA").as_deref(), Some("/home/u/moved"));
-        // null means Herdr no longer knows the folder; closing drops it.
+        // Herdr leaves cwd out when it no longer knows the folder; closing
+        // drops it too.
         apply(
             &st,
-            r#"{"data":{"pane":{"pane_id":"wF:pA","agent_status":"idle","cwd":null},"type":"pane_updated"},"event":"pane_updated"}"#,
+            r#"{"data":{"pane":{"pane_id":"wF:pA","agent_status":"idle"},"type":"pane_updated"},"event":"pane_updated"}"#,
         );
         assert_eq!(cwd("wF:pA"), None);
         apply(&st, r#"{"data":{"pane_id":"wF:pN","type":"pane_closed"},"event":"pane_closed"}"#);
