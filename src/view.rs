@@ -142,6 +142,7 @@ fn snapshot(args: &ViewArgs) -> ExitCode {
         stale_min: None, // snapshots are for capture; staleness is a live concern
         watching: false,
         herdr: None, // hints are a live concern too
+        herdr_link: None,
         prompt: None,
         messages: &loaded.message_summaries,
     };
@@ -1769,17 +1770,33 @@ fn screen_frame(
     screen_frame_mode(frame, visible, width, scroll, false, 0)
 }
 
+/// The footer's Herdr indicator from the socket link (`None` outside
+/// Herdr) and the CLI poll's state (`None` without a poller). The poll
+/// counts only while it reads Herdr: with states (`agents`), or failing
+/// (`record_only`); a poller that reads git alone says nothing.
+fn link_indicator(socket: Option<bool>, polled: Option<&team::Live>) -> Option<bool> {
+    let poll = polled.and_then(|p| match (&p.agents, p.record_only) {
+        (Some(_), _) => Some(true),
+        (None, true) => Some(false),
+        (None, false) => None,
+    });
+    match (socket, poll) {
+        (None, None) => None,
+        (s, p) => Some(s == Some(true) || p == Some(true)),
+    }
+}
+
 /// Rows the summary band may take on a pane with `visible` rows: at most a
 /// third of the pane, and never rows the graph needs. Compact mode keeps
 /// the title, spacer, `MIN_GRAPH_ROWS` graph rows, the `inspector` rows
-/// (four, more in narrow panes) and the key footer. Focus mode keeps the title, spacer, the six-row
-/// causal lens, its five-row minimum detail, the rule and the key footer;
+/// (four, more in narrow panes) and the `footer` rows. Focus mode keeps the title, spacer, the six-row
+/// causal lens, its five-row minimum detail, the rule and the `footer` rows;
 /// when they do not fit, the band goes before the lens loses a row.
-fn band_budget(visible: usize, details_open: bool, inspector: usize) -> usize {
+fn band_budget(visible: usize, details_open: bool, inspector: usize, footer: usize) -> usize {
     let reserved = if details_open {
-        2 + 6 + 5 + 2
+        2 + 6 + 5 + 1 + footer
     } else {
-        2 + MIN_GRAPH_ROWS + inspector + 1
+        2 + MIN_GRAPH_ROWS + inspector + footer
     };
     (visible / 3).min(visible.saturating_sub(reserved))
 }
@@ -1787,9 +1804,9 @@ fn band_budget(visible: usize, details_open: bool, inspector: usize) -> usize {
 /// Rows the cockpit's team section may take on a pane with `visible` rows
 /// once the band has `band` rows: at most a third of the pane, and never
 /// the title, spacer, `MIN_GRAPH_ROWS` graph rows, the `inspector` rows
-/// or the key footer.
-fn team_budget(visible: usize, band: usize, inspector: usize) -> usize {
-    (visible / 3).min(visible.saturating_sub(2 + band + MIN_GRAPH_ROWS + inspector + 1))
+/// or the `footer` rows.
+fn team_budget(visible: usize, band: usize, inspector: usize, footer: usize) -> usize {
+    (visible / 3).min(visible.saturating_sub(2 + band + MIN_GRAPH_ROWS + inspector + footer))
 }
 
 /// What the row budgets of a frame depend on.
@@ -1803,6 +1820,9 @@ struct Budgets<'a> {
     details_open: bool,
     /// No prompt, search or picker is open.
     normal: bool,
+    /// Rows of the key footer (`render::footer_lines`): it wraps when it
+    /// does not fit on one line.
+    footer_rows: usize,
 }
 
 /// Set the band's and the team's row budgets on `scene` for a terminal of
@@ -1816,14 +1836,14 @@ fn set_budgets(scene: &mut model::Scene, b: Budgets<'_>) {
     scene.band_rows = Some(if !b.band_on || !b.normal {
         0
     } else {
-        band_budget(pane_rows, b.details_open, inspector_rows)
+        band_budget(pane_rows, b.details_open, inspector_rows, b.footer_rows)
     });
     scene.team_rows = if b.w >= render::FOLD_WIDTH && !b.details_open {
         None
     } else if b.details_open || !b.normal {
         Some(0)
     } else {
-        Some(team_budget(pane_rows, render::band_height(scene, b.w), inspector_rows))
+        Some(team_budget(pane_rows, render::band_height(scene, b.w), inspector_rows, b.footer_rows))
     };
 }
 
@@ -2026,6 +2046,21 @@ fn draw(app: &mut App, stdout: &mut std::io::Stdout) -> Result<(), String> {
                 team.alerts = alert_status.clone();
             }
         }
+        // Herdr is live when the socket link or the CLI poll reads it (the
+        // socket worker runs on unix only)
+        let polled = app.team_live.as_ref().map(team::TeamLive::state);
+        let herdr_link = link_indicator(hints.as_ref().map(|h| h.connected), polled.as_ref());
+        let flash = app.flash.as_ref().map(|(m, _)| m.clone());
+        let footer_rows = render::footer_lines(
+            &render::Footer {
+                focus: app.details_open,
+                watching: true,
+                flash: flash.as_deref(),
+                herdr: herdr_link,
+            },
+            w,
+        )
+        .len();
         set_budgets(
             &mut scene,
             Budgets {
@@ -2036,6 +2071,7 @@ fn draw(app: &mut App, stdout: &mut std::io::Stdout) -> Result<(), String> {
                 band_on: !app.band_hidden,
                 details_open: app.details_open,
                 normal: matches!(app.mode, Mode::Normal),
+                footer_rows,
             },
         );
         render::compose_with_inspector(
@@ -2044,10 +2080,11 @@ fn draw(app: &mut App, stdout: &mut std::io::Stdout) -> Result<(), String> {
                 scene: &scene,
                 selected: app.selected.as_deref(),
                 banner,
-                flash: app.flash.as_ref().map(|(m, _)| m.clone()),
+                flash,
                 stale_min: stale,
                 watching: true,
                 herdr: hints.as_ref(),
+                herdr_link,
                 prompt: app.prompt_line(),
                 messages: &app.loaded.message_summaries,
             },
@@ -2390,6 +2427,7 @@ mod tests {
                 stale_min: None,
                 watching: false,
                 herdr: None,
+                herdr_link: None,
                 prompt,
                 messages: &[],
             },
@@ -2420,6 +2458,7 @@ mod tests {
                 stale_min: None,
                 watching: false,
                 herdr: None,
+                herdr_link: None,
                 prompt: None,
                 messages: &[],
             },
@@ -2445,9 +2484,11 @@ mod tests {
             let visible = h - 1;
             let mut scene = model::build(&doc, Some("A1·a1"), None, None, &model::ViewOpts::default());
             scene.team = crate::team::view(&doc, &live);
+            let footer = render::Footer { focus: false, watching: true, flash: None, herdr: None };
+            let footer_rows = render::footer_lines(&footer, w).len();
             set_budgets(
                 &mut scene,
-                Budgets { banner: Some(banner), stale: None, h, w, band_on: true, details_open: false, normal: true },
+                Budgets { banner: Some(banner), stale: None, h, w, band_on: true, details_open: false, normal: true, footer_rows },
             );
             let frame = render::compose_with_inspector(
                 &render::FrameInput {
@@ -2459,6 +2500,7 @@ mod tests {
                     stale_min: None,
                     watching: true,
                     herdr: None,
+                    herdr_link: None,
                     prompt: None,
                     messages: &[],
                 },
@@ -2473,11 +2515,12 @@ mod tests {
             for line in &plain {
                 assert!(unicode_width::UnicodeWidthStr::width(line.as_str()) <= w, "{at}: {line:?}\n{dump}");
             }
-            // the inspector and the key footer are the last rows
+            // the inspector and the key footer (wrapped when narrow) are the last rows
             let inspector = render::compact_inspector_rows(w);
-            assert!(plain[visible - 1].contains("d details"), "{at}\n{dump}");
-            assert!(plain[visible - 1 - inspector].starts_with('╭'), "{at}\n{dump}");
-            assert!(plain[visible - 2].starts_with('╰'), "{at}\n{dump}");
+            let keys = plain[visible - footer_rows..].join(" ");
+            assert!(keys.contains("d details") && keys.contains("⟳ watching"), "{at}\n{dump}");
+            assert!(plain[visible - footer_rows - inspector].starts_with('╭'), "{at}\n{dump}");
+            assert!(plain[visible - footer_rows - 1].starts_with('╰'), "{at}\n{dump}");
             // band and team keep within a third of the pane each
             let band = render::band_height(&scene, w);
             let team = frame.team_end - frame.graph_end;
@@ -2651,6 +2694,108 @@ mod tests {
     }
 
     #[test]
+    fn the_herdr_indicator_is_on_when_the_socket_or_the_cli_poll_reads_herdr() {
+        let states = crate::team::Live {
+            agents: Some(crate::team::tests::agents(&[("w1:p1", "working")])),
+            ..crate::team::Live::default()
+        };
+        let failing = crate::team::Live { record_only: true, ..crate::team::Live::default() };
+        let quiet = crate::team::Live::default();
+        // the live Windows run: a pane's socket path, no socket link (the
+        // worker runs on unix only), states from `--herdr-session`'s poll
+        assert_eq!(link_indicator(Some(false), Some(&states)), Some(true));
+        assert_eq!(link_indicator(None, Some(&states)), Some(true), "--herdr-session outside a pane");
+        assert_eq!(link_indicator(Some(true), Some(&quiet)), Some(true), "the socket link, poll paused");
+        assert_eq!(link_indicator(Some(true), None), Some(true));
+        assert_eq!(link_indicator(Some(false), Some(&failing)), Some(false));
+        // outside Herdr with no --herdr-session, a team with panes polls
+        // `herdr agent list`; after two failed reads (`record_only`) the
+        // footer says "⟂ herdr off" where it used to show nothing
+        assert_eq!(link_indicator(None, Some(&failing)), Some(false));
+        assert_eq!(link_indicator(Some(false), None), Some(false));
+        assert_eq!(link_indicator(Some(false), Some(&quiet)), Some(false));
+        // no Herdr read either way: no indicator, as before
+        assert_eq!(link_indicator(None, None), None);
+        assert_eq!(link_indicator(None, Some(&quiet)), None, "a poller reading git alone");
+    }
+
+    #[test]
+    fn a_wrapped_footer_takes_its_real_rows_from_the_graph() {
+        let doc = tall_doc(None);
+        let flash = "copied T20 to the clipboard";
+        for w in [37usize, 55, 87] {
+            let footer = render::Footer { focus: false, watching: true, flash: Some(flash), herdr: Some(true) };
+            let keys = render::footer_lines(&footer, w);
+            let scene = model::build(&doc, Some("T20"), None, None, &model::ViewOpts::default());
+            let frame = render::compose_with_inspector(
+                &render::FrameInput {
+                    doc: &doc,
+                    scene: &scene,
+                    selected: Some("T20"),
+                    banner: None,
+                    flash: Some(flash.into()),
+                    stale_min: None,
+                    watching: true,
+                    herdr: None,
+                    herdr_link: Some(true),
+                    prompt: None,
+                    messages: &[],
+                },
+                w,
+                render::InspectorMode::Compact,
+            );
+            let visible = 24;
+            let screen = screen_frame_mode(&frame, visible, w, 0, false, 0);
+            let at = format!("w={w}\n{}", screen.lines.iter().map(|l| select::plain(l)).collect::<Vec<_>>().join("\n"));
+            assert_eq!(screen.lines.len(), visible, "{at}");
+            assert_eq!(&screen.lines[visible - keys.len()..], &keys[..], "{at}");
+            let inspector = render::compact_inspector_rows(w);
+            assert_eq!(screen.graph_rows, visible - keys.len() - inspector, "{at}");
+            assert_eq!(screen.body_rows, screen.graph_rows, "{at}");
+            // ctrl-d/u move by graph rows on screen, not counting the footer
+            assert_eq!(rows_per_page(&frame, screen.body_rows), screen.body_rows, "{at}");
+            if w < 60 {
+                assert!(keys.len() >= 2, "{at}");
+            }
+            // focus mode: the detail rows are what the rule and footer leave
+            let keys = render::footer_lines(&render::Footer { focus: true, ..footer }, w);
+            let frame = render::compose_with_inspector(
+                &render::FrameInput {
+                    doc: &doc,
+                    scene: &scene,
+                    selected: Some("T20"),
+                    banner: None,
+                    flash: Some(flash.into()),
+                    stale_min: None,
+                    watching: true,
+                    herdr: None,
+                    herdr_link: Some(true),
+                    prompt: None,
+                    messages: &[],
+                },
+                w,
+                render::InspectorMode::Focus,
+            );
+            let screen = screen_frame_mode(&frame, visible, w, 0, true, 0);
+            assert_eq!(screen.lines.len(), visible, "{at}");
+            assert_eq!(&screen.lines[visible - keys.len()..], &keys[..], "{at}");
+            let detail = visible - 1 - keys.len() - screen.graph_rows;
+            assert!(screen.detail_page_rows <= detail, "{at}");
+        }
+    }
+
+    #[test]
+    fn the_band_and_team_budgets_leave_the_footer_its_rows() {
+        assert_eq!(band_budget(12, false, 4, 1), 2);
+        assert_eq!(band_budget(12, false, 4, 3), 0, "a three-line footer leaves no band");
+        assert_eq!(band_budget(30, false, 4, 3), 10);
+        assert_eq!(band_budget(20, true, 4, 1), 5);
+        assert_eq!(band_budget(20, true, 4, 3), 3);
+        assert_eq!(team_budget(13, 0, 4, 1), 3);
+        assert_eq!(team_budget(13, 0, 4, 3), 1);
+    }
+
+    #[test]
     fn constrained_height_preserves_context_actions_and_names_omitted_detail() {
         let doc = tall_doc(Some("criterion ".repeat(120)));
         let logical = composed(&doc, "T20", 40, None);
@@ -2670,7 +2815,9 @@ mod tests {
         assert!(plain.iter().any(|line| line.contains("more detail rows")), "clipping is explicit");
         assert!(plain.iter().any(|line| line.contains("[m] message orchestrator")), "action survives");
         assert!(plain.iter().any(|line| line.ends_with('┘')), "card remains framed");
-        assert!(plain.last().is_some_and(|line| line.contains("? help")));
+        // 40 columns wrap the key legend; its last line ends the screen
+        assert!(plain.last().is_some_and(|line| line.contains("? · q")), "{}", plain.join("\n"));
+        assert!(plain[plain.len() - 2].contains("d details"), "{}", plain.join("\n"));
     }
 
     #[test]
@@ -2735,6 +2882,7 @@ mod tests {
                 stale_min: None,
                 watching: false,
                 herdr: None,
+                herdr_link: None,
                 prompt: None,
                 messages: &[],
             },
@@ -2755,18 +2903,18 @@ mod tests {
 
     #[test]
     fn short_panes_drop_the_band_before_the_graph() {
-        assert_eq!(band_budget(10, false, 4), 0, "title + 3 graph rows + inspector + footer");
-        assert_eq!(band_budget(12, false, 4), 2);
-        assert_eq!(band_budget(30, false, 4), 10, "a third of the pane");
-        assert_eq!(band_budget(15, true, 4), 0, "focus keeps its lens first");
-        assert_eq!(band_budget(20, true, 4), 5);
+        assert_eq!(band_budget(10, false, 4, 1), 0, "title + 3 graph rows + inspector + footer");
+        assert_eq!(band_budget(12, false, 4, 1), 2);
+        assert_eq!(band_budget(30, false, 4, 1), 10, "a third of the pane");
+        assert_eq!(band_budget(15, true, 4, 1), 0, "focus keeps its lens first");
+        assert_eq!(band_budget(20, true, 4, 1), 5);
 
         let doc = banded_doc();
         let full = banded_frame(&doc, "T00", usize::MAX, render::InspectorMode::Compact);
         assert_eq!(band_len(&full), 6, "two purpose lines + four phases");
 
         for visible in 6..=40 {
-            let budget = band_budget(visible, false, 4);
+            let budget = band_budget(visible, false, 4, 1);
             let frame = banded_frame(&doc, "T00", budget, render::InspectorMode::Compact);
             let band = band_len(&frame);
             assert!(band <= visible / 3, "visible={visible}: band {band} over a third");
@@ -2783,13 +2931,13 @@ mod tests {
                 assert_eq!(band, 0, "visible={visible}: no room, no band");
             }
         }
-        let twelve = banded_frame(&doc, "T00", band_budget(12, false, 4), render::InspectorMode::Compact);
+        let twelve = banded_frame(&doc, "T00", band_budget(12, false, 4, 1), render::InspectorMode::Compact);
         let plain = twelve.lines.iter().map(|l| select::plain(l)).collect::<Vec<_>>();
         assert_eq!(plain[1].trim_end(), " Why the run exists.");
         assert!(plain[2].starts_with(" phases 1 CURRENT · 2 WAITING"), "{:?}", plain[2]);
 
         for visible in 15..=40 {
-            let budget = band_budget(visible, true, 4);
+            let budget = band_budget(visible, true, 4, 1);
             let frame = banded_frame(&doc, "T15", budget, render::InspectorMode::Focus);
             let screen = screen_frame_mode(&frame, visible, 72, 0, true, 0);
             assert_eq!(
@@ -2803,7 +2951,7 @@ mod tests {
     fn the_band_stays_pinned_while_the_graph_scrolls() {
         let doc = banded_doc();
         let visible = 24;
-        let budget = band_budget(visible, false, 4);
+        let budget = band_budget(visible, false, 4, 1);
         for selected in ["T00", "T25", "T39"] {
             let frame = banded_frame(&doc, selected, budget, render::InspectorMode::Compact);
             let header = frame.header_end;
@@ -2842,7 +2990,7 @@ mod tests {
 
         // A pane too short to keep MIN_GRAPH_ROWS under the header lets the
         // header scroll with the graph, as before.
-        let short = banded_frame(&doc, "T39", band_budget(9, false, 4), render::InspectorMode::Compact);
+        let short = banded_frame(&doc, "T39", band_budget(9, false, 4, 1), render::InspectorMode::Compact);
         let screen = screen_frame_mode(&short, 9, 72, 0, false, 0);
         assert_eq!(screen.body_rows, screen.graph_rows, "nothing pinned");
         let plain = screen.lines.iter().map(|l| select::plain(l)).collect::<Vec<_>>();
@@ -2873,13 +3021,15 @@ mod tests {
 
     fn team_screen(doc: &Doc, visible: usize, w: usize) -> (render::Frame, ScreenFrame) {
         let mut scene = model::build(doc, Some("T00"), None, None, &model::ViewOpts::default());
-        scene.band_rows = Some(band_budget(visible, false, render::compact_inspector_rows(w)));
+        let footer = render::Footer { focus: false, watching: false, flash: None, herdr: None };
+        let footer_rows = render::footer_lines(&footer, w).len();
+        scene.band_rows = Some(band_budget(visible, false, render::compact_inspector_rows(w), footer_rows));
         let live = crate::team::Live {
             agents: Some(crate::team::tests::agents(&[("w1:p1", "working"), ("w1:p2", "working")])),
             ..crate::team::Live::default()
         };
         scene.team = crate::team::view(doc, &live);
-        scene.team_rows = Some(team_budget(visible, render::band_height(&scene, w), render::compact_inspector_rows(w)));
+        scene.team_rows = Some(team_budget(visible, render::band_height(&scene, w), render::compact_inspector_rows(w), footer_rows));
         let frame = render::compose_with_inspector(
             &render::FrameInput {
                 doc,
@@ -2890,6 +3040,7 @@ mod tests {
                 stale_min: None,
                 watching: false,
                 herdr: None,
+                herdr_link: None,
                 prompt: None,
                 messages: &[],
             },
@@ -2902,11 +3053,11 @@ mod tests {
 
     #[test]
     fn cockpit_docks_a_bounded_team_above_the_inspector() {
-        assert_eq!(team_budget(10, 0, 4), 0, "title, spacer, 3 graph rows, inspector, footer");
-        assert_eq!(team_budget(13, 0, 4), 3);
-        assert_eq!(team_budget(30, 0, 4), 10, "a third of the pane");
-        assert_eq!(team_budget(30, 4, 4), 10);
-        assert_eq!(team_budget(20, 6, 4), 4, "the band's rows come first");
+        assert_eq!(team_budget(10, 0, 4, 1), 0, "title, spacer, 3 graph rows, inspector, footer");
+        assert_eq!(team_budget(13, 0, 4, 1), 3);
+        assert_eq!(team_budget(30, 0, 4, 1), 10, "a third of the pane");
+        assert_eq!(team_budget(30, 4, 4, 1), 10);
+        assert_eq!(team_budget(20, 6, 4, 1), 4, "the band's rows come first");
 
         let doc = team_doc();
         for visible in 8..=40 {
@@ -2934,7 +3085,7 @@ mod tests {
             .iter()
             .map(|l| select::plain(l).trim_end().to_string())
             .collect::<Vec<_>>();
-        assert_eq!(team_budget(16, 0, 4), 5);
+        assert_eq!(team_budget(16, 0, 4, 1), 5);
         assert_eq!(
             section,
             vec![
