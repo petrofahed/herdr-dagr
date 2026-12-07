@@ -27,7 +27,7 @@ fn package_plugin_contract_and_binary_versions_are_0_4_4() {
 }
 
 #[test]
-fn release_workflow_has_exactly_five_checksum_assets() {
+fn release_workflow_has_exactly_three_checksum_assets() {
     let workflow = repo_file(".github/workflows/release.yml");
     let targets: BTreeSet<String> = workflow
         .lines()
@@ -39,8 +39,6 @@ fn release_workflow_has_exactly_five_checksum_assets() {
         })
         .collect();
     let expected: BTreeSet<String> = [
-        "aarch64-apple-darwin",
-        "x86_64-apple-darwin",
         "aarch64-unknown-linux-musl",
         "x86_64-unknown-linux-musl",
         "x86_64-pc-windows-msvc",
@@ -59,8 +57,6 @@ fn release_workflow_has_exactly_five_checksum_assets() {
         })
         .collect();
     let expected_artifacts: BTreeSet<String> = [
-        "dagr-aarch64-apple-darwin.tar.gz",
-        "dagr-x86_64-apple-darwin.tar.gz",
         "dagr-aarch64-unknown-linux-musl.tar.gz",
         "dagr-x86_64-unknown-linux-musl.tar.gz",
         "dagr-x86_64-pc-windows-msvc.zip",
@@ -78,14 +74,13 @@ fn release_workflow_has_exactly_five_checksum_assets() {
 fn installers_are_exact_release_checksum_verified_atomic_and_fallback_capable() {
     let unix = repo_file("scripts/install.sh");
     let windows = repo_file("scripts/install.ps1");
-    for target in [
-        "aarch64-apple-darwin",
-        "x86_64-apple-darwin",
-        "aarch64-unknown-linux-musl",
-        "x86_64-unknown-linux-musl",
-    ] {
+    for target in ["aarch64-unknown-linux-musl", "x86_64-unknown-linux-musl"] {
         assert!(unix.contains(target), "Unix installer omitted {target}");
     }
+    // Releases ship no macOS binary for now: macOS must fall back to a source
+    // build, never download a missing asset.
+    assert!(!unix.contains("Darwin"), "Unix installer maps a macOS target");
+    assert!(!unix.contains("apple-darwin"), "Unix installer names a macOS asset");
     assert!(windows.contains("x86_64-pc-windows-msvc"));
     for installer in [&unix, &windows] {
         assert!(installer.contains("COMMIT"));

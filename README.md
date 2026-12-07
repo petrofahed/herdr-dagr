@@ -383,10 +383,11 @@ herdr plugin action invoke open-dagr --plugin herdr-dagr
 npx skills add petrofahed/herdr-dagr --skill dagr-producer -g   # teach your agent to feed it
 ```
 
-Released revisions download a matching binary for macOS (Apple or Intel),
-Linux (x86-64 or ARM64), or Windows x86-64. The installer checks the release's
-recorded commit as well as its checksum, so a normal released install needs no
-Rust or Cargo. An unreleased or locally changed ref builds from source instead
+Released revisions download a matching binary for Linux (x86-64 or ARM64) or
+Windows x86-64. The installer checks the release's recorded commit as well as
+its checksum, so a normal released install there needs no Rust or Cargo. On
+macOS the installer builds from source with Cargo (macOS binaries are paused
+until needed). An unreleased or locally changed ref builds from source instead
 of silently downloading older code.
 
 Windows support follows Herdr's current preview boundary. Use the
@@ -463,6 +464,8 @@ Cargo is required only when building from source.
   [`scripts/snapshot-svg.py`](scripts/snapshot-svg.py).
 
 ## Status
+
+**Unreleased.** Releases no longer include macOS binaries; on macOS the installer builds from source with Cargo.
 
 **v0.4.4** (this fork). Test-only: the alert lease tests no longer fail now and then on Linux, where a child process started by another test briefly kept the lease file locked. The program is the same as v0.4.3.
 
