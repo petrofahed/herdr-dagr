@@ -684,14 +684,36 @@ pub(crate) struct Tree {
     job: Option<job::Job>,
 }
 
+/// Tests only: a forked child shares the parent's open files, flock'd
+/// lease files too, until it execs. On the tests' fake clock that window
+/// looks like seconds and costs a lease holder its renewals, so lease steps
+/// hold a read guard while their file is open and spawns a write guard.
+#[cfg(test)]
+static SPAWN_FENCE: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
+#[cfg(test)]
+pub(crate) fn fence_read() -> std::sync::RwLockReadGuard<'static, ()> {
+    SPAWN_FENCE.read().unwrap_or_else(|e| e.into_inner())
+}
+
+#[cfg(test)]
+pub(crate) fn fence_write() -> std::sync::RwLockWriteGuard<'static, ()> {
+    SPAWN_FENCE.write().unwrap_or_else(|e| e.into_inner())
+}
+
 impl Tree {
     #[cfg(not(windows))]
     pub(crate) fn spawn(cmd: &mut Command) -> std::io::Result<Tree> {
+        // `spawn` returns once the child has exec'd, closing what it inherited.
+        #[cfg(test)]
+        let _fence = fence_write();
         Ok(Tree { child: cmd.spawn()? })
     }
 
     #[cfg(windows)]
     pub(crate) fn spawn(cmd: &mut Command) -> std::io::Result<Tree> {
+        #[cfg(test)]
+        let _fence = fence_write();
         let (child, job) = job::spawn(cmd)?;
         Ok(Tree { child, job })
     }

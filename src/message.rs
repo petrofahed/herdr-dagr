@@ -863,6 +863,9 @@ impl AlertLease {
     }
 
     fn step(&mut self, now: SystemTime) -> Result<Option<Lease>, String> {
+        // Declared before `file`, so it is dropped after it.
+        #[cfg(test)]
+        let _fence = crate::team::fence_read();
         let mut file = open_lease(&self.path, true).map_err(|e| e.to_string())?;
         match file.try_lock() {
             Ok(()) => {}
@@ -920,6 +923,8 @@ impl AlertLease {
         }
         self.state = Lease::Unknown;
         self.renewed = None;
+        #[cfg(test)]
+        let _fence = crate::team::fence_read();
         let Ok(mut file) = open_lease(&self.path, false) else { return };
         let mut locked = false;
         for _ in 0..20 {
