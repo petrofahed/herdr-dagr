@@ -28,6 +28,19 @@ pub const RETRY_BACKOFF: Duration = Duration::from_secs(30);
 /// From the third failed delivery on, an undelivered alert retries this often.
 pub const RETRY_CAP: Duration = Duration::from_secs(300);
 pub const NO_ORCHESTRATOR: &str = "alerts: no orchestrator";
+/// The heading while this view does not know it holds the alert lease.
+pub const LEASE_WAITING: &str = "alerts: waiting for the lease";
+/// How far one view's Herdr read can trail another's: the live poll period
+/// (0.4 s), a read's time limit (0.35 s) and one view tick (0.3 s), about
+/// 1.05 s, doubled. A clear seen no later than this after an entry's onset
+/// may be a stale read of the state before it, so it does not make that
+/// entry stale.
+pub const READ_LAG: Duration = Duration::from_secs(2);
+
+/// Whether a clear seen at `cleared` ends the episode that began at `onset`.
+fn clear_ends(cleared: Option<&SystemTime>, onset: SystemTime) -> bool {
+    cleared.is_some_and(|c| *c > onset + READ_LAG)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Settings {
@@ -444,22 +457,24 @@ impl Alerts {
     /// One lease step. A view on standby observes like the holder (its
     /// conditions, onsets and clears) but journals and sends nothing. On
     /// taking the lease over it reads the journal as it is now, like a
-    /// restart, except that an open entry no newer than a clear it saw is
-    /// stale: its return is a new alert.
+    /// restart, except that an open entry older than a clear it saw (by
+    /// more than [`READ_LAG`]) is stale: it is journaled as cleared, and its
+    /// return is a new alert. A delivery in flight stays tracked.
     fn lease_step(&mut self, now: SystemTime) -> bool {
         let was = *self.lease.state() == Lease::Held;
         let held = *self.lease.poll(now) == Lease::Held;
         if held != was {
-            self.inflight = None;
             self.hold_until = None;
             self.last_error = None;
             self.inherited = HashMap::new();
             if held {
-                let cleared = &self.cleared_at;
-                let open: HashMap<String, Open> = open_alerts(&self.path, self.run_id.as_deref())
-                    .into_iter()
-                    .filter(|(base, o)| cleared.get(base).map_or(true, |c| o.since > *c))
-                    .collect();
+                let (stale, open): (Vec<(String, Open)>, Vec<(String, Open)>) =
+                    open_alerts(&self.path, self.run_id.as_deref())
+                        .into_iter()
+                        .partition(|(base, o)| clear_ends(self.cleared_at.get(base), o.since));
+                for (base, o) in &stale {
+                    self.journal_clear(base, o.since);
+                }
                 // A condition watched on standby takes the journal's episode.
                 for (base, o) in open {
                     match self.tracks.get_mut(&base) {
@@ -673,7 +688,7 @@ impl Alerts {
         // them, unless this view saw the condition clear after that onset.
         let open = open_alerts(&self.path, self.run_id.as_deref());
         due.retain(|base| {
-            let fresh = |o: &Open| self.cleared_at.get(base).map_or(true, |c| o.since > *c);
+            let fresh = |o: &Open| !clear_ends(self.cleared_at.get(base), o.since);
             match (open.get(base).filter(|o| o.delivered && fresh(o)), self.tracks.get_mut(base)) {
                 (Some(o), Some(t)) => {
                     t.delivered = true;
@@ -772,7 +787,8 @@ impl Alerts {
                 return format!("alerts held by another view{pid}");
             }
             Lease::Failed(e) => return format!("alerts: lease failed ({})", clean(e)),
-            Lease::Unknown | Lease::Held => {}
+            Lease::Unknown => return LEASE_WAITING.into(),
+            Lease::Held => {}
         }
         let mut parts = vec!["alerts on".to_string(), format!("{} sent", self.sent)];
         if !self.live {
@@ -1669,11 +1685,130 @@ mod tests {
             .open(message::lease_path(&path, Some("r")))
             .unwrap();
         stuck.try_lock().unwrap();
-        assert_eq!(*lease.poll(at(5)), Lease::Held, "a short wait keeps the role");
-        assert_ne!(*lease.poll(at(8)), Lease::Held, "7 s without a renewal: stop sending");
+        assert_eq!(*lease.poll(at(3)), Lease::Held, "a short wait keeps the role");
+        assert_ne!(*lease.poll(at(4)), Lease::Held, "4 s without a renewal: stop sending");
         drop(stuck);
-        assert_eq!(*lease.poll(at(9)), Lease::Held, "renewed once the file is free");
+        assert_eq!(*lease.poll(at(5)), Lease::Held, "renewed once the file is free");
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    fn every(range: std::ops::RangeInclusive<u64>, step: usize, s: &'static [(&'static str, &'static str)]) -> Vec<(u64, Option<&'static [(&'static str, &'static str)]>)> {
+        range.step_by(step).map(|secs| (secs, Some(s))).collect()
+    }
+
+    #[test]
+    fn a_takeover_journals_the_clear_of_an_entry_it_saw_end() {
+        let path = temp_run("lease-b2-release", &run_doc());
+        let d = doc(run_doc());
+        let mut a = engine(&path, quick());
+        let mut b = engine(&path, quick());
+        assert_eq!(drive(&mut a, &d, &[(0, Some(WRITER_DONE)), (60, Some(WRITER_DONE))]).len(), 1);
+        // Standby B sees the writer working again; A quits, B takes over.
+        assert!(drive(&mut b, &d, &[(61, Some(WORKERS_WORKING))]).is_empty());
+        drop(a);
+        assert!(drive(&mut b, &d, &every(62..=100, 2, WORKERS_WORKING)).is_empty());
+        assert!(b.holds_lease());
+        drop(b);
+        // A later view must not adopt A's old delivered entry.
+        let mut c = engine(&path, quick());
+        let sent = drive(&mut c, &d, &every(200..=400, 10, WRITER_DONE));
+        assert_eq!(sent.iter().map(|s| s.0).collect::<Vec<_>>(), [260], "{sent:?}");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn a_stale_takeover_journals_the_clear_of_an_entry_it_saw_end() {
+        let path = temp_run("lease-b2-stale", &run_doc());
+        let d = doc(run_doc());
+        let mut a = engine(&path, quick());
+        let mut b = engine(&path, quick());
+        assert_eq!(drive(&mut a, &d, &[(0, Some(WRITER_DONE)), (60, Some(WRITER_DONE))]).len(), 1);
+        // A hangs; B saw the writer working and takes over at 71.
+        assert!(drive(&mut b, &d, &every(61..=150, 1, WORKERS_WORKING)).is_empty());
+        assert!(b.holds_lease());
+        drop(b);
+        let mut c = engine(&path, quick());
+        let sent = drive(&mut c, &d, &every(300..=500, 10, WRITER_DONE));
+        assert_eq!(sent.iter().map(|s| s.0).collect::<Vec<_>>(), [360], "{sent:?}");
+        drop(a);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn a_stale_read_at_the_onset_is_no_clear_after_a_release() {
+        let path = temp_run("lease-b3-release", &run_doc());
+        let d = doc(run_doc());
+        let mut a = engine(&path, quick());
+        let mut b = engine(&path, quick());
+        assert!(drive(&mut a, &d, &[(0, Some(WRITER_DONE))]).is_empty());
+        // B's read trails A's: it still sees the writer working at 1.
+        assert!(drive(&mut b, &d, &[(1, Some(WORKERS_WORKING)), (2, Some(WRITER_DONE))]).is_empty());
+        assert_eq!(drive(&mut a, &d, &[(60, Some(WRITER_DONE))]).len(), 1);
+        assert!(drive(&mut b, &d, &[(61, Some(WRITER_DONE))]).is_empty());
+        drop(a);
+        let sent = drive(&mut b, &d, &every(70..=300, 2, WRITER_DONE));
+        assert!(b.holds_lease());
+        assert!(sent.is_empty(), "the same alert again: {sent:?}");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn a_stale_read_at_the_onset_is_no_clear_after_a_stale_takeover() {
+        let path = temp_run("lease-b3-stale", &run_doc());
+        let d = doc(run_doc());
+        let mut a = engine(&path, quick());
+        let mut b = engine(&path, quick());
+        assert_eq!(drive(&mut a, &d, &[(0, Some(WRITER_DONE)), (60, Some(WRITER_DONE))]).len(), 1);
+        assert!(drive(&mut b, &d, &[(1, Some(WRITER_DONE)), (61, Some(WRITER_DONE))]).is_empty());
+        // Both see the clear; A sees the return first, B a moment later.
+        assert!(drive(&mut a, &d, &[(62, Some(WORKERS_WORKING)), (64, Some(WRITER_DONE))]).is_empty());
+        assert!(drive(&mut b, &d, &[(62, Some(WORKERS_WORKING)), (64, Some(WORKERS_WORKING)), (65, Some(WRITER_DONE))]).is_empty());
+        let mut sent_a = Vec::new();
+        for secs in (66..=124).step_by(2) {
+            sent_a.extend(drive(&mut a, &d, &[(secs, Some(WRITER_DONE))]));
+            assert!(drive(&mut b, &d, &[(secs, Some(WRITER_DONE))]).is_empty());
+        }
+        assert_eq!(sent_a.iter().map(|s| s.0).collect::<Vec<_>>(), [124]);
+        // A hangs; B takes over and must not send the return again.
+        let sent = drive(&mut b, &d, &every(125..=400, 1, WRITER_DONE));
+        assert!(b.holds_lease());
+        assert!(sent.is_empty(), "the same return again: {sent:?}");
+        drop(a);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn a_view_that_regains_the_lease_mid_delivery_keeps_it_on_quit() {
+        let path = temp_run("lease-inflight", &run_doc());
+        let d = doc(run_doc());
+        let mut a = engine(&path, quick());
+        assert!(a.tick(&d, Some(&agents(WRITER_DONE)), at(0)).is_none());
+        let _in_flight = a.tick(&d, Some(&agents(WRITER_DONE)), at(60)).expect("due");
+        // Another view is stuck inside its lease step: A loses the role.
+        let stuck = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(message::lease_path(&path, Some("r")))
+            .unwrap();
+        stuck.try_lock().unwrap();
+        a.observe(&d, Some(&agents(WRITER_DONE)), at(64));
+        assert!(!a.holds_lease());
+        assert_eq!(a.status(), LEASE_WAITING, "it sends nothing, and says so");
+        drop(stuck);
+        a.observe(&d, Some(&agents(WRITER_DONE)), at(65));
+        assert!(a.holds_lease());
+        // A quits while its delivery still runs: the lease is not given up.
+        drop(a);
+        let mut b = engine(&path, quick());
+        b.observe(&d, Some(&agents(WRITER_DONE)), at(66));
+        assert!(!b.holds_lease());
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn the_read_lag_covers_the_live_reader_timings() {
+        let tick = Duration::from_millis(300);
+        assert!(READ_LAG >= team::LIVE_PERIOD + team::HERDR_TIMEOUT + tick);
     }
 
     #[test]
