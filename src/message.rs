@@ -1107,4 +1107,65 @@ mod tests {
         assert!(!journal_path(&run_path).exists());
         let _ = std::fs::remove_dir_all(run_path.parent().unwrap());
     }
+
+    /// A child forked while a lease step has the file open shares its lock
+    /// until it execs. On the fake clock that window spans many steps, so
+    /// children started through `Tree::spawn` must not cost the holder a
+    /// renewal (seen once on Linux CI as a lost lease).
+    #[cfg(unix)]
+    #[test]
+    fn children_spawned_meanwhile_never_cost_the_holder_its_lease() {
+        use std::os::unix::process::CommandExt;
+        use std::sync::atomic::{AtomicBool, AtomicUsize};
+        use std::sync::Arc;
+        let run = temp_run("lease-fork");
+        let stop = Arc::new(AtomicBool::new(false));
+        let spawned = Arc::new(AtomicUsize::new(0));
+        let spawner = {
+            let (stop, spawned) = (stop.clone(), spawned.clone());
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    let mut cmd = std::process::Command::new("sh");
+                    cmd.args(["-c", "true"]).stdin(std::process::Stdio::null());
+                    cmd.stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+                    // SAFETY: the hook only sleeps; it widens the fork-to-exec
+                    // window and makes std fork rather than posix_spawn.
+                    unsafe {
+                        cmd.pre_exec(|| {
+                            std::thread::sleep(Duration::from_millis(20));
+                            Ok(())
+                        });
+                    }
+                    let mut tree = crate::team::Tree::spawn(&mut cmd).expect("sh starts");
+                    let _ = tree.child.wait();
+                    spawned.fetch_add(1, Ordering::Relaxed);
+                }
+            })
+        };
+        let t0 = UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        let (mut a, mut b) = (AlertLease::new(&run, Some("r1")), AlertLease::new(&run, Some("r1")));
+        let start = std::time::Instant::now();
+        let first = spawned.load(Ordering::Relaxed);
+        let mut lost = None;
+        let mut secs = 0;
+        // At least 600 fake seconds, and at least 10 children started meanwhile.
+        while secs <= 600
+            || (spawned.load(Ordering::Relaxed) < first + 10 && start.elapsed() < Duration::from_secs(20))
+        {
+            let now = t0 + Duration::from_secs(secs);
+            let (sa, sb) = (a.poll(now).clone(), b.poll(now).clone());
+            if sa != Lease::Held || sb == Lease::Held {
+                lost = Some((secs, sa, sb));
+                break;
+            }
+            secs += 2;
+        }
+        let during = spawned.load(Ordering::Relaxed) - first;
+        stop.store(true, Ordering::Relaxed);
+        spawner.join().unwrap();
+        a.release();
+        let _ = std::fs::remove_dir_all(run.parent().unwrap());
+        assert_eq!(lost, None, "after {during} children");
+        assert!(during >= 10, "only {during} children started during the steps");
+    }
 }
