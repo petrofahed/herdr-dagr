@@ -465,7 +465,7 @@ Cargo is required only when building from source.
 
 ## Status
 
-**Unreleased.** Releases no longer include macOS binaries; on macOS the installer builds from source with Cargo.
+**v0.4.5** (this fork). Releases no longer include macOS binaries; on macOS the installer builds from source with Cargo. Without Cargo, it says that no prebuilt binary is published for the platform and points to https://rustup.rs.
 
 **v0.4.4** (this fork). Test-only: the alert lease tests no longer fail now and then on Linux, where a child process started by another test briefly kept the lease file locked. The program is the same as v0.4.3.
 
