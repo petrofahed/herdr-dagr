@@ -224,9 +224,11 @@ it (never the orchestrator: the member on `run.orchestrator.pane`, else a
 role with the word "lead"). When a member names no `branch`, dagr asks git
 for the branch of its worktree (or of the folder Herdr reports), on its own
 thread, every ten seconds at most. Each git call has a 0.8 s limit; a
-timed-out call ends git and every process it started (on Windows, where
-`git` is often a launcher, the real git too). On unix the folder comes over
-the socket link, from Herdr's session snapshot and pane events. At wide widths the team is a panel under
+timed-out call ends git. On Windows, where `git` is often a launcher, it
+also ends the real git and anything else git started, through a job object
+where Windows allows one (otherwise only the direct child). On unix the
+folder comes over the socket link: from Herdr's session snapshot, then from
+its pane-updated events when a pane moves. At wide widths the team is a panel under
 the attention queue; in the narrower cockpit it docks above the inspector,
 takes at most a third of the pane, and folds idle members first, then keeps
 one line per active member. It gives way to the detail view and an open
