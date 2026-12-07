@@ -204,6 +204,10 @@ pub struct Scene {
     /// Rows the team section may use in the cockpit layout. `None` is
     /// unbounded (snapshots, and the sidecar panel, which scrolls).
     pub team_rows: Option<usize>,
+    /// Lines from the top of the frame that the sidecar's right column may
+    /// reach before the queue's entries are capped. `None` is unbounded
+    /// (snapshots, and a pane that holds the whole column).
+    pub column_rows: Option<usize>,
     /// The live view's animation step. `None` (snapshots, and the `*` glyph
     /// override) draws the fixed marks.
     pub anim: Option<usize>,
@@ -1857,6 +1861,7 @@ pub fn build(
         detail: opts.detail,
         team: None,
         team_rows: None,
+        column_rows: None,
         anim: None,
     }
 }

@@ -245,9 +245,10 @@ to `events`.
 
 `model` is a free string rendered verbatim — dagr never rewrites it, so
 YOU pick the display form. Use a short `model·effort` chip: `fable·xhigh`,
-`sol5.6·max`, `luna5.6·max`, `terra5.6·max`. The pane gives the column 12
-cells (`terra5.6·max` fills it exactly); longer strings get truncated with
-an ellipsis, and narrow layouts drop the chip before they clip your title.
+`sol5.6·max`, `luna5.6·max`, `terra5.6·max`. The column takes at most a
+sixth of the tree's width (12 cells at 76 columns, which `terra5.6·max` fills
+exactly); a longer string wraps onto more lines, and a tree narrower than 76
+columns shows the model in the details instead.
 
 ### Settle an attempt (with proof)
 

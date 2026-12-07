@@ -1586,8 +1586,11 @@ fn focus_lens(doc: &Doc, scene: &Scene, key: &str, width: usize) -> (Vec<String>
 // ── attention queue panel ───────────────────────────────────────────
 
 /// The attention queue and, per line, the queue item it belongs to. A
-/// label too long for its row wraps under itself (three lines at most).
-fn queue_panel_lines(scene: &Scene, qw: usize) -> (Vec<String>, Vec<Option<usize>>) {
+/// label too long for its row wraps under itself, in full, and who has it
+/// moves under the label when it does not fit beside the first line.
+/// `capped`, for a pane that cannot hold that, keeps a label to three lines
+/// and cuts the name to the room beside the first.
+fn queue_panel_lines(scene: &Scene, qw: usize, capped: bool) -> (Vec<String>, Vec<Option<usize>>) {
     let mut lines = Vec::new();
     let mut owners = Vec::new();
     let mut head = paint(" attention", Style::bold(style::ACCENT))
@@ -1614,26 +1617,47 @@ fn queue_panel_lines(scene: &Scene, qw: usize) -> (Vec<String>, Vec<Option<usize
             _ => item.label.as_str(),
         };
         let room = qw.saturating_sub(x + 2 + 14);
-        let label_x = x + 1;
-        let rest = qw.saturating_sub(1 + label_x);
+        // under the label, or back at the mark when a long id leaves no room
+        let under = if qw.saturating_sub(x + 2) >= 4 { x + 1 } else { 4 };
+        let rest = qw.saturating_sub(1 + under);
+        let label = [Seg(short.to_string(), Style::fg(style::TEXT))];
         let mut more = Vec::new();
-        if short.width() <= room || room < 4 || rest < 4 {
-            l.put(label_x, &trunc(short, room), Style::fg(style::TEXT));
-        } else {
-            let wrapped = wrap_capped(&[Seg(short.to_string(), Style::fg(style::TEXT))], room, rest, 3);
-            if let Some(first) = wrapped.first() {
-                seg_put(&mut l, label_x, first, label_x + room);
+        // where the text of the first line stops
+        let mut end = x;
+        if short.width() <= room {
+            end = l.put(x + 1, short, Style::fg(style::TEXT));
+        } else if room >= 4 {
+            let max = if capped { 3 } else { 0 };
+            let mut wrapped = wrap_capped(&label, room, rest, max).into_iter();
+            if let Some(first) = wrapped.next() {
+                end = seg_put(&mut l, x + 1, &first, x + 1 + room);
             }
-            more.extend(wrapped.into_iter().skip(1));
+            more.extend(wrapped);
+        } else if capped {
+            end = l.put(x + 1, &trunc(short, room), Style::fg(style::TEXT));
+        } else {
+            more = wrap_segs(&label, rest, rest);
         }
         let right = format!("{} {}m", item.who, item.minutes);
         let rx = qw.saturating_sub(right.width() + 1);
-        l.put(rx, &right, Style::dim(style::MUTED));
+        if rx > end {
+            l.put(rx, &right, Style::dim(style::MUTED));
+        } else if !capped {
+            more.extend(wrap_segs(&[Seg(right, Style::dim(style::MUTED))], rest, rest));
+        } else {
+            // no line more than the label takes
+            let age = format!(" {}m", item.minutes);
+            let space = qw.saturating_sub(end + 2);
+            if space > age.width() + 1 {
+                let cut = trunc(&item.who, space - age.width()) + &age;
+                l.put(qw - 1 - cut.width(), &cut, Style::dim(style::MUTED));
+            }
+        }
         lines.push(l.render(None, true));
         owners.push(Some(i));
         for segs in &more {
             let mut c = Line::new(qw);
-            seg_put(&mut c, label_x, segs, qw.saturating_sub(1));
+            seg_put(&mut c, under, segs, qw.saturating_sub(1));
             lines.push(c.render(None, true));
             owners.push(Some(i));
         }
@@ -1861,6 +1885,9 @@ pub struct Frame {
     /// End of the cockpit's team section, which docks between the graph
     /// and the detail dock (`graph_end` when there is none).
     pub team_end: usize,
+    /// End of the sidecar's right column (queue and team); 0 where there is
+    /// none.
+    pub column_end: usize,
     /// Lines carrying an animated mark: while one is on screen, the view
     /// redraws at the animation's pace.
     pub animated: Vec<usize>,
@@ -2090,6 +2117,7 @@ pub fn compose_with_inspector(input: &FrameInput, w: usize, inspector: Inspector
 
     let sel = input.selected;
     let mut animated: Vec<usize> = Vec::new();
+    let mut column_end = 0;
     if inspector == InspectorMode::Focus {
         let base = out.len();
         let (lens, selected) = focus_lens(input.doc, scene, sel.unwrap_or(""), w);
@@ -2102,16 +2130,25 @@ pub fn compose_with_inspector(input: &FrameInput, w: usize, inspector: Inspector
         // docked across the full frame after the graph in both layouts.
         let right_w = sidecar_width(scene, w);
         let left_w = w - right_w - 2;
-        let (mut right, queue_owner) = queue_panel_lines(scene, right_w);
         // The team panel stacks under the queue and scrolls with it.
-        if let Some(team) = &scene.team {
-            let lines = team_section(team, right_w, scene.team_rows.unwrap_or(usize::MAX), scene.detail == Detail::Less);
-            if !lines.is_empty() {
-                right.push(String::new());
-                right.extend(lines);
+        let column = |capped: bool| {
+            let (mut right, owners) = queue_panel_lines(scene, right_w, capped);
+            if let Some(team) = &scene.team {
+                let rows = scene.team_rows.unwrap_or(usize::MAX);
+                let lines = team_section(team, right_w, rows, scene.detail == Detail::Less);
+                if !lines.is_empty() {
+                    right.push(String::new());
+                    right.extend(lines);
+                }
             }
-        }
+            (right, owners)
+        };
         let base = out.len();
+        let (mut right, mut queue_owner) = column(false);
+        if scene.column_rows.is_some_and(|rows| base + right.len() > rows) {
+            (right, queue_owner) = column(true);
+        }
+        column_end = base + right.len();
         let mut left: Vec<String> = Vec::new();
         let cols = trace_columns(&scene.rows, left_w);
         for (i, r) in scene.rows.iter().enumerate() {
@@ -2284,7 +2321,7 @@ pub fn compose_with_inspector(input: &FrameInput, w: usize, inspector: Inspector
         },
         w,
     ));
-    Frame { lines: out, sel_line, sel_end, row_starts, row_end, header_end, toolbar, graph_end, team_end, detail_end, animated, hits }
+    Frame { lines: out, sel_line, sel_end, row_starts, row_end, header_end, toolbar, graph_end, team_end, detail_end, column_end, animated, hits }
 }
 
 /// What the key footer shows besides the key legend.
@@ -3438,6 +3475,103 @@ pub(crate) mod tests {
         // one worker is named even in the short form
         let lone = TeamView { members: vec![member("A", true), member("C", false)], ..view };
         assert_eq!(plain_lines(&team_section(&lone, 60, 1, false)), [" team  ✻ A on A1 · 1 idle"]);
+    }
+
+    #[test]
+    fn the_attention_queue_wraps_in_full_and_nothing_draws_over_it() {
+        let short = "Open the beta to cooks and their families next week";
+        let long = [short; 5].join(" ");
+        // the id, the title and who unblocks it, short and long
+        for id in ["B1", "B1-plum-jam-for-the-whole-street"] {
+            for title in ["Pick plums", short, &long] {
+                for unblock in ["Ada", "owner decides whether guests may search too", &"quince ".repeat(20)] {
+                    let unblock = unblock.trim();
+                    let doc: Doc = serde_json::from_value(serde_json::json!({"dagr": 3, "run": {"id": "jam"},
+                        "tasks": [{"id": id, "title": title, "kind": "impl", "state": "blocked",
+                            "unblock": unblock, "deps": []}]}))
+                    .unwrap();
+                    for w in [FOLD_WIDTH, 150, 160, 200, 240] {
+                        let frame = team_frame(&doc, &Live::default(), w, InspectorMode::Compact, None);
+                        let right: Vec<String> = frame.lines[..frame.graph_end]
+                            .iter()
+                            .map(|l| crate::select::slice(&crate::select::plain(l), w - QUEUE_W, w))
+                            .collect();
+                        let queue = right.iter().position(|l| l.starts_with(" attention")).expect("queue");
+                        let text = flowing(&right[queue..]);
+                        let at = format!("w={w} id={id}: {:#?}", &right[queue..]);
+                        // every word whole and once: nothing lost, glued or cut
+                        let mut drawn: Vec<&str> = text.split_whitespace().collect();
+                        let expected = format!("attention 1 need eyes ■ {id} {title} → {unblock} 0m");
+                        let mut wanted: Vec<&str> = expected.split_whitespace().collect();
+                        // and the label and the name each read in order
+                        for part in [title, unblock] {
+                            let words: Vec<&str> = part.split_whitespace().collect();
+                            let read: Vec<&str> = drawn.iter().copied().filter(|t| words.contains(t)).collect();
+                            assert_eq!(read, words, "{at}");
+                        }
+                        drawn.sort_unstable();
+                        wanted.sort_unstable();
+                        assert_eq!(drawn, wanted, "{at}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// The queue's lines of a sidecar frame whose right column may reach
+    /// `rows` frame lines, and where that column ends.
+    fn queue_at(doc: &Doc, w: usize, rows: Option<usize>) -> (Vec<String>, usize) {
+        let mut scene = model::build(doc, None, None, None, &model::ViewOpts::default());
+        scene.column_rows = rows;
+        let input = FrameInput { doc, scene: &scene, selected: None, banner: None, flash: None, stale_min: None,
+            watching: false, herdr: None, herdr_link: None, prompt: None, messages: &[] };
+        let frame = compose_with_inspector(&input, w, InspectorMode::Compact);
+        let right: Vec<String> = frame.lines[..frame.column_end]
+            .iter()
+            .map(|l| crate::select::slice(&crate::select::plain(l), w - QUEUE_W, w).trim_end().to_string())
+            .collect();
+        let queue = right.iter().position(|l| l.starts_with(" attention")).expect("queue");
+        (right[queue..].to_vec(), frame.column_end)
+    }
+
+    #[test]
+    fn a_queue_too_tall_for_the_pane_caps_its_entries_and_still_draws_over_nothing() {
+        let title = "Open the beta to cooks and their families next week ".repeat(5);
+        let long = "owner decides whether guests may search too";
+        let run = |id: &str, title: &str, unblock: &str| -> Doc {
+            serde_json::from_value(serde_json::json!({"dagr": 3, "run": {"id": "jam"},
+                "tasks": [{"id": id, "title": title.trim(), "kind": "impl", "state": "blocked",
+                    "unblock": unblock, "deps": []}]}))
+            .unwrap()
+        };
+        for id in ["B1", "B1-plum-jam-for-the-whole-street"] {
+            for title in ["Pick plums", "Open the beta to cooks and their families next week", &title] {
+                for w in [FOLD_WIDTH, 160, 240] {
+                    let doc = run(id, title, long);
+                    let (full, end) = queue_at(&doc, w, None);
+                    // a column that fits is drawn in full
+                    assert_eq!(queue_at(&doc, w, Some(end)).0, full, "w={w}");
+                    let (capped, capped_end) = queue_at(&doc, w, Some(end - 1));
+                    let at = format!("w={w} id={id}: {capped:#?}");
+                    assert!(capped_end < end, "{at}");
+                    // three lines at most, and none added for a long name
+                    let (short, _) = queue_at(&run(id, title, "Ada"), w, Some(0));
+                    assert_eq!(capped.len(), short.len(), "{at}");
+                    assert!(capped.len() <= 1 + 3, "{at}");
+                    assert_eq!(capped[2..], short[2..], "{at}");
+                    // the label is whole beside the name: the name is cut
+                    // to the room that is left, never drawn over the label
+                    let label = short[1].split('→').next().unwrap().trim_end();
+                    let Some(rest) = capped[1].strip_prefix(label) else { panic!("{at}") };
+                    if !rest.is_empty() {
+                        assert!(rest.starts_with(' '), "{at}");
+                        let name = rest.trim().strip_suffix(" 0m").unwrap_or_else(|| panic!("{at}"));
+                        let whole = format!("→ {long}");
+                        assert!(name == whole || whole.starts_with(name.trim_end_matches('…')), "{at}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]

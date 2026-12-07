@@ -188,7 +188,7 @@ One responsive pane with a short selected-item dock below the graph:
 At either width, the dock names the selection on a titled rule (id, actor,
 times) and lists what its row lacks: why it waits or is blocked, progress, the
 note, proof, the model on a narrow pane, and what it comes after and unlocks.
-Text wraps and is never cut. In the live view the dock takes at most a quarter
+Its text wraps. In the live view the dock takes at most a quarter
 of the pane and says `↓ d shows the rest`; `d` shows everything about the
 selection:
 
@@ -253,12 +253,18 @@ it with `…`, so it reads in a narrow, tall pane (a 37-column Herdr side
 column, say). Lines break at spaces; only a word wider than the line is
 broken, never inside a wide character. Continuation lines start under their
 field: a phase's counts under its title, a task's title under the title. This
-covers the run title and figures, the banner, the purpose and phase
-descriptions, the team, task rows, attention-queue labels and the inspector.
+covers the run title and figures, the purpose and phase descriptions, the team,
+task titles and statuses and the inspector. Attention-queue entries wrap in full
+while the whole right column (queue and team) fits the pane, and in a
+`--snapshot`; when it would not fit, a label stops at three lines and a name
+that does not fit beside its first line is cut, both with `…`. Also still cut:
+an id too long for its row, parts of a very deep tree, a banner past five lines,
+and the small map at the top of the details view (`d`), which shortens its
+project path, ids and selected title to fit.
 
 **One row per piece.** A task row is the rail, mark, id and title, with its
 status and model in two columns on the right. Title, status and model each
-wrap inside their own column; nothing is cut. A status also says what the
+wrap inside their own column. A status also says what the
 state adds (`→ who unblocks it`, `12m silent`, `⚠ pane gone`). A working task
 names its finished inputs on a dim `after …` line under the title. Notes,
 criteria, estimates and evidence are in the details. Session names are not in

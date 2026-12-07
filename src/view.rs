@@ -1787,7 +1787,6 @@ struct ScreenFrame {
     /// header when it is pinned).
     graph_start: usize,
     /// Screen rows of the whole graph region, pinned header included.
-    #[cfg_attr(not(test), allow(dead_code))]
     graph_rows: usize,
     /// Screen rows that scroll: `graph_rows` less the pinned header. Page
     /// navigation moves by these.
@@ -2011,6 +2010,28 @@ fn team_budget(visible: usize, band: usize, inspector: usize, footer: usize) -> 
         .saturating_sub(1)
 }
 
+/// Compose the frame, and compose it again with the queue's entries capped
+/// where the sidecar's right column does not fit the graph rows that this
+/// frame leaves it.
+fn compose_fitted(
+    scene: &mut model::Scene,
+    visible: usize,
+    width: usize,
+    compose: impl Fn(&model::Scene) -> render::Frame,
+) -> render::Frame {
+    let frame = compose(scene);
+    if frame.column_end == 0 {
+        return frame;
+    }
+    // the dock and the footer decide the graph's rows; the queue does not
+    let rows = screen_frame_lifted(&frame, visible, width, 0, false, 0, 0).graph_rows;
+    if frame.column_end <= rows {
+        return frame;
+    }
+    scene.column_rows = Some(rows);
+    compose(scene)
+}
+
 /// Two releases on one line within this make a double-click.
 const DOUBLE_CLICK: Duration = Duration::from_millis(450);
 
@@ -2218,7 +2239,11 @@ fn screen_frame_lifted(
         let mut dock: Vec<ScreenLine> = (team_end..detail_end).take(detail_take).map(ScreenLine::Frame).collect();
         if detail_take < detail_end - team_end && detail_take > render::INSPECTOR_ROWS {
             let more = style::Style::dim(style::MUTED);
-            dock[detail_take - 1] = ScreenLine::Generated(style::paint("   ↓ d shows the rest", more));
+            // indented like the dock's text, less where that would reach the
+            // last cell
+            let hint = "↓ d shows the rest";
+            let indent = width.saturating_sub(1 + hint.chars().count()).min(3);
+            dock[detail_take - 1] = ScreenLine::Generated(style::paint(&format!("{:indent$}{hint}", ""), more));
         }
         (dock, 0, 0, 0)
     };
@@ -2309,6 +2334,7 @@ fn draw(app: &mut App, stdout: &mut std::io::Stdout) -> Result<(), String> {
             row_starts: Vec::new(),
             animated: Vec::new(),
             row_end: 0,
+            column_end: 0,
             hits: Vec::new(),
         }
     } else if let Mode::Picker(st) = &app.mode {
@@ -2325,6 +2351,7 @@ fn draw(app: &mut App, stdout: &mut std::io::Stdout) -> Result<(), String> {
             row_starts: Vec::new(),
             animated: Vec::new(),
             row_end: 0,
+            column_end: 0,
             hits: Vec::new(),
         }
     } else {
@@ -2388,27 +2415,29 @@ fn draw(app: &mut App, stdout: &mut std::io::Stdout) -> Result<(), String> {
                 footer_rows,
             },
         );
-        render::compose_with_inspector(
-            &render::FrameInput {
-                doc: &app.loaded.doc,
-                scene: &scene,
-                selected: app.selected.as_deref(),
-                banner,
-                flash,
-                stale_min: stale,
-                watching: true,
-                herdr: hints.as_ref(),
-                herdr_link,
-                prompt: app.prompt_line(),
-                messages: &app.loaded.message_summaries,
-            },
-            w,
-            if app.details_open {
-                render::InspectorMode::Focus
-            } else {
-                render::InspectorMode::Compact
-            },
-        )
+        compose_fitted(&mut scene, app.frame_height(h), w, |scene| {
+            render::compose_with_inspector(
+                &render::FrameInput {
+                    doc: &app.loaded.doc,
+                    scene,
+                    selected: app.selected.as_deref(),
+                    banner: banner.clone(),
+                    flash: flash.clone(),
+                    stale_min: stale,
+                    watching: true,
+                    herdr: hints.as_ref(),
+                    herdr_link,
+                    prompt: app.prompt_line(),
+                    messages: &app.loaded.message_summaries,
+                },
+                w,
+                if app.details_open {
+                    render::InspectorMode::Focus
+                } else {
+                    render::InspectorMode::Compact
+                },
+            )
+        })
     };
     let search = app.search_line();
     let visible = app.frame_height(h);
@@ -2933,23 +2962,25 @@ mod tests {
             &mut scene,
             Budgets { banner: None, stale: Some(1390), h, w, band_on: true, details_open: details, normal: true, footer_rows },
         );
-        let frame = render::compose_with_inspector(
-            &render::FrameInput {
-                doc,
-                scene: &scene,
-                selected: Some(selected),
-                banner: None,
-                flash: None,
-                stale_min: Some(1390),
-                watching: true,
-                herdr: None,
-                herdr_link: Some(false),
-                prompt: None,
-                messages: &[],
-            },
-            w,
-            if details { render::InspectorMode::Focus } else { render::InspectorMode::Compact },
-        );
+        let frame = compose_fitted(&mut scene, h - 1, w, |scene| {
+            render::compose_with_inspector(
+                &render::FrameInput {
+                    doc,
+                    scene,
+                    selected: Some(selected),
+                    banner: None,
+                    flash: None,
+                    stale_min: Some(1390),
+                    watching: true,
+                    herdr: None,
+                    herdr_link: Some(false),
+                    prompt: None,
+                    messages: &[],
+                },
+                w,
+                if details { render::InspectorMode::Focus } else { render::InspectorMode::Compact },
+            )
+        });
         let screen = screen_frame_lifted(&frame, h - 1, w, 0, details, 0, lift);
         (frame, screen)
     }
@@ -3104,6 +3135,54 @@ mod tests {
         let head = plain.iter().position(|l| l.starts_with("── W1")).expect("dock");
         assert!(plain[head + dock_cap(23) - 1].starts_with("   ↓ d shows the rest"), "{plain:#?}");
         assert!(screen.graph_rows >= 8, "{plain:#?}");
+    }
+
+    #[test]
+    fn the_more_below_line_fits_a_narrow_dock() {
+        let doc: Doc = serde_json::from_value(crate::render::tests::run_like_doc()).unwrap();
+        for w in [20, 21, 22, 40] {
+            let (_, screen) = live_screen(&doc, "W1·a1", w, 24, false, 0);
+            let plain: Vec<String> = screen.lines.iter().map(|l| select::plain(l).trim_end().to_string()).collect();
+            let line = plain.iter().find(|l| l.ends_with("d shows the rest")).unwrap_or_else(|| panic!("w={w}: {plain:#?}"));
+            // the terminal's last cell stays empty
+            assert!(line.chars().count() < w, "w={w}: {line:?}");
+            assert_eq!(line.trim_start(), "↓ d shows the rest", "w={w}");
+        }
+    }
+
+    #[test]
+    fn the_queue_wraps_in_full_only_where_the_right_column_fits_the_pane() {
+        let title = "Open the beta to cooks and their families next week and tell them how to send notes";
+        let run = |n: usize| -> Doc {
+            let tasks: Vec<serde_json::Value> = (1..=n)
+                .map(|i| serde_json::json!({"id": format!("B{i}"), "title": title, "kind": "impl",
+                    "state": "blocked", "unblock": "owner decides whether guests may search too", "deps": []}))
+                .collect();
+            serde_json::from_value(serde_json::json!({"dagr": 3, "run": {"id": "jam"}, "tasks": tasks,
+                "team": [{"role": "Lead"}, {"role": "Writer", "agent": "w"}]}))
+            .unwrap()
+        };
+        let column = |n: usize, h: usize| -> (usize, usize, Vec<String>) {
+            let (frame, screen) = live_screen(&run(n), "B1", 160, h, false, 0);
+            let right = screen.lines.iter().take(screen.graph_rows)
+                .map(|l| select::slice(&select::plain(l), 160 - 53, 160).trim_end().to_string())
+                .collect();
+            (frame.column_end, screen.graph_rows, right)
+        };
+        // few entries: in full, the long name on its own lines
+        let (end, rows, right) = column(3, 45);
+        assert!(end <= rows, "{right:#?}");
+        assert!(!right.iter().any(|l| l.contains('…')), "{right:#?}");
+        assert!(right.iter().any(|l| l.trim_start().starts_with("→ owner decides")), "{right:#?}");
+        // too many for the pane: capped, so every entry and the team stay on screen
+        let (end, rows, right) = column(8, 45);
+        assert!(end <= rows, "{end} > {rows}: {right:#?}");
+        assert_eq!(right.iter().filter(|l| l.contains("■ B")).count(), 8, "{right:#?}");
+        assert!(right.iter().any(|l| l.trim_start().starts_with("team")), "{right:#?}");
+        assert!(right.iter().any(|l| l.contains("… 0m")), "{right:#?}");
+        // a taller pane holds them in full again
+        let (_, _, right) = column(8, 80);
+        assert!(!right.iter().any(|l| l.contains('…')), "{right:#?}");
     }
 
     /// Compose what the app would draw and take its click regions.
