@@ -124,4 +124,25 @@ PATH="$safe_path" \
 test "$(sed -n '1p' "$macos_marker")" = 'source-fallback'
 grep -q 'no prebuilt exists for Darwin-arm64' "$work/macos.log"
 
-echo "Unix release install OK: exact no-Cargo, checksum refusal, unreleased/unsupported/macOS fallback"
+# Without Cargo, a platform with no prebuilt points to rustup, not to a release.
+nocargo_path="$work/nocargo-path"
+mkdir -p "$nocargo_path"
+for tool in "$safe_path"/*; do
+  [ "$(basename "$tool")" = cargo ] || cp -P "$tool" "$nocargo_path/"
+done
+test ! -e "$nocargo_path/cargo"
+if PATH="$nocargo_path" "$nocargo_path/bash" -c 'command -v cargo' >/dev/null 2>&1; then
+  echo "cargo is still reachable on the restricted PATH" >&2
+  exit 1
+fi
+nocargo_status=0
+PATH="$nocargo_path"   DAGR_RELEASE_BASE="file://$assets"   DAGR_INSTALL_BIN_DIR="$install_dir"   "$nocargo_path/bash" "$source_tree/scripts/install.sh" >"$work/nocargo.log" 2>"$work/nocargo.err" ||
+  nocargo_status=$?
+test "$nocargo_status" -eq 1
+grep -qF 'no prebuilt binary is published for Darwin-arm64; install Rust (https://rustup.rs) and install the plugin again' "$work/nocargo.err"
+if grep -q 'install the released revision' "$work/nocargo.err"; then
+  echo "no-prebuilt hint still suggests the released revision" >&2
+  exit 1
+fi
+
+echo "Unix release install OK: exact no-Cargo, checksum refusal, unreleased/unsupported/macOS fallback, no-prebuilt no-Cargo hint"
