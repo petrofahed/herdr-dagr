@@ -3277,35 +3277,46 @@ fn footer_one_line(f: &Footer<'_>, keys: &str, herdr: Option<(&str, Style)>, w: 
     Some(l.render(None, false))
 }
 
-/// The footer wrapped: legend entries never split, `⟳ watching` after
-/// them, the flash word-wrapped after that, and the Herdr indicator
-/// right-aligned on the last line (or a line of its own).
-fn footer_wrapped(f: &Footer<'_>, keys: &str, herdr: Option<(&str, Style)>, w: usize) -> Vec<String> {
-    let limit = w.saturating_sub(1);
-    let width = limit.saturating_sub(1).max(1);
+/// Lay `units` (separator, text) out greedily on lines of `width`
+/// columns; a unit is never split. The lines and the last one's width.
+fn pack_units(units: &[(&str, Seg)], width: usize) -> (Vec<Vec<Seg>>, usize) {
     let mut lines: Vec<Vec<Seg>> = Vec::new();
     let mut cur: Vec<Seg> = Vec::new();
     let mut cur_w = 0usize;
-    let unit = |lines: &mut Vec<Vec<Seg>>, cur: &mut Vec<Seg>, cur_w: &mut usize, sep: &str, seg: Seg| {
-        let sw = seg_width(std::slice::from_ref(&seg));
-        if !cur.is_empty() && *cur_w + sep.width() + sw > width {
-            lines.push(std::mem::take(cur));
-            *cur_w = 0;
+    for (sep, seg) in units {
+        let sw = seg_width(std::slice::from_ref(seg));
+        if !cur.is_empty() && cur_w + sep.width() + sw > width {
+            lines.push(std::mem::take(&mut cur));
+            cur_w = 0;
         }
         if !cur.is_empty() {
             cur.push(Seg(sep.to_string(), seg.1));
-            *cur_w += sep.width();
+            cur_w += sep.width();
         }
-        *cur_w += sw;
-        cur.push(seg);
-    };
+        cur_w += sw;
+        cur.push(seg.clone());
+    }
+    lines.push(cur);
+    (lines, cur_w)
+}
+
+/// The footer wrapped: legend entries never split and spread evenly over
+/// as few lines as hold them, `⟳ watching` after them, the flash
+/// word-wrapped after that, and the Herdr indicator right-aligned on the
+/// last line (or a line of its own).
+fn footer_wrapped(f: &Footer<'_>, keys: &str, herdr: Option<(&str, Style)>, w: usize) -> Vec<String> {
+    let limit = w.saturating_sub(1);
+    let width = limit.saturating_sub(1).max(1);
     let muted = Style::dim(style::MUTED);
-    for item in keys.split(" · ") {
-        unit(&mut lines, &mut cur, &mut cur_w, " · ", Seg(item.to_string(), muted));
-    }
+    let mut units: Vec<(&str, Seg)> = keys.split(" · ").map(|item| (" · ", Seg(item.to_string(), muted))).collect();
     if f.watching {
-        unit(&mut lines, &mut cur, &mut cur_w, "  ", Seg("⟳ watching".to_string(), Style::dim(style::WORKING)));
+        units.push(("  ", Seg("⟳ watching".to_string(), Style::dim(style::WORKING))));
     }
+    // the narrowest lines that still need no more of them than `width` does
+    let rows = pack_units(&units, width).0.len();
+    let even = (1..width).find(|&t| pack_units(&units, t).0.len() <= rows).unwrap_or(width);
+    let (mut lines, mut cur_w) = pack_units(&units, even);
+    let mut cur = lines.pop().unwrap_or_default();
     if let Some(flash) = f.flash {
         let seg = Seg(flash.to_string(), Style::bold(style::ACCENT));
         let first_word = style::terminal_safe(flash).split(' ').next().unwrap_or("").width();
