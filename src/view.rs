@@ -390,15 +390,6 @@ impl App {
         self.herdr_session.is_none() && hints.is_some_and(|h| h.connected)
     }
 
-    /// The footer's Herdr indicator: live while the socket link is
-    /// connected or the CLI poll (`--herdr-session`, or `$HERDR_*` on
-    /// Windows, where the socket link does not run) has a good read; off
-    /// when neither has; none when dagr reads Herdr neither way.
-    fn herdr_link(&self, hints: Option<&herdr::Hints>) -> Option<bool> {
-        let polled = self.team_live.as_ref().map(team::TeamLive::state);
-        link_indicator(hints.map(|h| h.connected), polled.as_ref())
-    }
-
     /// Tell the poller whether the socket link already has the states.
     fn sync_team_source(&self) {
         if let Some(live) = &self.team_live {
@@ -2064,7 +2055,10 @@ fn draw(app: &mut App, stdout: &mut std::io::Stdout) -> Result<(), String> {
                 team.alerts = alert_status.clone();
             }
         }
-        let herdr_link = app.herdr_link(hints.as_ref());
+        // Herdr is live when the socket link or the CLI poll reads it (the
+        // socket worker runs on unix only)
+        let polled = app.team_live.as_ref().map(team::TeamLive::state);
+        let herdr_link = link_indicator(hints.as_ref().map(|h| h.connected), polled.as_ref());
         let flash = app.flash.as_ref().map(|(m, _)| m.clone());
         let footer_rows = render::footer_lines(
             &render::Footer {
