@@ -532,9 +532,16 @@ fn piece_row(row: &Row, w: usize, selected: bool, cols: Columns) -> (Vec<String>
         let indent = cap_indent(title_x, head_x + 2, w);
         // it keeps left of the columns while they are still wrapping
         let rest = text_limit.max(indent + MIN_TITLE).min(limit).saturating_sub(indent).max(1);
-        let lines = std::iter::once(Vec::new())
-            .chain(wrap_capped(&title, rest, rest, MAX_FOCUS_BODY_ROWS))
-            .collect();
+        let wrapped = wrap_capped(&title, rest, rest, MAX_FOCUS_BODY_ROWS);
+        // `MIN_TITLE` can push `rest` past `text_limit`: where the title would
+        // then run into the status or model beside it, it starts under them
+        let covered = wrapped.iter().enumerate().any(|(i, t)| {
+            let status = status_lines.get(i + 1).and(status_x);
+            let model = model_lines.get(i + 1).map(|m| limit.saturating_sub(seg_width(m)));
+            [status, model].into_iter().flatten().any(|x| indent + seg_width(t) >= x)
+        });
+        let above = if covered { status_lines.len().max(model_lines.len()) } else { 1 };
+        let lines = std::iter::repeat_n(Vec::new(), above).chain(wrapped).collect();
         (indent, lines)
     };
 
@@ -4407,6 +4414,35 @@ pub(crate) mod tests {
                 }
                 assert!(row.model.is_empty() || !text.contains(&row.model), "w={w}: {lines:#?}");
                 assert!(lines.iter().all(|l| l.width() < w && !l.contains('…')), "w={w}: {lines:#?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_title_under_its_id_is_never_drawn_over_by_the_columns() {
+        let title = "Pick a basket of ripe plums";
+        let words: Vec<&str> = title.split(' ').collect();
+        // top level and ever deeper in groups: the title starts further right
+        for depth in 0..=40 {
+            let projects: Vec<_> = (0..depth)
+                .map(|i| serde_json::json!({"id": format!("G{i}"), "title": "Jam",
+                    "parent": (i > 0).then(|| format!("G{}", i - 1))}))
+                .collect();
+            let mut task = serde_json::json!({"id": "T1", "title": title, "state": "working", "deps": [],
+                "attempts": [{"id": "T1·a1", "n": 1, "state": "working", "actor": "w-b",
+                    "model": "sonnet5.5-long-context"}]});
+            if depth > 0 {
+                task["project"] = format!("G{}", depth - 1).into();
+            }
+            let doc: Doc = serde_json::from_value(serde_json::json!({"dagr": 3, "run": {"id": "jam"},
+                "projects": projects, "team": [{"role": "Writer B", "agent": "w-b"}], "tasks": [task]}))
+            .unwrap();
+            let scene = model::build(&doc, None, None, None, &model::ViewOpts::default());
+            for w in 20..=200 {
+                let lines = plain_lines(&drawn(&scene, "T1·a1", w, false));
+                let text = flowing(&lines).replace('·', " ");
+                let read: Vec<&str> = text.split_whitespace().filter(|t| words.contains(t)).collect();
+                assert_eq!(read, words, "depth={depth} w={w}: {lines:#?}");
             }
         }
     }
