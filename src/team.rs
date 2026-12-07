@@ -272,8 +272,7 @@ pub fn from_socket(team: &[TeamMember], hints: &crate::herdr::Hints, polled: Liv
 pub const FLAG_RECORD_WORKING: &str = "⚠ record says working";
 pub const FLAG_NOT_IN_RECORD: &str = "⚠ not in record";
 
-/// One member as drawn. Active members get three lines (head, goal,
-/// folder · branch); the others one.
+/// One member as drawn: active ones get a line each, the others share one.
 #[derive(Clone, Debug, PartialEq)]
 pub struct MemberView {
     pub role: String,
@@ -284,21 +283,12 @@ pub struct MemberView {
     /// Active: `doing`. Inactive: `doing`, else the task's description,
     /// else its title, else the task id.
     pub work: String,
+    /// The tasks the record has the member working on.
+    pub on: Vec<String>,
     pub flag: Option<&'static str>,
     pub goal: Option<String>,
     /// `folder · branch`, or whichever of the two is known.
     pub place: Option<String>,
-}
-
-impl MemberView {
-    /// Rows this member takes in its full form.
-    pub fn rows(&self) -> usize {
-        if self.active {
-            1 + usize::from(self.goal.is_some()) + usize::from(self.place.is_some())
-        } else {
-            1
-        }
-    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -309,6 +299,44 @@ pub struct TeamView {
     /// The `--alert-lead` status line (`alerts on · 2 sent · …`); `None`
     /// when alerts are off.
     pub alerts: Option<String>,
+}
+
+/// The tasks the record gives `member` right now: the ones whose running
+/// attempt (or, without one, owner) names it, working or under review, and
+/// blocked ones while the member is blocked. Else the member's own `task`
+/// if it is one of those.
+fn on_tasks(doc: &Doc, member: &TeamMember, blocked: bool) -> Vec<String> {
+    let names: Vec<String> = [&member.role, &member.agent]
+        .into_iter()
+        .map(|v| text(v).to_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let named = |who: Option<&str>| who.is_some_and(|w| names.contains(&w.trim().to_lowercase()));
+    let busy = |state: Option<&str>| match state {
+        Some("working" | "review") => true,
+        Some("blocked") => blocked,
+        _ => false,
+    };
+    let tasks = doc.tasks.as_deref().unwrap_or(&[]);
+    let mine: Vec<String> = tasks
+        .iter()
+        .filter(|t| busy(t.state.as_deref()))
+        .filter(|t| {
+            let latest = t.attempts.iter().max_by_key(|a| a.n.unwrap_or(0));
+            named(latest.map_or(t.owner.as_deref(), |a| a.actor.as_deref()))
+        })
+        .filter_map(|t| t.id.clone())
+        .collect();
+    if !mine.is_empty() {
+        return mine;
+    }
+    let own = text(&member.task);
+    tasks
+        .iter()
+        .find(|t| !own.is_empty() && t.id.as_deref() == Some(own) && busy(t.state.as_deref()))
+        .and_then(|t| t.id.clone())
+        .into_iter()
+        .collect()
 }
 
 fn live_state(status: &str) -> &'static str {
@@ -381,7 +409,9 @@ pub fn view(doc: &Doc, live: &Live) -> Option<TeamView> {
                 .unwrap_or_else(|| task_id.to_string());
             (work, None, None)
         };
+        let on = if active { on_tasks(doc, m, state == "blocked") } else { Vec::new() };
         out.push(MemberView {
+            on,
             role: text(&m.role).to_string(),
             agent: text(&m.agent).to_string(),
             state,
@@ -734,16 +764,23 @@ mod job {
     use std::os::windows::io::AsRawHandle;
     use std::os::windows::process::CommandExt;
     use std::process::{Child, Command};
-    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
-    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
-        CreateToolhelp32Snapshot, Thread32First, Thread32Next, TH32CS_SNAPTHREAD, THREADENTRY32,
-    };
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
     use windows_sys::Win32::System::JobObjects::{
         AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation, SetInformationJobObject,
         TerminateJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT,
         JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
     };
-    use windows_sys::Win32::System::Threading::{OpenThread, ResumeThread, CREATE_SUSPENDED, THREAD_SUSPEND_RESUME};
+    use windows_sys::Win32::System::Threading::CREATE_SUSPENDED;
+
+    // Resume every thread of one process. ntdll exports it without
+    // documenting it, so windows-sys has no binding. std keeps the new
+    // process's thread handle to itself before Rust 1.100, and finding the
+    // thread by id means walking every thread on the machine: about 50 ms of
+    // processor time for each call.
+    #[link(name = "ntdll")]
+    extern "system" {
+        fn NtResumeProcess(process: HANDLE) -> i32;
+    }
 
     /// A job object whose processes all die when its last handle closes
     /// (so also if dagr itself dies mid-call).
@@ -771,6 +808,18 @@ mod job {
             unsafe { SetInformationJobObject(self.0, JobObjectExtendedLimitInformation, info, size) != 0 }
         }
 
+        #[cfg(test)]
+        pub(super) fn holds(&self, child: &Child) -> bool {
+            self.holds_handle(child.as_raw_handle() as HANDLE)
+        }
+
+        #[cfg(test)]
+        pub(super) fn holds_handle(&self, process: HANDLE) -> bool {
+            let mut inside = 0;
+            let asked = unsafe { windows_sys::Win32::System::JobObjects::IsProcessInJob(process, self.0, &mut inside) };
+            asked != 0 && inside != 0
+        }
+
         pub(super) fn terminate(&self) {
             unsafe { TerminateJobObject(self.0, 1) };
         }
@@ -793,38 +842,15 @@ mod job {
         // no bounded call sets one.
         cmd.creation_flags(CREATE_SUSPENDED);
         let mut child = cmd.spawn()?;
-        let joined = unsafe { AssignProcessToJobObject(job.0, child.as_raw_handle() as HANDLE) } != 0;
-        // A failed try resumed nothing, so one retry is safe.
-        if !resume(child.id()) && !resume(child.id()) {
+        let process = child.as_raw_handle() as HANDLE;
+        let joined = unsafe { AssignProcessToJobObject(job.0, process) } != 0;
+        // a negative status: it is still suspended and cannot be let run
+        if unsafe { NtResumeProcess(process) } < 0 {
             let _ = child.kill();
             let _ = child.wait();
             return Err(std::io::Error::other("cannot resume the child process"));
         }
         Ok((child, joined.then_some(job)))
-    }
-
-    /// Resume every thread of process `pid` (a suspended new process has
-    /// one). `false` when none could be resumed.
-    fn resume(pid: u32) -> bool {
-        let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
-        if snap == INVALID_HANDLE_VALUE {
-            return false;
-        }
-        let mut resumed = false;
-        let mut t = THREADENTRY32 { dwSize: std::mem::size_of::<THREADENTRY32>() as u32, ..Default::default() };
-        let mut more = unsafe { Thread32First(snap, &mut t) } != 0;
-        while more {
-            if t.th32OwnerProcessID == pid {
-                let h = unsafe { OpenThread(THREAD_SUSPEND_RESUME, 0, t.th32ThreadID) };
-                if !h.is_null() {
-                    resumed |= unsafe { ResumeThread(h) } != u32::MAX;
-                    unsafe { CloseHandle(h) };
-                }
-            }
-            more = unsafe { Thread32Next(snap, &mut t) } != 0;
-        }
-        unsafe { CloseHandle(snap) };
-        resumed
     }
 }
 
@@ -1048,16 +1074,17 @@ pub(crate) mod tests {
                 state: "working",
                 active: true,
                 work: "Coordinating".into(),
+                on: Vec::new(),
                 flag: None,
                 goal: Some("Ship the change.".into()),
                 place: Some("F:/cwd/w1:p1 · main".into()),
             }
         );
         let w = member(&v, "Writer");
-        assert_eq!((w.state, w.active, w.rows()), ("working", true, 3));
+        assert_eq!((w.state, w.active, w.on.as_slice()), ("working", true, &["build".to_string()][..]));
         assert_eq!(w.place.as_deref(), Some("F:/work/writer · claude/writer"), "the record wins over Herdr");
         let verifier = member(&v, "Verifier");
-        assert_eq!((verifier.state, verifier.active, verifier.rows()), ("idle", false, 1));
+        assert_eq!((verifier.state, verifier.active, verifier.on.len()), ("idle", false, 0));
         assert_eq!(verifier.work, "Check the change end to end.", "the task's description");
         assert!(!v.record_only);
 
@@ -1509,6 +1536,24 @@ pub(crate) mod tests {
         assert_eq!(kids.survivors(ms(2000)), Vec::<u32>::new(), "no child of the launcher survives");
     }
 
+    /// The child runs only once it is in the job, so what it starts is in
+    /// the job too, and it does run.
+    #[cfg(windows)]
+    #[test]
+    fn a_child_and_what_it_starts_run_inside_the_job() {
+        let mut cmd = Command::new("cmd");
+        cmd.args(["/C", "ping -n 30 127.0.0.1 >NUL"]);
+        cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+        let mut tree = Tree::spawn(&mut cmd).expect("cmd starts");
+        let kids = tree_watch::children_of(&tree.child, "ping.exe", ms(3000));
+        assert!(kids.has("ping.exe"), "the launcher ran and started ping: {:?}", kids.pids());
+        let job = tree.job.as_ref().expect("a job");
+        assert!(job.holds(&tree.child), "the launcher is in the job");
+        assert_eq!(kids.outside(job), Vec::<u32>::new(), "so is everything it started");
+        tree.kill();
+        assert_eq!(kids.survivors(ms(2000)), Vec::<u32>::new());
+    }
+
     /// Watch processes a test started, through handles it holds so their
     /// ids cannot be reused under it; any still alive on drop are ended.
     #[cfg(windows)]
@@ -1594,6 +1639,11 @@ pub(crate) mod tests {
 
             pub(crate) fn pids(&self) -> Vec<u32> {
                 self.0.iter().map(|(pid, _, _)| *pid).collect()
+            }
+
+            /// The watched processes that are not in `job`.
+            pub(super) fn outside(&self, job: &super::super::job::Job) -> Vec<u32> {
+                self.0.iter().filter(|(_, _, h)| !job.holds_handle(*h)).map(|(pid, _, _)| *pid).collect()
             }
 
             /// The watched processes still running after up to `limit`.

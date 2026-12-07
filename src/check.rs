@@ -490,6 +490,37 @@ pub fn check(doc: &Doc) -> Report {
             }
         }
         let state = t.state.as_deref().unwrap_or("");
+        // what a finished task still needs, and the proof of what it has
+        match &t.delivery {
+            None | Some(serde_json::Value::Null) => {}
+            Some(serde_json::Value::Object(fields)) => {
+                let path = format!("{tp}.delivery");
+                for key in ["needs", "merged", "installed"] {
+                    match fields.get(key) {
+                        None | Some(serde_json::Value::Null) => {}
+                        Some(serde_json::Value::String(s)) if !s.trim().is_empty() => {}
+                        Some(_) => err!("E196", format!("{path}.{key}"), "task {tid}: delivery.{key} must be a nonblank string"),
+                    }
+                }
+                let d = t.delivery();
+                if let Some(needs) = d.needs.filter(|n| !DELIVERY_NEEDS.contains(n)) {
+                    err!("E196", format!("{path}.needs"), "task {tid}: unknown delivery.needs {:?} (want one of {})", needs, DELIVERY_NEEDS.join("|"));
+                }
+                if d.needs == Some("merge") && d.merged.is_some() {
+                    warn!("W211", &path, "task {tid} still needs a merge but names its merge proof");
+                }
+                if d.needs == Some("install") && d.merged.is_none() {
+                    warn!("W211", &path, "task {tid} waits for install without proof it is merged — shows plain done");
+                }
+                if d.needs == Some("install") && d.installed.is_some() {
+                    warn!("W211", &path, "task {tid} still needs an install but names its installed version");
+                }
+                if state != "done" && (d.merged.is_some() || d.installed.is_some()) {
+                    warn!("W211", &path, "task {tid} carries delivery proof but is {state:?}, not done");
+                }
+            }
+            Some(other) => err!("E196", format!("{tp}.delivery"), "task {tid}: delivery must be an object, not {}", json_kind(other)),
+        }
         if state.is_empty() {
             err!("E111", format!("{tp}.state"), "task {tid} missing state");
         } else if !TASK_STATES.contains(&state) {

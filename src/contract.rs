@@ -178,9 +178,49 @@ pub struct Task {
     /// One plain sentence saying what this assignment does ("In plain words").
     #[serde(default)]
     pub description: Option<serde_json::Value>,
+    /// What a finished task still needs, and the proof of what it has. Raw
+    /// JSON so a wrong shape is a finding; read it through [`Task::delivery`].
+    #[serde(default)]
+    pub delivery: Option<serde_json::Value>,
 }
 
+/// `tasks[].delivery`: separate from `state`. Every part is optional.
+#[derive(Default, Clone, Copy)]
+pub struct Delivery<'a> {
+    /// `approval`, `merge` or `install`.
+    pub needs: Option<&'a str>,
+    /// Proof that it reached main: a PR or a commit.
+    pub merged: Option<&'a str>,
+    /// Proof that it is installed: the version.
+    pub installed: Option<&'a str>,
+}
+
+pub const DELIVERY_NEEDS: &[&str] = &["approval", "merge", "install"];
+
 impl Task {
+    /// A wrong type or a blank string reads as absent; `check` reports it.
+    pub fn delivery(&self) -> Delivery<'_> {
+        let field = |key: &str| {
+            self.delivery
+                .as_ref()
+                .and_then(|d| d.get(key))
+                .and_then(serde_json::Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+        };
+        Delivery { needs: field("needs"), merged: field("merged"), installed: field("installed") }
+    }
+
+    /// Every task this one takes from: `deps`, then a gate's `inputs`.
+    pub fn links(&self) -> Vec<&str> {
+        let mut out: Vec<&str> = Vec::new();
+        for id in self.deps.iter().chain(self.inputs.iter().flatten()) {
+            if !out.contains(&id.as_str()) {
+                out.push(id);
+            }
+        }
+        out
+    }
+
     pub fn description_text(&self) -> Option<&str> {
         text_of(&self.description)
     }
@@ -230,6 +270,28 @@ pub struct Attempt {
     pub progress: Option<Progress>,
     pub liveness: Option<Liveness>,
     pub chain_key: Option<String>,
+    /// The assignment sent for this attempt, and what came back.
+    #[serde(default)]
+    pub assignment: Option<serde_json::Value>,
+    #[serde(default)]
+    pub receipts: Option<serde_json::Value>,
+}
+
+impl Attempt {
+    /// `None` without an assignment. `Some(true)` once a receipt accepts
+    /// exactly this one: its id, version, delivery and recipient session.
+    pub fn accepted(&self) -> Option<bool> {
+        let sent = self.assignment.as_ref()?.as_object()?;
+        let session = sent.get("recipient").and_then(|r| r.get("session_id"));
+        let receipts = self.receipts.as_ref().and_then(serde_json::Value::as_array);
+        Some(receipts.into_iter().flatten().any(|r| {
+            r.get("accepts").and_then(serde_json::Value::as_bool) == Some(true)
+                && r.get("assignment_id") == sent.get("id")
+                && r.get("version") == sent.get("version")
+                && r.get("delivery_id") == sent.get("delivery_id")
+                && r.get("recipient_session") == session
+        }))
+    }
 }
 
 #[derive(Deserialize)]

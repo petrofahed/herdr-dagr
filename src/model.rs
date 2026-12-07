@@ -26,37 +26,43 @@ pub struct Row {
     pub hot: bool,
     pub name: String,
     pub title: String,
+    /// The task's kind, empty for other rows.
+    pub kind: String,
     pub title_dim: bool,
-    /// Compact, derived fan-in state carried by gate rows. The renderer
-    /// chooses an expanded strip, counted strip, or total-only mark from
-    /// the available width; exact input ids remain in the selected unroll.
-    pub join: Option<GateJoin>,
+    /// Canceled work: the row's words are struck through. Its glyph, state
+    /// word and rail are not.
+    pub struck: bool,
     /// Inline annotations, placed after the title.
     pub chips: Vec<Seg>,
+    /// Lines of their own under a task: what it comes after, its note.
+    pub under: Vec<Seg>,
+    /// A group's description, drawn under its title.
+    pub explain: Option<String>,
     pub model: String,
+    /// The status word and its mark or target: what the status column shows.
     pub status: Vec<Seg>,
+    /// What a state says beyond that, drawn in the row's note.
+    pub status_note: Vec<Seg>,
+    /// A fold control standing over a working task: the live view blinks it.
+    pub holds_working: bool,
+    /// The mark the animation puts in front of the id on this frame.
+    pub moving: Option<(char, u8)>,
     pub agent: String,
     pub selectable: bool,
     pub lit: bool,
-    pub tag: Option<String>,
     pub state: String,
     /// A synthetic recursive-project heading rather than a task/attempt.
     pub project: bool,
-    /// A gate milestone: render as a scope boundary, not an ordinary leaf.
-    pub milestone: bool,
+    /// A later try, listed under its task.
+    pub retry: bool,
+    /// The first try's id when this row stands for the whole task.
+    pub alias: Option<String>,
     /// Row key of the parent row in the walk (`None` for roots) — ← jumps here.
     pub parent: Option<String>,
     /// The walk put child rows under this one (foldable / zoomable).
     pub has_kids: bool,
     /// Present when the subtree is folded shut under this row.
     pub fold: Option<FoldChip>,
-}
-
-#[derive(Clone)]
-pub struct GateJoin {
-    /// One effective task state per direct gate input, in the producer's
-    /// declared `inputs` / `deps` order.
-    pub states: Vec<String>,
 }
 
 /// The composition a folded aggregate carries — folding compresses history,
@@ -89,6 +95,41 @@ pub(crate) fn needs_current_stub(task: &Task) -> bool {
 }
 
 impl Row {
+    /// Mark the row canceled (or not), notes and criteria included.
+    /// The mark in front of the id: the glyph, or this frame of its movement.
+    pub fn mark(&self) -> (char, u8) {
+        self.moving.unwrap_or((self.glyph, self.glyph_color))
+    }
+
+    /// A folded or open group over working work, or a working task itself.
+    pub fn animates(&self) -> bool {
+        if self.project {
+            self.holds_working
+        } else {
+            !self.dotted && self.state == "working"
+        }
+    }
+
+    /// The row as animation step `step` draws it. A working task's mark
+    /// spins; a fold control keeps its arrow and alternates its colour.
+    pub fn at_step(&self, step: usize) -> Row {
+        let mut row = self.clone();
+        row.moving = Some(if self.project {
+            let blue = (step / BLINK_STEPS).is_multiple_of(2);
+            (self.glyph, if blue { style::WORKING } else { self.glyph_color })
+        } else {
+            (SPINNER[step % SPINNER.len()], style::WORKING)
+        });
+        row
+    }
+
+    fn set_struck(&mut self, on: bool) {
+        self.struck = on;
+        for Seg(_, style) in &mut self.chips {
+            style.strike = on;
+        }
+    }
+
     fn blank(key: &str, task_id: &str, state: &str) -> Self {
         Row {
             key: key.into(),
@@ -101,18 +142,24 @@ impl Row {
             hot: false,
             name: String::new(),
             title: String::new(),
+            kind: String::new(),
             title_dim: false,
-            join: None,
+            struck: false,
             chips: Vec::new(),
+            under: Vec::new(),
+            explain: None,
             model: String::new(),
             status: Vec::new(),
+            status_note: Vec::new(),
+            holds_working: false,
+            moving: None,
             agent: String::new(),
             selectable: false,
             lit: false,
-            tag: None,
             state: state.into(),
             project: false,
-            milestone: false,
+            retry: false,
+            alias: None,
             parent: None,
             has_kids: false,
             fold: None,
@@ -122,6 +169,7 @@ impl Row {
 
 pub struct QueueItem {
     pub task_id: String,
+    pub kind: String,
     pub state: String,
     pub label: String,
     pub minutes: i64,
@@ -132,22 +180,23 @@ pub struct Scene {
     pub rows: Vec<Row>,
     pub queue: Vec<QueueItem>,
     pub run_title: String,
-    pub run_meta: String,
+    /// The run id and its clock, one whole figure per entry.
+    pub run_meta: Vec<String>,
+    /// The flow counts (`wip 2`, `rework 0%`), one whole figure per entry.
+    pub run_counts: Vec<String>,
     /// The selection normalized to its owning task id — attempt keys and
     /// future-node keys resolve to the task, so panels that think in tasks
     /// (the attention queue) highlight correctly (gpt F18).
     pub selected_task: Option<String>,
     /// Present while the trace is re-rooted at one branch.
     pub zoom: Option<ZoomNote>,
-    /// `run.purpose` as at most two display lines, drawn under the title.
-    /// Empty unless the record opts in to the summary band.
+    /// `run.purpose` as one paragraph (at most one entry), drawn under the title.
     pub purpose: Vec<String>,
-    /// One entry per top-level project in record order, drawn as the
-    /// summary band. Empty unless the record opts in (see `phase_summary`).
-    pub phase_summary: Vec<PhaseSummary>,
-    /// Rows the summary band may use. `None` is unbounded (snapshots);
-    /// the interactive view sets it from the pane height after `build`.
+    /// Rows the purpose may use and stay pinned. `None` is unbounded
+    /// (snapshots); `Some(0)` hides it. The interactive view sets it from
+    /// the pane height after `build`.
     pub band_rows: Option<usize>,
+    pub detail: Detail,
     /// The run's team as drawn (see `team.rs`). `build` leaves it `None`;
     /// the view and snapshots fill it, so records without a team draw as
     /// before.
@@ -155,7 +204,20 @@ pub struct Scene {
     /// Rows the team section may use in the cockpit layout. `None` is
     /// unbounded (snapshots, and the sidecar panel, which scrolls).
     pub team_rows: Option<usize>,
+    /// Lines from the top of the frame that the sidecar's right column may
+    /// reach before the queue's entries are capped. `None` is unbounded
+    /// (snapshots, and a pane that holds the whole column).
+    pub column_rows: Option<usize>,
+    /// The live view's animation step. `None` (snapshots, and the `*` glyph
+    /// override) draws the fixed marks.
+    pub anim: Option<usize>,
 }
+
+/// Animation steps a fold control spends in each of its two colours.
+const BLINK_STEPS: usize = 3;
+
+/// The working task's mark, one terminal column each and text, not emoji.
+pub const SPINNER: [char; 8] = ['·', '✢', '✶', '✻', '✽', '✻', '✶', '✢'];
 
 /// Zoom state the renderer surfaces: which row the trace is re-rooted at,
 /// and how many attention items live OUTSIDE the zoom — a zoom narrows the
@@ -165,13 +227,30 @@ pub struct ZoomNote {
     pub outside: usize,
 }
 
+/// How much the view shows: `-` and `+` move between the levels.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Detail {
+    /// Phase titles and one entry per task.
+    Less,
+    #[default]
+    Normal,
+    /// Also every task's note and what it comes after.
+    More,
+}
+
 /// Interactive view state that shapes the scene: zoom re-roots the walk at
-/// one row, folds collapse subtrees into their top row. Snapshots and
-/// tests pass `&ViewOpts::default()`.
+/// one row, folds collapse subtrees into their top row. Tests pass
+/// `&ViewOpts::default()`, which folds nothing.
 #[derive(Default)]
 pub struct ViewOpts<'a> {
     pub zoom: Option<&'a str>,
     pub folded: Option<&'a std::collections::HashSet<String>>,
+    /// `Some` folds the phases that are not current (see [`default_folded`]),
+    /// except the ones named here, which the viewer opened.
+    pub opened: Option<&'a std::collections::HashSet<String>>,
+    pub detail: Detail,
+    /// `p`: leave the phase explanations out.
+    pub quiet: bool,
 }
 
 /// Minutes since epoch from an ISO-8601 timestamp. Real validation, not a
@@ -306,6 +385,9 @@ struct Ix<'a> {
     task_projects: Vec<Option<usize>>,
     /// attempt order per task, sorted by n
     order: Vec<Vec<usize>>,
+    /// Each task's place in dependency order.
+    rank: Vec<usize>,
+    team: Vec<crate::contract::TeamMember>,
     #[cfg(test)]
     scope_resolution_calls: usize,
     #[cfg(test)]
@@ -406,6 +488,8 @@ impl<'a> Ix<'a> {
             attempt_selectable,
             task_projects: vec![None; tasks.len()],
             order,
+            rank: Vec::new(),
+            team: doc.team_members(),
             #[cfg(test)]
             scope_resolution_calls: 0,
             #[cfg(test)]
@@ -419,6 +503,7 @@ impl<'a> Ix<'a> {
             ix.resolve_task_project(ti, &mut states, &mut memo, &mut calls, &mut evaluations);
         }
         ix.task_projects = memo.into_iter().map(|scope| scope.unwrap_or(None)).collect();
+        ix.rank = ix.dependency_rank();
         #[cfg(test)]
         {
             ix.scope_resolution_calls = calls;
@@ -519,10 +604,6 @@ impl<'a> Ix<'a> {
         self.task_projects.get(ti).copied().flatten()
     }
 
-    fn same_project(&self, a: usize, b: usize) -> bool {
-        self.task_project(a) == self.task_project(b)
-    }
-
     fn project_is_within(&self, child: Option<usize>, ancestor: usize) -> bool {
         let mut cur = child;
         let mut seen = std::collections::HashSet::new();
@@ -563,35 +644,79 @@ impl<'a> Ix<'a> {
         }
     }
 
-    /// The dep task's attempt that was current when `started` — the row a
-    /// first attempt hangs from.
-    fn dep_attempt_at(&self, ti: usize, started: Option<i64>) -> Option<NodeRef> {
-        let ord = &self.order[ti];
-        if ord.is_empty() {
-            return None;
-        }
-        if let Some(s) = started {
-            let mut best = ord[0];
-            for &ai in ord {
-                let a_start = self.tasks[ti].attempts[ai].started_at.as_deref().and_then(parse_min);
-                match a_start {
-                    Some(t0) if t0 <= s => best = ai,
-                    _ => {}
+    /// Inputs before the tasks that take them, record order otherwise. Tasks
+    /// on a cycle keep their record order at the end.
+    fn dependency_rank(&self) -> Vec<usize> {
+        let n = self.tasks.len();
+        let mut waiting = vec![0usize; n];
+        let mut feeds: Vec<Vec<usize>> = vec![Vec::new(); n];
+        for (ti, task) in self.tasks.iter().enumerate() {
+            for id in task.links() {
+                if let Some(&dep) = self.task_by_id.get(id) {
+                    waiting[ti] += 1;
+                    feeds[dep].push(ti);
                 }
             }
-            return Some(NodeRef::A(ti, best));
         }
-        self.latest_attempt(ti)
+        let mut ready: std::collections::BTreeSet<usize> = (0..n).filter(|&ti| waiting[ti] == 0).collect();
+        let mut rank = vec![usize::MAX; n];
+        let mut next = 0usize;
+        while let Some(ti) = ready.pop_first() {
+            rank[ti] = next;
+            next += 1;
+            for &to in &feeds[ti] {
+                waiting[to] -= 1;
+                if waiting[to] == 0 {
+                    ready.insert(to);
+                }
+            }
+        }
+        for place in rank.iter_mut().filter(|r| **r == usize::MAX) {
+            *place = next;
+            next += 1;
+        }
+        rank
     }
 
-    fn start_of(&self, n: NodeRef) -> i64 {
-        match n {
-            NodeRef::A(ti, ai) => self.tasks[ti].attempts[ai]
-                .started_at
-                .as_deref()
-                .and_then(parse_min)
-                .unwrap_or(i64::MAX - 1),
-            NodeRef::T(_) => i64::MAX, // queued stubs sort last
+    /// Split a scope's own tasks (in dependency order) into those listed
+    /// before its child groups and those that take from one of them.
+    fn around_groups(&self, nodes: Vec<NodeRef>, groups: &[usize]) -> (Vec<NodeRef>, Vec<NodeRef>) {
+        let grouped = |ti: usize| groups.iter().any(|&pi| self.project_is_within(self.task_project(ti), pi));
+        let (mut before, mut after) = (Vec::new(), Vec::new());
+        let mut later: std::collections::HashSet<usize> = Default::default();
+        for n in nodes {
+            let ti = self.task_index(n);
+            let takes = self.tasks[ti]
+                .links()
+                .iter()
+                .filter_map(|id| self.task_by_id.get(id))
+                .any(|&dep| later.contains(&dep) || grouped(dep));
+            if takes {
+                later.insert(ti);
+                after.push(n);
+            } else {
+                before.push(n);
+            }
+        }
+        (before, after)
+    }
+
+    /// The row that stands for task `ti`: its only try, or the task itself.
+    fn head(&self, ti: usize) -> NodeRef {
+        match self.order[ti][..] {
+            [only] if !needs_current_stub(&self.tasks[ti]) => NodeRef::A(ti, only),
+            _ => NodeRef::T(ti),
+        }
+    }
+
+    /// The tries listed under the head: every one after the first, or all of
+    /// them while the task waits for its next.
+    fn tries(&self, ti: usize) -> &[usize] {
+        let order = &self.order[ti][..];
+        if needs_current_stub(&self.tasks[ti]) {
+            order
+        } else {
+            order.get(1..).unwrap_or(&[])
         }
     }
 
@@ -644,39 +769,50 @@ impl<'a> Ix<'a> {
         }
     }
 
-    fn first_unmet(&self, task: &Task) -> Option<(String, u8)> {
-        let deps = if task.kind.as_deref() == Some("gate") {
-            task.inputs.as_deref().unwrap_or(&task.deps)
-        } else {
-            &task.deps
-        };
-        deps.iter().find_map(|dep| {
-            let state = self
-                .task_by_id
-                .get(dep.as_str())
-                .and_then(|&ti| self.tasks[ti].state.as_deref())
-                .unwrap_or("queued");
-            (state != "done").then(|| (dep.clone(), style::state_color(state)))
-        })
+    /// The role on the team behind a session name, or the name itself.
+    fn role(&self, name: &str, pane: Option<&str>) -> String {
+        let is = |field: &Option<String>| field.as_deref().is_some_and(|f| f.eq_ignore_ascii_case(name));
+        self.team
+            .iter()
+            .find(|m| !name.is_empty() && (is(&m.agent) || is(&m.role)))
+            .or_else(|| self.team.iter().find(|m| pane.is_some() && m.pane.as_deref() == pane))
+            .and_then(|m| m.role.clone())
+            .unwrap_or_else(|| name.to_string())
+    }
+
+    /// Every input that has not completed successfully, in `deps` then
+    /// `inputs` order. A failure or cancellation stays unmet: downstream work
+    /// does not become ready because its blocker stopped.
+    fn unmet(&self, task: &'a Task) -> Vec<(&'a str, u8)> {
+        task.links()
+            .into_iter()
+            .filter_map(|dep| {
+                let state = self
+                    .task_by_id
+                    .get(dep)
+                    .and_then(|&ti| self.tasks[ti].state.as_deref())
+                    .unwrap_or("queued");
+                (state != "done").then(|| (dep, style::state_color(state)))
+            })
+            .collect()
     }
 
     /// One queued projection shared by rows, projects, folds, focus and the
-    /// attention queue. Assignment may come from the task or its current
-    /// queued attempt, but never from a settled historical attempt.
+    /// attention queue. Only an assignment claims work: an owner alone does
+    /// not.
     fn queued_signal(&self, ti: usize) -> &'static str {
         let task = &self.tasks[ti];
-        if self.first_unmet(task).is_some() {
+        if !self.unmet(task).is_empty() {
             return "waiting";
         }
-        if task.kind.as_deref() == Some("question") {
+        if task.kind.as_deref() == Some("question") || task.delivery().needs == Some("approval") {
             return "needs_answer";
         }
-        let assigned = task.owner.as_deref().is_some_and(|owner| !owner.is_empty())
-            || self
-                .attempt(self.current_node(ti))
-                .and_then(|attempt| attempt.actor.as_deref())
-                .is_some_and(|actor| !actor.is_empty());
-        if assigned { "ready" } else { "unassigned" }
+        match self.attempt(self.current_node(ti)).and_then(Attempt::accepted) {
+            Some(false) => "waits_reply",
+            Some(true) => "working",
+            None => "unclaimed",
+        }
     }
 
     /// One task-level projection shared by rows, projects, folds, focus and
@@ -684,126 +820,51 @@ impl<'a> Ix<'a> {
     fn task_signal(&self, ti: usize) -> &'static str {
         let task = &self.tasks[ti];
         let raw = task.state.as_deref().unwrap_or("");
+        let latest = self.latest_attempt(ti).and_then(|n| self.attempt(n));
+        let attempt_state = latest.and_then(|a| a.state.as_deref());
         if raw == "canceled" {
             if task.attempts.iter().any(|a| a.state.as_deref() == Some("lost")) {
                 return "lost";
             }
-            if task
-                .attempts
-                .iter()
-                .any(|a| a.state.as_deref() == Some("working"))
-            {
+            if task.attempts.iter().any(|a| a.state.as_deref() == Some("working")) {
                 return "working";
             }
             return "canceled";
         }
-        if matches!(raw, "blocked" | "review") {
-            return if raw == "blocked" { "blocked" } else { "review" };
+        if raw == "blocked" {
+            return "blocked";
         }
-        if let Some(state) = self
-            .latest_attempt(ti)
-            .and_then(|n| self.attempt(n))
-            .and_then(|a| a.state.as_deref())
-        {
-            match state {
-                "lost" => return "lost",
-                "settled_unverified" => return "settled_unverified",
-                _ => {}
-            }
+        if raw == "review" {
+            // a review by the owner of the run is theirs to answer
+            let yours = task.owner.as_deref().is_some_and(|o| ["owner", "you"].contains(&o));
+            return if yours { "needs_answer" } else { "review" };
         }
-        if raw == "working"
-            || self
-                .latest_attempt(ti)
-                .and_then(|n| self.attempt(n))
-                .and_then(|a| a.state.as_deref())
-                == Some("working")
-        {
-            return "working";
+        match attempt_state {
+            Some("lost") => return "lost",
+            Some("settled_unverified") => return "settled_unverified",
+            _ => {}
         }
-        if raw == "queued" {
-            return self.queued_signal(ti);
+        if raw == "working" || attempt_state == Some("working") {
+            return if latest.and_then(Attempt::accepted) == Some(false) { "waits_reply" } else { "working" };
         }
         match raw {
-            "done" => "done",
+            "queued" => self.queued_signal(ti),
+            "done" => {
+                let d = task.delivery();
+                if d.needs == Some("approval") {
+                    "needs_answer"
+                } else if d.installed.is_some() && !matches!(d.needs, Some("merge" | "install")) {
+                    "live"
+                } else if d.merged.is_some() {
+                    "merged"
+                } else {
+                    "done"
+                }
+            }
             "failed" | "rejected" => "failed",
             "settled_unverified" => "settled_unverified",
             _ => "invalid",
         }
-    }
-
-    /// Parent node: cause chain first, then primary dep. Gates are scope
-    /// milestones, never children of an arbitrary input. Their own retry
-    /// attempts may still follow earlier attempts of the same gate.
-    fn parent(&self, n: NodeRef) -> Option<NodeRef> {
-        self.parent_guarded(n, &mut std::collections::HashSet::new())
-    }
-
-    /// Parent resolution is cycle-safe even for a malformed document that
-    /// the validator will reject.
-    fn parent_guarded(
-        &self,
-        n: NodeRef,
-        resolving: &mut std::collections::HashSet<NodeRef>,
-    ) -> Option<NodeRef> {
-        if !resolving.insert(n) {
-            return None;
-        }
-        let parent = self.parent_inner(n, resolving);
-        resolving.remove(&n);
-        parent
-    }
-
-    fn parent_inner(
-        &self,
-        n: NodeRef,
-        _resolving: &mut std::collections::HashSet<NodeRef>,
-    ) -> Option<NodeRef> {
-        let task = self.task_of(n);
-        let this_ti = self.task_index(n);
-        let is_gate = task.kind.as_deref() == Some("gate");
-        if let Some(a) = self.attempt(n) {
-            if let Some(cause) = &a.cause {
-                if let Some(r) = cause.reference.as_deref() {
-                    if let Some(&(ti, ai)) = self.attempt_by_id.get(r) {
-                        if self.same_project(this_ti, ti) && (!is_gate || ti == this_ti) {
-                            return Some(NodeRef::A(ti, ai));
-                        }
-                    }
-                    if let Some(&ti) = self.task_by_id.get(r) {
-                        if self.same_project(this_ti, ti) && (!is_gate || ti == this_ti) {
-                            return self.latest_attempt(ti);
-                        }
-                    }
-                }
-            }
-            if is_gate {
-                return None;
-            }
-            let started = a.started_at.as_deref().and_then(parse_min);
-            if let Some(dep) = task.deps.first() {
-                if let Some(&ti) = self.task_by_id.get(dep.as_str()) {
-                    if self.same_project(this_ti, ti) {
-                        return self.dep_attempt_at(ti, started);
-                    }
-                }
-            }
-            return None;
-        }
-        // task stub
-        if needs_queued_stub(task) {
-            return self.latest_attempt(this_ti);
-        }
-        if is_gate {
-            return None;
-        }
-        if let Some(dep) = task.deps.first() {
-            if let Some(&ti) = self.task_by_id.get(dep.as_str()) {
-                if self.same_project(this_ti, ti) {
-                    return Some(self.current_node(ti));
-                }
-            }
-        }
-        None
     }
 }
 
@@ -820,142 +881,154 @@ struct Forest {
 }
 
 fn forest(ix: &Ix) -> Forest {
-    let mut all: Vec<NodeRef> = Vec::new();
-    for (ti, t) in ix.tasks.iter().enumerate() {
-        if t.attempts.is_empty() {
-            all.push(NodeRef::T(ti));
-        } else {
-            for &ai in &ix.order[ti] {
-                all.push(NodeRef::A(ti, ai));
-            }
-            if needs_current_stub(t) {
-                all.push(NodeRef::T(ti));
-            }
+    let mut by_rank: Vec<usize> = (0..ix.tasks.len()).collect();
+    by_rank.sort_by_key(|&ti| ix.rank[ti]);
+    let mut all = Vec::new();
+    let mut children = Vec::new();
+    let mut roots = Vec::new();
+    for ti in by_rank {
+        let head = ix.head(ti);
+        let tries: Vec<NodeRef> = ix.tries(ti).iter().map(|&ai| NodeRef::A(ti, ai)).collect();
+        roots.push(head);
+        all.push(head);
+        children.push(tries.clone());
+        for node in tries {
+            all.push(node);
+            children.push(Vec::new());
         }
     }
-    let mut children: Vec<Vec<NodeRef>> = vec![Vec::new(); all.len()];
-    let index: std::collections::HashMap<NodeRef, usize> =
-        all.iter().enumerate().map(|(i, &n)| (n, i)).collect();
-    let mut roots: Vec<NodeRef> = Vec::new();
-    for &n in &all {
-        match ix.parent(n) {
-            Some(p) if p != n => children[index[&p]].push(n),
-            _ => roots.push(n),
-        }
-    }
-    let cmp = |a: &NodeRef, b: &NodeRef| match (*a, *b) {
-        // Attempt-less siblings have no time signal. Preserve the producer's
-        // task-array order instead of making ids carry a hidden sort contract.
-        (NodeRef::T(ta), NodeRef::T(tb)) => ta.cmp(&tb),
-        _ => (ix.start_of(*a), ix.key_of(*a)).cmp(&(ix.start_of(*b), ix.key_of(*b))),
-    };
-    for kids in &mut children {
-        kids.sort_by(cmp);
-    }
-    roots.sort_by(cmp);
+    let index = all.iter().enumerate().map(|(i, &n)| (n, i)).collect();
     Forest { all, children, index, roots }
 }
 
-/// The state a row DISPLAYS for attention purposes: the attempt's state,
-/// with the task's blocked/review outranking a live working/queued — the
-/// same projection `node_row` draws. Fold summaries and the settled check
-/// ride this, so a fold can never hide what the trace would have shown.
+/// The state a row displays: the task's own for its current node, the
+/// attempt's for history. Fold summaries ride this, so a fold can never hide
+/// what the trace would have shown.
 fn effective_state(ix: &Ix, n: NodeRef) -> String {
     let ti = ix.task_index(n);
-    let task = ix.task_of(n);
     match ix.attempt(n) {
-        Some(a) => {
-            let st = a.state.as_deref().unwrap_or("queued");
-            if ix.current_node(ti) == n && matches!(st, "working" | "queued") {
-                if let Some(ts @ ("blocked" | "review")) = ix.task_of(n).state.as_deref() {
-                    return ts.to_string();
-                }
-                if st == "queued" && ix.task_of(n).state.as_deref() == Some("queued") {
-                    return ix.queued_signal(ti).to_string();
-                }
-            }
-            st.to_string()
-        }
-        None if task.state.as_deref() == Some("canceled") => "canceled".to_string(),
-        None => ix.task_signal(ti).to_string(),
+        Some(a) if ix.current_node(ti) != n => a.state.as_deref().unwrap_or("queued").to_string(),
+        None if ix.task_of(n).state.as_deref() == Some("canceled") => "canceled".to_string(),
+        _ => ix.task_signal(ti).to_string(),
     }
 }
 
-/// First declared prerequisite that has not completed successfully. A
-/// terminal failure or cancellation remains unmet: downstream work does not
-/// become ready merely because its blocker stopped.
-/// A queued row's operator-facing signal. This is derived entirely from
-/// existing task fields, so producers declare no second readiness state.
-fn queued_status(ix: &Ix, ti: usize) -> Vec<Seg> {
-    match ix.queued_signal(ti) {
+/// The right column of a row in state `signal`: one word per state. `task`
+/// is set for the row that stands for the task, which alone tells what the
+/// task still needs.
+fn status_words(ix: &Ix, ti: usize, n: NodeRef, signal: &str, task: bool) -> Vec<Seg> {
+    let t = &ix.tasks[ti];
+    let attempt = ix.attempt(n);
+    let who = |name: Option<&str>| {
+        let pane = attempt.and_then(|a| a.locator.as_ref()).and_then(|l| l.pane.as_deref());
+        name.map(|name| ix.role(name, pane)).filter(|role| !role.is_empty())
+    };
+    let one = |word: &str, style: Style| vec![Seg(word.into(), style)];
+    let named = |word: &str, style: Style, name: Option<&str>, name_style: Style| {
+        let mut out = vec![Seg(word.into(), style)];
+        if let Some(role) = who(name) {
+            out.push(Seg(" · ".into(), style));
+            out.push(Seg(role, name_style));
+        }
+        out
+    };
+    let actor = attempt.and_then(|a| a.actor.as_deref()).or(t.owner.as_deref());
+    let queued = Style::bold(style::QUEUED);
+    let needs = |more: &str, mut out: Vec<Seg>| {
+        out.push(Seg(format!(" · waits {more}"), Style::fg(style::QUEUED)));
+        out
+    };
+    match signal {
         "waiting" => {
-            let (id, col) = ix.first_unmet(&ix.tasks[ti]).expect("waiting has an unmet input");
-            vec![
-                Seg("waits ".into(), Style::dim(style::QUEUED)),
-                Seg(id, Style::bold(col)),
-            ]
+            let mut out = one("waits ", Style::dim(style::QUEUED));
+            for (i, (id, color)) in ix.unmet(t).into_iter().enumerate() {
+                if i > 0 {
+                    out.push(Seg(", ".into(), Style::dim(style::QUEUED)));
+                }
+                out.push(Seg(id.to_string(), Style::bold(color)));
+            }
+            out
         }
-        "needs_answer" => vec![Seg("needs answer".into(), Style::bold(style::REVIEW))],
-        "ready" => vec![Seg("ready".into(), Style::bold(style::DONE))],
-        _ => vec![Seg("unassigned".into(), Style::bold(style::QUEUED))],
+        "unclaimed" => one("unclaimed", queued),
+        "waits_reply" => named("waits reply", queued, actor, queued),
+        "working" => {
+            let blue = Style::bold(style::WORKING);
+            named("working", blue, actor, blue)
+        }
+        "review" => {
+            let amber = Style::bold(style::REVIEW);
+            named("waits review", amber, t.owner.as_deref(), amber)
+        }
+        "needs_answer" => one("waits you", Style::bold(style::REVIEW)),
+        "blocked" => one("blocked", Style::bold(style::BLOCKED)),
+        "lost" => one("lost", Style::bold(style::BLOCKED)),
+        "settled_unverified" => one("unverified", Style::fg(style::EV_HEURISTIC)),
+        "failed" | "rejected" => {
+            let sent_back = attempt.and_then(|a| a.state.as_deref()) == Some("rejected")
+                || t.kind.as_deref() == Some("review");
+            one("failed", Style::fg(if sent_back { style::REJECTED } else { style::FAILED }))
+        }
+        "canceled" => one("canceled", Style::dim(style::MUTED)),
+        "done" | "merged" | "live" => {
+            let out = one(signal, Style::fg(style::DONE));
+            match t.delivery().needs.filter(|_| task) {
+                Some("merge") if signal == "done" => needs("merge", out),
+                Some("install") if signal == "merged" => needs("install", out),
+                _ => out,
+            }
+        }
+        _ => one("queued", Style::dim(style::QUEUED)),
     }
 }
 
-const SIGNAL_KINDS: usize = 12;
+/// Every state a task can be counted under, strongest attention first, with
+/// the word a count uses.
+const SIGNALS: [(&str, &str); 14] = [
+    ("blocked", "blocked"),
+    ("lost", "lost"),
+    ("review", "waits review"),
+    ("needs_answer", "waits you"),
+    ("settled_unverified", "unverified"),
+    ("working", "working"),
+    ("waiting", "waiting"),
+    ("unclaimed", "unclaimed"),
+    ("waits_reply", "waits reply"),
+    ("failed", "failed"),
+    ("canceled", "canceled"),
+    ("done", "done"),
+    ("merged", "merged"),
+    ("live", "live"),
+];
+const SIGNAL_KINDS: usize = SIGNALS.len();
+
+/// The word for a state wherever it stands alone: rows, counts and headings.
+pub fn state_word(signal: &str) -> &str {
+    SIGNALS.iter().find(|(s, _)| *s == signal).map_or(signal, |(_, word)| word)
+}
 
 fn tally_signal(state: &str, states: &mut [usize; SIGNAL_KINDS]) {
-    let index = match state {
-        "blocked" => 0,
-        "lost" => 1,
-        "review" => 2,
-        "needs_answer" => 3,
-        "settled_unverified" => 4,
-        "working" => 5,
-        "waiting" => 6,
-        "ready" => 7,
-        "unassigned" => 8,
-        "failed" | "rejected" => 9,
-        "canceled" => 10,
-        _ => 11,
-    };
-    states[index] += 1;
+    let state = if state == "rejected" { "failed" } else { state };
+    let done = SIGNALS.iter().position(|(s, _)| *s == "done").expect("done is a signal");
+    states[SIGNALS.iter().position(|(s, _)| *s == state).unwrap_or(done)] += 1;
 }
 
-/// states: blocked, lost, review, needs-answer, unverified, working,
-/// waiting, ready, unassigned, failed/rejected, canceled, done. The row
-/// these are the composition, not a second rendering of the folded root task.
+/// Finished or canceled tasks in a tally.
+fn closed(counts: &[usize; SIGNAL_KINDS]) -> usize {
+    counts[10..].iter().sum()
+}
+
+/// The composition a fold hides. These are counts, not a second rendering of
+/// the folded root task.
 fn fold_chip(states: &[usize; SIGNAL_KINDS]) -> FoldChip {
     let mut segs = Vec::new();
     let mut hot = None;
-    let cats = [
-        ("blocked", states[0]),
-        ("lost", states[1]),
-        ("review", states[2]),
-        ("needs_answer", states[3]),
-        ("settled_unverified", states[4]),
-        ("working", states[5]),
-        ("waiting", states[6]),
-        ("ready", states[7]),
-        ("unassigned", states[8]),
-        ("failed", states[9]),
-        ("canceled", states[10]),
-        ("done", states[11]),
-    ];
-    for (state, count) in cats {
+    for ((state, label), &count) in SIGNALS.iter().zip(states) {
         if count == 0 {
             continue;
         }
         let col = style::state_color(state);
-        let label = match state {
-            "settled_unverified" => "unverified",
-            "needs_answer" => "needs answer",
-            other => other,
-        };
         // activity/settled categories show but do not make the fold an alarm
-        let live = matches!(
-            state,
-            "blocked" | "lost" | "review" | "needs_answer" | "settled_unverified" | "failed"
-        );
+        let live = signal_is_hot(state);
         if live && hot.is_none() {
             hot = Some(col);
         }
@@ -967,71 +1040,51 @@ fn fold_chip(states: &[usize; SIGNAL_KINDS]) -> FoldChip {
     FoldChip { hot, segs }
 }
 
-/// Row keys of the topmost all-settled subtrees — branches where the node
-/// and every descendant is done/failed/rejected/canceled: history, nothing
-/// live or waiting. These are what `z` folds; attention states never fold away.
+/// Row keys of what `z` folds: the topmost groups whose tasks are all
+/// settled, and the tries of other settled tasks. Attention states never fold
+/// away.
 pub fn settled_roots(doc: &Doc) -> Vec<String> {
-    fn settled(ix: &Ix, f: &Forest, n: NodeRef) -> bool {
-        matches!(
-            effective_state(ix, n).as_str(),
-            "done" | "failed" | "rejected" | "canceled"
-        )
-            && f.children[f.index[&n]].iter().all(|&k| settled(ix, f, k))
-    }
-    fn collect(ix: &Ix, f: &Forest, n: NodeRef, out: &mut Vec<String>) {
-        if settled(ix, f, n) {
-            // a settled leaf has nothing to fold — only branches count
-            if !f.children[f.index[&n]].is_empty() {
-                out.push(ix.key_of(n));
-            }
-        } else {
-            for &k in &f.children[f.index[&n]] {
-                collect(ix, f, k, out);
-            }
-        }
-    }
     let ix = Ix::new(doc);
-    let f = forest(&ix);
-    let mut out = Vec::new();
-    for &r in &f.roots {
-        collect(&ix, &f, r, &mut out);
+    let settled = |ti: usize| matches!(ix.task_signal(ti), "done" | "merged" | "live" | "failed" | "canceled");
+    let group_settled = |pi: usize| {
+        let mut inside = (0..ix.tasks.len()).filter(|&ti| ix.project_is_within(ix.task_project(ti), pi)).peekable();
+        inside.peek().is_some() && inside.all(settled)
+    };
+    let groups: Vec<usize> = (0..ix.projects.len()).filter(|&pi| group_settled(pi)).collect();
+    let mut out: Vec<String> = groups
+        .iter()
+        .filter(|&&pi| !ix.project_parent(pi).is_some_and(|parent| groups.contains(&parent)))
+        .map(|&pi| ix.project_key(pi))
+        .collect();
+    for ti in 0..ix.tasks.len() {
+        let hidden = groups.iter().any(|&pi| ix.project_is_within(ix.task_project(ti), pi));
+        if !hidden && settled(ti) && !ix.tries(ti).is_empty() {
+            out.push(ix.key_of(ix.head(ti)));
+        }
     }
     out
 }
 
 /// Row keys of `key`'s ancestors, nearest first — the fold path that must
-/// open for the row to be visible. Cycle-guarded against malformed docs.
+/// open for the row to be visible. A task's first try is its own row, so its
+/// id leads to the task.
 pub fn ancestors(doc: &Doc, key: &str) -> Vec<String> {
     let ix = Ix::new(doc);
+    let mut out = Vec::new();
     let mut project_cur = key
         .strip_prefix("project:")
         .and_then(|id| ix.project_by_id.get(id).copied());
-    let mut cur = ix
+    let task = ix
         .attempt_by_id
         .get(key)
-        .map(|&(ti, ai)| NodeRef::A(ti, ai))
-        .or_else(|| {
-            ix.task_by_id
-                .get(key)
-                .map(|&ti| ix.current_node(ti))
-        });
-    let task_project = cur.and_then(|n| ix.task_project(ix.task_index(n)));
-    let mut out = Vec::new();
-    let mut seen = std::collections::HashSet::new();
-    while let Some(n) = cur {
-        if !seen.insert(n) {
-            break;
+        .map(|&(ti, _)| ti)
+        .or_else(|| ix.task_by_id.get(key).copied());
+    if let Some(ti) = task {
+        let head = ix.key_of(ix.head(ti));
+        if head != key {
+            out.push(head);
         }
-        match ix.parent(n) {
-            Some(p) if p != n => {
-                out.push(ix.key_of(p));
-                cur = Some(p);
-            }
-            _ => {
-                project_cur = task_project;
-                break;
-            }
-        }
+        project_cur = ix.task_project(ti);
     }
     let mut seen_projects = std::collections::HashSet::new();
     while let Some(pi) = project_cur {
@@ -1072,6 +1125,16 @@ pub fn selection_state(doc: &Doc, key: &str) -> Option<String> {
         .map(|pi| project_row(&ix, pi, "").state)
 }
 
+/// The tasks inside project `id`, nested projects included.
+pub fn tasks_in<'a>(doc: &'a Doc, id: &str) -> Vec<&'a Task> {
+    let ix = Ix::new(doc);
+    let Some(&pi) = ix.project_by_id.get(id) else { return Vec::new() };
+    (0..ix.tasks.len())
+        .filter(|&ti| ix.project_is_within(ix.task_project(ti), pi))
+        .map(|ti| &ix.tasks[ti])
+        .collect()
+}
+
 /// Does a row answer this search? Matched fields: row key, display name,
 /// title, agent, and owning task id.
 pub fn row_matches(r: &Row, q: &str) -> bool {
@@ -1089,54 +1152,43 @@ fn project_row(ix: &Ix, pi: usize, rail: &str) -> Row {
     row.selectable = ix.project_selectable[pi];
     row.rail = rail.to_string();
     row.glyph = '▾';
+    row.glyph_color = style::MUTED;
     row.name = id.to_string();
     row.title = project.title.clone().unwrap_or_default();
     row.agent = project.owner.clone().unwrap_or_default();
-    row.chips = project
-        .note
-        .as_deref()
-        .map(|n| vec![Seg(format!("{n} "), Style::dim(style::MUTED))])
-        .unwrap_or_default();
 
     // Match the fold aggregate's vocabulary. A project summary is where a
     // collapsed organizational scope reports its health, so it must not
     // turn failures, lost attempts, or unverified settlements into the
     // reassuring word "settled".
     let counts = project_counts(ix, pi);
-    let specs = [
-        (0, "blocked", style::BLOCKED),
-        (1, "lost", style::BLOCKED),
-        (2, "review", style::REVIEW),
-        (3, "needs answer", style::REVIEW),
-        (4, "unverified", style::EV_HEURISTIC),
-        (5, "working", style::WORKING),
-        (6, "waiting", style::QUEUED),
-        (7, "ready", style::DONE),
-        (8, "unassigned", style::QUEUED),
-        (9, "failed", style::FAILED),
-        (10, "canceled", style::MUTED),
-        (11, "done", style::DONE),
-    ];
-    for (idx, label, color) in specs {
-        if counts[idx] > 0 {
-            if !row.status.is_empty() {
-                row.status.push(Seg(" · ".into(), Style::dim(style::MUTED)));
-            }
-            row.status.push(Seg(
-                format!("{} {label}", counts[idx]),
-                if matches!(idx, 0 | 1 | 2 | 3 | 4 | 9) {
-                    Style::bold(color)
-                } else {
-                    Style::dim(color)
-                },
-            ));
+    if phase_kind(&counts) == PhaseKind::NotStarted {
+        row.status.push(Seg("not started".into(), Style::dim(style::MUTED)));
+    }
+    for ((state, label), &count) in SIGNALS.iter().zip(&counts) {
+        if count == 0 {
+            continue;
         }
+        if !row.status.is_empty() {
+            row.status.push(Seg(" · ".into(), Style::dim(style::MUTED)));
+        }
+        let color = style::state_color(state);
+        let style = if signal_is_hot(state) { Style::bold(color) } else { Style::dim(color) };
+        row.status.push(Seg(format!("{count} {label}"), style));
     }
     let strongest = strongest_signal(&counts);
     row.state = strongest.into();
-    row.glyph_color = style::state_color(strongest);
     row.hot = signal_is_hot(strongest);
+    // `canceled` can be the strongest signal beside done work, so the strike
+    // asks for every task
+    row.set_struck(all_canceled(&counts));
+    row.holds_working = counts[5] > 0;
     row
+}
+
+/// Every task in the tally was canceled; an empty scope was not.
+fn all_canceled(counts: &[usize; SIGNAL_KINDS]) -> bool {
+    counts[10] > 0 && counts[10] == counts.iter().sum::<usize>()
 }
 
 /// The task-signal tally over every task inside project `pi` (nested
@@ -1156,31 +1208,11 @@ fn project_counts(ix: &Ix, pi: usize) -> [usize; SIGNAL_KINDS] {
 /// readiness, then settled history. An all-zero tally reads as `done`, so
 /// callers that care about empty scopes check the total first.
 fn strongest_signal(counts: &[usize; SIGNAL_KINDS]) -> &'static str {
-    if counts[0] > 0 {
-        "blocked"
-    } else if counts[1] > 0 {
-        "lost"
-    } else if counts[2] > 0 {
-        "review"
-    } else if counts[3] > 0 {
-        "needs_answer"
-    } else if counts[4] > 0 {
-        "settled_unverified"
-    } else if counts[9] > 0 {
-        "failed"
-    } else if counts[5] > 0 {
-        "working"
-    } else if counts[6] > 0 {
-        "waiting"
-    } else if counts[7] > 0 {
-        "ready"
-    } else if counts[8] > 0 {
-        "unassigned"
-    } else if counts[10] > 0 {
-        "canceled"
-    } else {
-        "done"
-    }
+    // attention, then activity, then readiness, then settled history
+    [0, 1, 2, 3, 4, 9, 5, 8, 6, 7, 10]
+        .into_iter()
+        .find(|&i| counts[i] > 0)
+        .map_or("done", |i| SIGNALS[i].0)
 }
 
 fn signal_is_hot(signal: &str) -> bool {
@@ -1190,183 +1222,77 @@ fn signal_is_hot(signal: &str) -> bool {
     )
 }
 
-// ── summary band: run purpose and one line per phase ────────────────
+// ── phases ──────────────────────────────────────────────────────────
 
-/// Where a top-level project (a "phase") stands, in the vocabulary of the
-/// ProjectLoop overview pane. Derived from the same signal tally as the
-/// project row; there is no second state machine.
+/// Where a project stands, from the same signal tally as its row.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PhaseState {
-    /// Every task is done, or a mix of done and canceled.
-    Complete,
-    /// Every task was canceled.
-    Retired,
-    /// Something is moving or needs attention, or work can start now.
+pub enum PhaseKind {
+    /// Something is moving, needs attention or can start.
     Current,
-    /// Nothing is moving and the phase waits on unfinished work elsewhere:
-    /// a prerequisite phase, or every open task waits on a dependency.
-    Waiting,
-    /// No task lives in the phase.
+    /// Every task is done, or a mix of done and canceled.
+    Finished,
+    /// Every task was canceled.
+    Canceled,
+    /// Nothing happened yet and every open task waits.
+    NotStarted,
+    /// No task lives in it.
     Empty,
 }
 
-impl PhaseState {
-    pub fn label(self) -> &'static str {
-        match self {
-            PhaseState::Complete => "COMPLETE",
-            PhaseState::Retired => "RETIRED",
-            PhaseState::Current => "CURRENT",
-            PhaseState::Waiting => "WAITING",
-            PhaseState::Empty => "EMPTY",
-        }
+fn phase_kind(counts: &[usize; SIGNAL_KINDS]) -> PhaseKind {
+    let total: usize = counts.iter().sum();
+    if total == 0 {
+        PhaseKind::Empty
+    } else if all_canceled(counts) {
+        PhaseKind::Canceled
+    } else if closed(counts) == total {
+        PhaseKind::Finished
+    } else if counts[6] + counts[10] == total {
+        PhaseKind::NotStarted
+    } else {
+        PhaseKind::Current
     }
 }
 
-/// One line of the summary band: a top-level project in record order.
-#[derive(Clone, Debug, PartialEq)]
-pub struct PhaseSummary {
-    /// 1-based position among the top-level projects, in record order.
-    pub number: usize,
-    pub title: String,
-    pub state: PhaseState,
-    /// The project row's strongest signal (`project_row(..).state`); a
-    /// CURRENT phase takes its colour from it, so a blocked phase reads red.
-    pub signal: &'static str,
-    pub hot: bool,
-    /// `projects[].description` on one line (line breaks become spaces).
-    pub description: Option<String>,
-    /// Numbers of the other phases this phase's tasks depend on.
-    pub after: Vec<usize>,
+fn default_folded_in(ix: &Ix) -> std::collections::HashSet<String> {
+    (0..ix.projects.len())
+        .filter(|&pi| ix.project_parent(pi).is_none())
+        .filter(|&pi| {
+            matches!(
+                phase_kind(&project_counts(ix, pi)),
+                PhaseKind::Finished | PhaseKind::Canceled | PhaseKind::NotStarted
+            )
+        })
+        .map(|pi| ix.project_key(pi))
+        .collect()
 }
 
-/// `run.purpose` as at most two display lines. `str::lines` splits on both
-/// `\n` and `\r\n`; blank lines are skipped, and a third line marks the
-/// second with `…`. Control characters stay in the text and are escaped at
-/// the paint boundary, exactly like titles.
-fn purpose_lines(text: &str) -> Vec<String> {
-    let mut lines = text.lines().map(str::trim).filter(|l| !l.is_empty());
-    let mut out: Vec<String> = lines.by_ref().take(2).map(str::to_string).collect();
-    if lines.next().is_some() {
-        if let Some(last) = out.last_mut() {
-            last.push('…');
-        }
-    }
-    out
+/// The row keys of the phases: the top-level projects.
+pub fn phase_keys(doc: &Doc) -> Vec<String> {
+    let ix = Ix::new(doc);
+    (0..ix.projects.len()).filter(|&pi| ix.project_parent(pi).is_none()).map(|pi| ix.project_key(pi)).collect()
 }
 
-/// A description shown inline on one row: whitespace runs, line breaks
-/// included, collapse to one space. Empty reads as absent.
+/// The phases (top-level projects) the view starts folded: finished,
+/// canceled and not yet started ones.
+pub fn default_folded(doc: &Doc) -> std::collections::HashSet<String> {
+    default_folded_in(&Ix::new(doc))
+}
+
+/// Text on one line: whitespace runs, line breaks included, collapse to one
+/// space. Empty reads as absent.
 fn one_line(text: &str) -> Option<String> {
     let joined = text.split_whitespace().collect::<Vec<_>>().join(" ");
     (!joined.is_empty()).then_some(joined)
 }
 
-/// The top-level ancestor of project `pi`; `None` on a malformed parent
-/// cycle, which has no top.
-fn top_project(ix: &Ix, pi: usize) -> Option<usize> {
-    let mut cur = pi;
-    let mut seen = std::collections::HashSet::new();
-    while let Some(parent) = ix.project_parent(cur) {
-        if !seen.insert(cur) {
-            return None;
-        }
-        cur = parent;
+/// Minutes as `25m`, `3h 5m` or `2d 4h`.
+fn span(min: i64) -> String {
+    match min {
+        ..=59 => format!("{min}m"),
+        60..=2879 => format!("{}h {}m", min / 60, min % 60),
+        _ => format!("{}d {}h", min / 1440, min % 1440 / 60),
     }
-    Some(cur)
-}
-
-/// The summary band's phases, or nothing when the record does not opt in.
-/// A record opts in by carrying `run.purpose` or a `description` on a
-/// top-level project; records without them render exactly as before.
-///
-/// State mapping, over the project's task-signal tally (`project_counts`,
-/// the tally behind `project_row(..).state`):
-/// - no tasks → EMPTY (the tally alone would read `done`);
-/// - every task canceled → RETIRED;
-/// - every task done or canceled → COMPLETE (`project_row` says `done`, or
-///   `canceled` for a mix);
-/// - any blocked / lost / review / needs-answer / unverified / failed /
-///   working task → CURRENT, coloured by the strongest signal;
-/// - a prerequisite phase is not finished → WAITING;
-/// - no task is ready or unassigned (everything open waits) → WAITING;
-/// - otherwise (work is ready to start) → CURRENT.
-fn phase_summary(ix: &Ix) -> Vec<PhaseSummary> {
-    let tops: Vec<usize> = (0..ix.projects.len())
-        .filter(|&pi| ix.project_parent(pi).is_none())
-        .collect();
-    let number: std::collections::HashMap<usize, usize> =
-        tops.iter().enumerate().map(|(i, &pi)| (pi, i + 1)).collect();
-    let task_top: Vec<Option<usize>> = (0..ix.tasks.len())
-        .map(|ti| ix.task_project(ti).and_then(|pi| top_project(ix, pi)))
-        .collect();
-    let counts: Vec<[usize; SIGNAL_KINDS]> = tops.iter().map(|&pi| project_counts(ix, pi)).collect();
-    let finished: Vec<bool> = counts
-        .iter()
-        .map(|c| {
-            let total: usize = c.iter().sum();
-            total > 0 && c[10] + c[11] == total
-        })
-        .collect();
-    tops.iter()
-        .enumerate()
-        .map(|(i, &pi)| {
-            let project = &ix.projects[pi];
-            let c = &counts[i];
-            let total: usize = c.iter().sum();
-            let signal = strongest_signal(c);
-            // Phases this phase's tasks depend on, in record order. Gates
-            // read their declared inputs, like readiness does.
-            let mut after_idx: Vec<usize> = Vec::new();
-            for (ti, task) in ix.tasks.iter().enumerate() {
-                if task_top[ti] != Some(pi) {
-                    continue;
-                }
-                let deps = if task.kind.as_deref() == Some("gate") {
-                    task.inputs.as_deref().unwrap_or(&task.deps)
-                } else {
-                    &task.deps
-                };
-                for dep in deps {
-                    let Some(&di) = ix.task_by_id.get(dep.as_str()) else { continue };
-                    if let Some(other) = task_top[di].filter(|&o| o != pi) {
-                        if let Some(&n) = number.get(&other) {
-                            if !after_idx.contains(&(n - 1)) {
-                                after_idx.push(n - 1);
-                            }
-                        }
-                    }
-                }
-            }
-            after_idx.sort_unstable();
-            let active = c[0..=5].iter().sum::<usize>() + c[9] > 0;
-            let state = if total == 0 {
-                PhaseState::Empty
-            } else if c[10] == total {
-                PhaseState::Retired
-            } else if c[10] + c[11] == total {
-                PhaseState::Complete
-            } else if active {
-                PhaseState::Current
-            } else if after_idx.iter().any(|&o| !finished[o]) || c[7] + c[8] == 0 {
-                PhaseState::Waiting
-            } else {
-                PhaseState::Current
-            };
-            PhaseSummary {
-                number: i + 1,
-                title: project
-                    .title
-                    .clone()
-                    .or_else(|| project.id.clone())
-                    .unwrap_or_else(|| "?".into()),
-                state,
-                signal,
-                hot: state == PhaseState::Current && signal_is_hot(signal),
-                description: project.description_text().and_then(one_line),
-                after: after_idx.into_iter().map(|o| o + 1).collect(),
-            }
-        })
-        .collect()
 }
 
 /// `flow_chip` is the precomputed `stats::header_chip` for this doc —
@@ -1384,15 +1310,15 @@ pub fn build(
     let tasks = ix.tasks;
 
     // header
-    let (run_title, run_meta) = match &doc.run {
+    let (run_title, mut run_meta) = match &doc.run {
         Some(r) => {
-            let mut meta = r.id.clone().unwrap_or_default();
+            let mut meta: Vec<String> = Vec::new();
             if let Some(s) = r.started_at.as_deref() {
-                meta.push_str(&format!(" · started {}", clock(s)));
+                meta.push(format!("started {}", clock(s)));
             }
             (r.title.clone().unwrap_or_else(|| "(untitled run)".into()), meta)
         }
-        None => ("(no run block)".into(), String::new()),
+        None => ("(no run block)".into(), Vec::new()),
     };
     let now_min = doc.generated_at.as_deref().and_then(parse_min);
     let started_min = doc
@@ -1400,16 +1326,23 @@ pub fn build(
         .as_ref()
         .and_then(|r| r.started_at.as_deref())
         .and_then(parse_min);
-    let run_meta = match (now_min, started_min) {
-        (Some(n), Some(s)) if n >= s => format!("{run_meta} · now +{}m", n - s),
-        _ => run_meta,
-    };
-    // flow chip (M4): WIP / blocked / rework / naive ETA, from the same
-    // timestamps the focus card uses — queries, not new state
-    let run_meta = match flow_chip {
-        Some(f) => format!("{run_meta} · {f}"),
-        None => run_meta,
-    };
+    let mut all_tasks = [0usize; SIGNAL_KINDS];
+    for ti in 0..tasks.len() {
+        tally_signal(ix.task_signal(ti), &mut all_tasks);
+    }
+    if let (Some(n), Some(s)) = (now_min, started_min) {
+        if n >= s {
+            let over = !tasks.is_empty() && closed(&all_tasks) == tasks.len();
+            run_meta.push(format!("{} {}", if over { "ran" } else { "running" }, span(n - s)));
+        }
+    }
+    // counts that are not zero, in the rows' words; then the flow figures
+    let run_counts: Vec<String> = [(5, "working"), (0, "blocked")]
+        .into_iter()
+        .filter(|&(i, _)| all_tasks[i] > 0)
+        .map(|(i, word)| format!("{} {word}", all_tasks[i]))
+        .chain(flow_chip.into_iter().flat_map(|f| f.split(" · ").map(str::to_string)))
+        .collect();
 
     // selection → owning task id (for lighting + future unroll)
     let selected_task: Option<String> = selected.and_then(|k| {
@@ -1450,8 +1383,19 @@ pub fn build(
         None => roots.clone(),
     };
 
-    let no_folds = std::collections::HashSet::new();
-    let folded = opts.folded.unwrap_or(&no_folds);
+    // what the viewer folded, plus the phases that start folded
+    let mut folded = opts.folded.cloned().unwrap_or_default();
+    if let Some(opened) = opts.opened {
+        // a zoom is an explicit look: the way to it stays open
+        let way: Vec<String> = opts
+            .zoom
+            .map(|z| ancestors(doc, z).into_iter().chain([z.to_string()]).collect())
+            .unwrap_or_default();
+        folded.extend(
+            default_folded_in(&ix).into_iter().filter(|k| !opened.contains(k) && !way.contains(k)),
+        );
+    }
+    let folded = &folded;
     // every node the walk accounted for — emitted as a row OR hidden
     // inside a fold. This is also the cycle guard for malformed graphs,
     // and keeps the unreachable-node fallback below from resurrecting
@@ -1470,34 +1414,12 @@ pub fn build(
         hints: Option<&'b Hints>,
         folded: &'b std::collections::HashSet<String>,
         covered: &'b mut std::collections::HashSet<NodeRef>,
+        detail: Detail,
+        quiet: bool,
     }
     impl<'a, 'b> Walker<'a, 'b> {
         fn pos(&self, n: NodeRef) -> usize {
             self.index[&n]
-        }
-        /// Mark a folded-away subtree as covered while tallying what the
-        /// fold hides — count and attention states, for the ▸ chip.
-        fn tally(state: &str, states: &mut [usize; SIGNAL_KINDS]) {
-            tally_signal(state, states);
-        }
-        fn consume(
-            &mut self,
-            n: NodeRef,
-            hidden: &mut usize,
-            states: &mut [usize; SIGNAL_KINDS],
-            seen_tasks: &mut std::collections::HashSet<usize>,
-        ) {
-            for k in self.children[self.pos(n)].clone() {
-                if !self.covered.insert(k) {
-                    continue;
-                }
-                *hidden += 1;
-                let ti = self.ix.task_index(k);
-                if seen_tasks.insert(ti) {
-                    Self::tally(self.ix.task_signal(ti), states);
-                }
-                self.consume(k, hidden, states, seen_tasks);
-            }
         }
         fn walk(&mut self, n: NodeRef, prefix: &str, is_root: bool, is_last: bool, parent: Option<&str>) {
             let key = self.ix.key_of(n);
@@ -1507,7 +1429,7 @@ pub fn build(
             let rail = if is_root {
                 " ".to_string()
             } else {
-                format!("{prefix}{}─", if is_last { '╰' } else { '├' })
+                format!("{prefix}{} ", if is_last { '╰' } else { '├' })
             };
             let reentry = self
                 .ix
@@ -1516,7 +1438,14 @@ pub fn build(
                 .and_then(|c| c.cause_type.as_deref())
                 .map(|t| t == "sent_back" || t == "gate_failed")
                 .unwrap_or(false);
-            self.rows.push(node_row(self.ix, n, &rail, reentry, self.now_min, self.hints));
+            let ti = self.ix.task_index(n);
+            let is_head = self.ix.head(ti) == n;
+            let row = if is_head {
+                head_row(self.ix, ti, &rail, reentry, self.now_min, self.hints)
+            } else {
+                retry_row(self.ix, n, &rail, reentry, self.now_min, self.hints)
+            };
+            self.rows.push(row);
             self.rows.last_mut().expect("row just pushed").parent = parent.map(str::to_string);
 
             let child_prefix = if is_root {
@@ -1525,74 +1454,39 @@ pub fn build(
                 format!("{prefix}{}", if is_last { "  " } else { "│ " })
             };
 
-            // dotted children first: futures and fan-in unroll. Stubs are
-            // earned — a working attempt or an externally-blocked task
-            // speculates; queued and settled nodes show no futures (F9).
-            // Gates unroll their fan-in when selected whether or not an
-            // attempt exists (F2).
             let task = self.ix.task_of(n);
             let tid = task.id.as_deref().unwrap_or("");
-            let is_selected_task = self.selected_task == Some(tid);
-            let is_gate = task.kind.as_deref() == Some("gate");
-            let blocked = task.state.as_deref() == Some("blocked");
-            let kids = self.children[self.pos(n)].clone();
+            let mut kids = self.children[self.pos(n)].clone();
+            // the least detail is one entry per task: no tries, no next steps
+            if self.detail == Detail::Less {
+                self.covered.extend(kids.drain(..));
+            }
             self.rows.last_mut().expect("row just pushed").has_kids = !kids.is_empty();
-            // a folded branch collapses into its top row: children and
-            // futures stay hidden, the ▸ chip says how much and keeps any
-            // alarm visible — a fold must never hide a blocked row silently
+            // folding a task hides its tries; the row stays the task's own
             if !kids.is_empty() && self.folded.contains(&key) {
-                let mut hidden = 0usize;
-                let mut states = [0usize; SIGNAL_KINDS];
-                let mut seen_tasks = std::collections::HashSet::new();
-                let ti = self.ix.task_index(n);
-                seen_tasks.insert(ti);
-                Self::tally(self.ix.task_signal(ti), &mut states);
-                self.consume(n, &mut hidden, &mut states, &mut seen_tasks);
+                self.covered.extend(kids.iter().copied());
                 let row = self.rows.last_mut().expect("row just pushed");
-                let chip = fold_chip(&states);
-                row.glyph = '▸';
-                row.glyph_color = chip.hot.unwrap_or(style::ACCENT);
-                row.hot = chip.hot.is_some();
-                row.title = format!("folded branch · {} items", hidden + 1);
-                row.title_dim = false;
-                row.join = None;
-                row.chips.clear();
-                row.model.clear();
-                row.agent.clear();
-                row.status = vec![Seg("folded".into(), Style::dim(style::MUTED))];
-                row.milestone = false;
-                row.fold = Some(chip);
+                let tries = if kids.len() == 1 { "try" } else { "tries" };
+                let chip = Seg(format!("▸ {} {tries} folded", kids.len()), Style::dim(style::MUTED));
+                row.fold = Some(FoldChip { hot: None, segs: vec![chip] });
                 return;
             }
-            let mut dotted: Vec<Row> = Vec::new();
-            if let Some(a) = self.ix.attempt(n) {
-                let earned = a.state.as_deref() == Some("working") || blocked;
-                let is_latest = self.ix.latest_attempt(self.pos_task(n)) == Some(n);
-                if earned && is_latest {
-                    dotted = future_rows(self.ix, task, &child_prefix, is_selected_task);
-                }
-                if is_gate && is_selected_task && is_latest {
-                    dotted.extend(fanin_rows(self.ix, task, &child_prefix));
-                }
+            // Declared next steps of a working or blocked task, and no others.
+            let live = self
+                .ix
+                .attempt(self.ix.current_node(ti))
+                .is_some_and(|a| a.state.as_deref() == Some("working"));
+            let blocked = task.state.as_deref() == Some("blocked");
+            let dotted = if is_head && (live || blocked) && self.detail != Detail::Less {
+                future_rows(task, &child_prefix, self.selected_task == Some(tid))
             } else {
-                if blocked {
-                    dotted = future_rows(self.ix, task, &child_prefix, is_selected_task);
-                }
-                if is_gate && is_selected_task {
-                    dotted.extend(fanin_rows(self.ix, task, &child_prefix));
-                }
-            }
-
+                Vec::new()
+            };
             for (j, &k) in kids.iter().enumerate() {
                 let last = j == kids.len() - 1 && dotted.is_empty();
                 self.walk(k, &child_prefix, false, last, Some(&key));
             }
             self.rows.extend(dotted);
-        }
-        fn pos_task(&self, n: NodeRef) -> usize {
-            match n {
-                NodeRef::A(ti, _) | NodeRef::T(ti) => ti,
-            }
         }
     }
 
@@ -1615,38 +1509,41 @@ pub fn build(
         if !project_seen.insert(pi) {
             return;
         }
-        let roots = scoped.get(&Some(pi)).cloned().unwrap_or_default();
-        let (mut ordinary, mut gates): (Vec<_>, Vec<_>) = roots
-            .into_iter()
-            .partition(|&n| w.ix.task_of(n).kind.as_deref() != Some("gate"));
+        let tasks = scoped.get(&Some(pi)).cloned().unwrap_or_default();
         let children = project_children.get(pi).map(Vec::as_slice).unwrap_or(&[]);
         let key = w.ix.project_key(pi);
-        let mut row = project_row(w.ix, pi, pos.row_prefix);
+        // A nested group is a branch of its parent's rail; a top-level one
+        // stands on its own.
+        let rail = if pos.is_root {
+            pos.row_prefix.to_string()
+        } else {
+            format!("{}{}", pos.row_prefix, if pos.is_last { "╰ " } else { "├ " })
+        };
+        let mut row = project_row(w.ix, pi, &rail);
         row.parent = parent.map(str::to_string);
-        row.has_kids = !ordinary.is_empty() || !gates.is_empty() || !children.is_empty();
+        row.has_kids = !tasks.is_empty() || !children.is_empty();
+        let kind = phase_kind(&project_counts(w.ix, pi));
+        let open = !(row.has_kids && w.folded.contains(&key));
+        // a canceled phase is one line; a waiting one explains itself folded
+        let explained = if open {
+            kind != PhaseKind::Canceled || w.detail == Detail::More
+        } else {
+            kind == PhaseKind::NotStarted
+        };
+        if explained && w.detail != Detail::Less && !w.quiet {
+            row.explain = w.ix.projects[pi].description_text().and_then(one_line);
+        }
         w.rows.push(row);
 
-        if w.rows.last().is_some_and(|row| row.has_kids) && w.folded.contains(&key) {
-            let mut states = [0usize; SIGNAL_KINDS];
-            let mut hidden = 0usize;
-            for ti in 0..w.ix.tasks.len() {
-                if w.ix.project_is_within(w.ix.task_project(ti), pi) {
-                    tally_signal(w.ix.task_signal(ti), &mut states);
-                }
-            }
+        if !open {
             for &n in w.all {
-                if w
-                    .ix
-                    .project_is_within(w.ix.task_project(w.ix.task_index(n)), pi)
-                    && w.covered.insert(n)
-                {
-                    hidden += 1;
+                if w.ix.project_is_within(w.ix.task_project(w.ix.task_index(n)), pi) {
+                    w.covered.insert(n);
                 }
             }
             let mut stack = children.to_vec();
             while let Some(child) = stack.pop() {
                 if project_seen.insert(child) {
-                    hidden += 1;
                     stack.extend(
                         project_children
                             .get(child)
@@ -1656,27 +1553,27 @@ pub fn build(
                 }
             }
             let row = w.rows.last_mut().expect("project row just pushed");
-            let chip = fold_chip(&states);
+            let chip = fold_chip(&project_counts(w.ix, pi));
             row.glyph = '▸';
-            row.glyph_color = chip.hot.unwrap_or(style::ACCENT);
+            row.glyph_color = chip.hot.unwrap_or(style::MUTED);
             row.hot = chip.hot.is_some();
-            row.title = format!("folded project · {} hidden", hidden);
             row.fold = Some(chip);
             return;
         }
 
-        // A project is a compact two-column scope node: its caret sits on
-        // the parent's rail and its aggregate-state node starts this scope's
-        // child rail. If a later sibling follows this project, preserve that
-        // parent rail through every row in the project subtree.
-        let prefix = format!(
-            "{}{}",
-            pos.row_prefix,
-            if pos.is_root || pos.is_last { "  " } else { "│ " }
-        );
-        let content_n = ordinary.len() + children.len() + gates.len();
+        let (tasks, joins) = w.ix.around_groups(tasks, children);
+
+        // The group's content hangs from the arrow's own column. If a later
+        // sibling follows a nested group, its parent's rail stays open
+        // through every row of the group.
+        let prefix = if pos.is_root {
+            pos.row_prefix.to_string()
+        } else {
+            format!("{}{}", pos.row_prefix, if pos.is_last { "  " } else { "│ " })
+        };
+        let content_n = tasks.len() + children.len() + joins.len();
         let mut content_i = 0usize;
-        for n in ordinary.drain(..) {
+        for n in tasks {
             content_i += 1;
             w.walk(n, &prefix, false, content_i == content_n, Some(&key));
         }
@@ -1696,7 +1593,7 @@ pub fn build(
                 project_seen,
             );
         }
-        for n in gates.drain(..) {
+        for n in joins {
             content_i += 1;
             w.walk(n, &prefix, false, content_i == content_n, Some(&key));
         }
@@ -1728,6 +1625,8 @@ pub fn build(
             hints,
             folded,
             covered: &mut covered,
+            detail: opts.detail,
+            quiet: opts.quiet,
         };
         if zoom_node.is_some() {
             for (i, &r) in walk_roots.iter().enumerate() {
@@ -1745,21 +1644,12 @@ pub fn build(
                 &mut project_seen,
             );
         } else if ix.projects.is_empty() {
-            let (ordinary, gates): (Vec<_>, Vec<_>) = walk_roots
-                .iter()
-                .copied()
-                .partition(|&n| ix.task_of(n).kind.as_deref() != Some("gate"));
-            for (i, &r) in ordinary.iter().enumerate() {
-                w.walk(r, " ", true, i + 1 == ordinary.len(), None);
-            }
-            for (i, &r) in gates.iter().enumerate() {
-                w.walk(r, " ", true, i + 1 == gates.len(), None);
+            for (i, &r) in walk_roots.iter().enumerate() {
+                w.walk(r, " ", true, i + 1 == walk_roots.len(), None);
             }
         } else {
             let root_nodes = scoped.get(&None).cloned().unwrap_or_default();
-            let (ordinary, gates): (Vec<_>, Vec<_>) = root_nodes
-                .into_iter()
-                .partition(|&n| ix.task_of(n).kind.as_deref() != Some("gate"));
+            let (ordinary, joins) = ix.around_groups(root_nodes, &top_projects);
             for (i, &r) in ordinary.iter().enumerate() {
                 w.walk(r, " ", true, i + 1 == ordinary.len(), None);
             }
@@ -1789,8 +1679,8 @@ pub fn build(
                     );
                 }
             }
-            for (i, &r) in gates.iter().enumerate() {
-                w.walk(r, " ", true, i + 1 == gates.len(), None);
+            for (i, &r) in joins.iter().enumerate() {
+                w.walk(r, " ", true, i + 1 == joins.len(), None);
             }
         }
     }
@@ -1806,44 +1696,41 @@ pub fn build(
         }
     }
 
-    // lighting: accent ink between the selection and its dependency edges
-    if let Some(sel_tid) = selected_task.as_deref() {
-        let sel_task = ix.task_by_id.get(sel_tid).map(|&ti| &tasks[ti]);
-        let is_gate = sel_task.and_then(|t| t.kind.as_deref()) == Some("gate");
-        if is_gate {
-            // light each input's last real row, tagged with the gate id
-            let inputs: Vec<String> = sel_task
-                .map(|t| t.inputs.clone().unwrap_or_else(|| t.deps.clone()))
-                .unwrap_or_default();
-            for input in &inputs {
-                if let Some(row) = rows
-                    .iter_mut()
-                    .rev()
-                    .find(|r| &r.task_id == input && !r.dotted)
-                {
-                    row.lit = true;
-                    row.tag = Some(format!("» {sel_tid}"));
-                }
+    // under a task: what a working one comes after; at the most detail, what
+    // every task comes after, and its note
+    for row in rows.iter_mut().filter(|r| !r.project && !r.dotted && !r.retry) {
+        let Some(&ti) = ix.task_by_id.get(row.task_id.as_str()) else { continue };
+        let task = &tasks[ti];
+        let finished =
+            |id: &str| ix.task_by_id.get(id).is_some_and(|&d| tasks[d].state.as_deref() == Some("done"));
+        let after: Vec<&str> = match opts.detail {
+            Detail::Normal if row.state == "working" => {
+                task.links().into_iter().filter(|&id| finished(id)).collect()
             }
-        } else {
-            // light gates this selection feeds, and » refs naming it
-            for (ti, t) in tasks.iter().enumerate() {
-                let gate = t.kind.as_deref() == Some("gate");
-                let unmet = !matches!(t.state.as_deref(), Some("done" | "canceled"));
-                let inputs = t.inputs.clone().unwrap_or_else(|| t.deps.clone());
-                if gate && unmet && inputs.iter().any(|i| i == sel_tid) {
-                    let gid = tasks[ti].id.as_deref().unwrap_or("");
-                    for row in rows.iter_mut().filter(|r| r.task_id == gid && !r.dotted) {
-                        row.lit = true;
-                    }
-                }
-            }
+            Detail::More => task.links(),
+            _ => Vec::new(),
+        };
+        let mut under = Vec::new();
+        if !after.is_empty() {
+            under.push(format!("after {}", after.join(", ")));
         }
-        // any dotted » reference row pointing at the selection lights too
+        if opts.detail == Detail::More {
+            // producers sometimes lead a note with an arrow
+            under.extend(task.note.as_deref().and_then(|n| one_line(n.trim_start_matches("⇠ "))));
+        }
+        let style = Style::dim(style::MUTED).struck(row.struck);
+        row.under = under.into_iter().map(|line| Seg(line, style)).collect();
+    }
+
+    // lighting: accent ink on what the selection takes from and feeds
+    if let Some(sel) = selected_task.as_deref() {
+        let mut linked: std::collections::HashSet<&str> =
+            ix.task_by_id.get(sel).map(|&ti| tasks[ti].links().into_iter().collect()).unwrap_or_default();
+        linked.extend(
+            tasks.iter().filter(|t| t.links().contains(&sel)).filter_map(|t| t.id.as_deref()),
+        );
         for row in rows.iter_mut() {
-            if row.dotted && row.glyph == '»' && row.name == sel_tid {
-                row.lit = true;
-            }
+            row.lit = !row.dotted && !row.retry && linked.contains(row.task_id.as_str());
         }
     }
 
@@ -1881,15 +1768,15 @@ pub fn build(
                 (Some(n), Some(s)) if n >= s => n - s,
                 _ => 0,
             };
+            let role = |name: Option<&str>| ix.role(name.unwrap_or("?"), None);
             let who = match state.as_str() {
-                "blocked" => format!("→ {}", t.unblock.as_deref().unwrap_or("?")),
-                "review" | "needs_answer" => {
-                    format!("→ {}", t.owner.as_deref().unwrap_or("?"))
-                }
-                _ => t.owner.clone().unwrap_or_default(),
+                "blocked" => format!("→ {}", role(t.unblock.as_deref())),
+                "review" | "needs_answer" => format!("→ {}", role(t.owner.as_deref())),
+                _ => role(t.owner.as_deref().or(Some(""))),
             };
             QueueItem {
                 task_id: t.id.clone().unwrap_or_default(),
+                kind: t.kind.clone().unwrap_or_default(),
                 state,
                 label: t.title.clone().unwrap_or_default(),
                 minutes,
@@ -1953,46 +1840,88 @@ pub fn build(
         })
     });
 
-    // summary band: opt-in through run.purpose or a top-level description
-    let purpose = doc
+    let purpose: Vec<String> = doc
         .run
         .as_ref()
         .and_then(|r| r.purpose_text())
-        .map(purpose_lines)
-        .unwrap_or_default();
-    let described = ix
-        .projects
-        .iter()
-        .enumerate()
-        .any(|(pi, p)| {
-            ix.project_parent(pi).is_none() && p.description_text().and_then(one_line).is_some()
-        });
-    let phase_summary = if purpose.is_empty() && !described {
-        Vec::new()
-    } else {
-        phase_summary(&ix)
-    };
+        .and_then(one_line)
+        .into_iter()
+        .collect();
 
     Scene {
         rows,
         queue,
         run_title,
         run_meta,
+        run_counts,
         selected_task,
         zoom,
         purpose,
-        phase_summary,
         band_rows: None,
+        detail: opts.detail,
         team: None,
         team_rows: None,
+        column_rows: None,
+        anim: None,
     }
 }
 
 // ── row constructors ────────────────────────────────────────────────
 
-fn ev_seg(evidence: Option<&str>) -> Seg {
-    let (g, c) = style::evidence(evidence.unwrap_or("asserted"));
-    Seg(g.to_string(), Style::fg(c))
+/// The row for a task. With retries it carries the task's current facts
+/// under the task's own id.
+fn head_row(
+    ix: &Ix,
+    ti: usize,
+    rail: &str,
+    reentry: bool,
+    now_min: Option<i64>,
+    hints: Option<&Hints>,
+) -> Row {
+    let head = ix.head(ti);
+    let latest = ix.latest_attempt(ti).filter(|_| head == NodeRef::T(ti) && !needs_current_stub(&ix.tasks[ti]));
+    let Some(latest) = latest else {
+        return node_row(ix, head, rail, reentry, now_min, hints);
+    };
+    let task = &ix.tasks[ti];
+    let mut row = node_row(ix, latest, rail, false, now_min, hints);
+    row.key = ix.key_of(head);
+    row.name = task.id.clone().unwrap_or_default();
+    row.title = task.title.clone().unwrap_or_default();
+    row.title_dim = false;
+    row.selectable = ix.node_selectable(head);
+    row.alias = ix.order[ti].first().map(|&ai| ix.key_of(NodeRef::A(ti, ai)));
+    row.set_struck(row.state == "canceled");
+    row
+}
+
+/// A later try under its task: `try 2` and why it exists.
+fn retry_row(
+    ix: &Ix,
+    n: NodeRef,
+    rail: &str,
+    reentry: bool,
+    now_min: Option<i64>,
+    hints: Option<&Hints>,
+) -> Row {
+    let mut row = node_row(ix, n, rail, reentry, now_min, hints);
+    row.retry = true;
+    let ti = ix.task_index(n);
+    let finished = ix.attempt(n).and_then(|a| a.state.as_deref()) == Some("done");
+    if finished && matches!(row.state.as_str(), "merged" | "live" | "needs_answer") {
+        row.state = "done".into();
+    }
+    row.status = status_words(ix, ti, n, &row.state, false);
+    if let Some(a) = ix.attempt(n) {
+        row.name = format!("try {}", a.n.unwrap_or(1));
+        row.title = a
+            .cause
+            .as_ref()
+            .and_then(|c| c.reason.clone())
+            .or_else(|| a.outcome.as_ref().and_then(|o| o.reason.clone()))
+            .unwrap_or_default();
+    }
+    row
 }
 
 fn node_row(
@@ -2004,6 +1933,7 @@ fn node_row(
     hints: Option<&Hints>,
 ) -> Row {
     let task = ix.task_of(n);
+    let ti = ix.task_index(n);
     let tid = task.id.as_deref().unwrap_or("?");
     let kind = task.kind.as_deref().unwrap_or("");
     let mut row = Row::blank(&ix.key_of(n), tid, "");
@@ -2012,230 +1942,77 @@ fn node_row(
     row.selectable = ix.node_selectable(n);
     row.name = ix.display_name(n);
     row.title = task.title.clone().unwrap_or_default();
-    row.milestone = kind == "gate";
+    row.kind = kind.to_string();
 
-    if let Some(a) = ix.attempt(n) {
+    let attempt = ix.attempt(n);
+    let signal = effective_state(ix, n);
+    // work that is finished keeps its filled mark while it waits on you
+    let mark = if signal == "needs_answer" && task.state.as_deref() == Some("done") {
+        "done"
+    } else {
+        signal.as_str()
+    };
+    row.glyph = style::state_glyph(mark);
+    row.glyph_color = style::state_color(mark);
+    row.hot = matches!(signal.as_str(), "working" | "blocked" | "lost" | "review" | "needs_answer");
+    row.status = status_words(ix, ti, n, &signal, ix.current_node(ti) == n);
+    row.title_dim = matches!(signal.as_str(), "failed" | "rejected" | "canceled");
+    row.agent = match attempt {
+        Some(a) => a.actor.clone().unwrap_or_default(),
+        None => task.owner.clone().unwrap_or_default(),
+    };
+    if signal == "blocked" {
+        let unblock = ix.role(task.unblock.as_deref().unwrap_or("?"), None);
+        row.status_note = vec![Seg(format!("→ {unblock}"), Style::bold(style::BLOCKED))];
+    }
+
+    if let Some(a) = attempt {
         let st = a.state.as_deref().unwrap_or("queued");
-        row.state = st.to_string();
         row.model = a.model.clone().unwrap_or_default();
-        row.agent = a.actor.clone().unwrap_or_default();
-        row.glyph = style::state_glyph(st);
-        row.glyph_color = style::state_color(st);
-        row.hot = matches!(st, "working" | "blocked" | "lost");
-        let ev = a.outcome.as_ref().and_then(|o| o.evidence.as_deref());
-        match st {
-            "done" => {
-                let word = if matches!(kind, "review" | "test") { "pass " } else { "done " };
-                row.status = vec![Seg(word.into(), Style::fg(style::DONE)), ev_seg(ev)];
-            }
-            "failed" => {
-                let col = if kind == "review" { style::REJECTED } else { style::FAILED };
-                row.glyph_color = col;
-                row.status = vec![Seg("fail ".into(), Style::fg(col)), ev_seg(ev)];
-                row.title_dim = true;
-                // name the wound inline, dimmed, like the reference
-                if let Some(reason) = a.outcome.as_ref().and_then(|o| o.reason.as_deref()) {
-                    row.title = format!("{} · {}", row.title, reason);
-                }
-            }
-            "rejected" => {
-                row.status = vec![Seg("sent back".into(), Style::bold(style::REJECTED))];
-                row.title_dim = true;
-            }
-            "working" => {
-                let mut segs = vec![Seg("working".into(), Style::bold(style::WORKING))];
-                if let (Some(nw), Some(lo)) = (
-                    now_min,
-                    a.liveness
-                        .as_ref()
-                        .and_then(|l| l.last_output_at.as_deref())
-                        .and_then(parse_min),
-                ) {
-                    if nw - lo >= 5 {
-                        segs.push(Seg(
-                            format!(" {}m silent", nw - lo),
-                            Style::bold(style::BLOCKED),
-                        ));
-                    }
-                }
-                row.status = segs; // progress lives in the focus card
-            }
-            "lost" => {
-                row.status = vec![Seg("LOST".into(), Style::bold(style::BLOCKED))];
-            }
-            "settled_unverified" => {
-                row.status = vec![Seg("unverified".into(), Style::fg(style::EV_HEURISTIC))];
-            }
-            "queued" => {
-                row.status = queued_status(ix, ix.task_index(n));
-            }
-            _ => {
-                row.status = vec![Seg("queued".into(), Style::dim(style::QUEUED))];
+        if matches!(signal.as_str(), "failed" | "rejected") {
+            row.glyph_color = row.status.first().and_then(|s| s.1.fg).unwrap_or(row.glyph_color);
+            // name the wound inline, dimmed, like the reference
+            if let Some(reason) = a.outcome.as_ref().and_then(|o| o.reason.as_deref()) {
+                row.title = format!("{} · {}", row.title, reason);
             }
         }
-        // the task's blocked/review outranks a live attempt's working/queued
-        // for display (CONTRACT §1): the block is the fact that needs eyes,
-        // and a review row must say who holds the ball
-        if matches!(st, "working" | "queued") {
-            match task.state.as_deref() {
-                Some("blocked") => {
-                    row.glyph = style::state_glyph("blocked");
-                    row.glyph_color = style::state_color("blocked");
-                    row.hot = true;
-                    row.status = vec![
-                        Seg("BLOCKED ".into(), Style::bold(style::BLOCKED)),
-                        Seg(
-                            format!("→ {}", task.unblock.as_deref().unwrap_or("?")),
-                            Style::bold(style::BLOCKED),
-                        ),
-                    ];
-                }
-                Some("review") => {
-                    row.glyph = style::state_glyph("review");
-                    row.glyph_color = style::state_color("review");
-                    row.hot = true;
-                    row.status = vec![
-                        Seg("review ".into(), Style::bold(style::REVIEW)),
-                        Seg(
-                            format!("→ {}", task.owner.as_deref().unwrap_or("?")),
-                            Style::bold(style::REVIEW),
-                        ),
-                    ];
-                }
-                _ => {}
+        if signal == "working" {
+            if let (Some(now), Some(last)) = (
+                now_min,
+                a.liveness.as_ref().and_then(|l| l.last_output_at.as_deref()).and_then(parse_min),
+            ) {
+                if now - last >= 5 {
+                    let silent = format!("{}m silent", now - last);
+                    row.status_note.push(Seg(silent, Style::bold(style::BLOCKED)));
+                } // progress lives in the focus card
             }
         }
         // herdr overlay: a live attempt whose locator pane no longer exists.
         // Claimed only while the link is connected — no herdr, no claim.
         if matches!(st, "working" | "queued" | "lost") {
-            if let (Some(h), Some(p)) =
-                (hints, a.locator.as_ref().and_then(|l| l.pane.as_deref()))
-            {
+            if let (Some(h), Some(p)) = (hints, a.locator.as_ref().and_then(|l| l.pane.as_deref())) {
                 if h.pane(p) == Some(None) {
-                    row.status.push(Seg(" ⚠ pane gone".into(), Style::bold(style::BLOCKED)));
+                    row.status_note.push(Seg("⚠ pane gone".into(), Style::bold(style::BLOCKED)));
                     row.hot = true;
                 }
             }
         }
-        let projected = effective_state(ix, n);
-        if matches!(st, "queued" | "working") && projected != st {
-            row.state = projected.clone();
-            row.glyph = style::state_glyph(&projected);
-            row.glyph_color = style::state_color(&projected);
-            row.hot = matches!(projected.as_str(), "blocked" | "review" | "needs_answer");
-            if matches!(
-                projected.as_str(),
-                "waiting" | "ready" | "unassigned" | "needs_answer"
-            ) {
-                row.status = queued_status(ix, ix.task_index(n));
-            }
-        }
-    } else {
-        // task stub (no attempts yet)
-        let st = if task.state.as_deref() == Some("canceled") {
-            "canceled"
-        } else {
-            ix.task_signal(ix.task_index(n))
-        };
-        row.state = st.to_string();
-        row.glyph = style::state_glyph(st);
-        row.glyph_color = style::state_color(st);
-        row.agent = task.owner.clone().unwrap_or_default();
-        row.hot = matches!(st, "blocked" | "review");
-        row.title_dim = matches!(st, "queued" | "canceled");
-        match st {
-            "blocked" => {
-                row.status = vec![
-                    Seg("BLOCKED ".into(), Style::bold(style::BLOCKED)),
-                    Seg(
-                        format!("→ {}", task.unblock.as_deref().unwrap_or("?")),
-                        Style::bold(style::BLOCKED),
-                    ),
-                ];
-            }
-            "review" => {
-                row.status = vec![
-                    Seg("review ".into(), Style::bold(style::REVIEW)),
-                    Seg(
-                        format!("→ {}", task.owner.as_deref().unwrap_or("?")),
-                        Style::bold(style::REVIEW),
-                    ),
-                ];
-            }
-            "canceled" => {
-                row.status = vec![Seg("canceled".into(), Style::dim(style::MUTED))];
-            }
-            "queued" | "waiting" | "ready" | "unassigned" | "needs_answer" => {
-                row.status = queued_status(ix, ix.task_index(n));
-            }
-            _ => {
-                row.status = vec![Seg("queued".into(), Style::dim(style::QUEUED))];
-            }
-        }
     }
-    // Gate: a state-bearing join strip on every gate row, attempted or not
-    // (F2). Exact input ids unroll on selection; at rest the ordered marks
-    // make the many-to-one topology and stream state visible at a glance.
-    // waits/ready only replaces the state word before the gate has an attempt.
-    if kind == "gate" {
-        let inputs = task.inputs.clone().unwrap_or_else(|| task.deps.clone());
-        if !inputs.is_empty() {
-            let mut states = Vec::with_capacity(inputs.len());
-            for input in &inputs {
-                let ist = ix
-                    .task_by_id
-                    .get(input.as_str())
-                    .map(|&ti| ix.task_signal(ti))
-                    .unwrap_or("invalid");
-                states.push(ist.to_string());
-            }
-            row.join = Some(GateJoin { states });
-            row.glyph = style::state_glyph("working");
-            if ix.attempt(n).is_none() && row.state == "queued" {
-                row.status = queued_status(ix, ix.task_index(n));
-            }
-        }
-    }
-    // annotations off the primary tree, on the task's first row only:
-    // extra deps beyond the one the rail draws (F15) and the task note
-    // (F16) — dim ⇠ ink, the reference's off-tree grammar
-    let first_row = match n {
-        NodeRef::T(_) => true,
-        NodeRef::A(..) => ix.attempt(n).map(|a| a.n.unwrap_or(1) <= 1).unwrap_or(true),
-    };
-    if first_row {
-        if kind != "gate" {
-            let this_ti = ix.task_index(n);
-            for (di, d) in task.deps.iter().enumerate() {
-                let cross_project = ix
-                    .task_by_id
-                    .get(d.as_str())
-                    .is_some_and(|&dep_ti| !ix.same_project(this_ti, dep_ti));
-                if di > 0 || cross_project {
-                    row.chips.push(Seg(format!("⇠ {d} "), Style::dim(style::MUTED)));
-                }
-            }
-        }
-        if let Some(note) = task.note.as_deref() {
-            // producers sometimes write the ⇠ themselves; one is enough
-            let note = note.trim_start_matches("⇠ ");
-            row.chips.push(Seg(format!("⇠ {note} "), Style::dim(style::MUTED)));
-        }
-        if let Some(criteria) = task.criteria.as_deref() {
-            row.chips.push(Seg(format!("✓ {criteria} "), Style::dim(style::MUTED)));
-        }
-    }
+    row.state = signal;
+    row.set_struck(row.state == "canceled");
     row
 }
 
 /// Dotted future rows for a live attempt, from declared policy only.
 /// At rest: first-level futures (no `after`). Selected: the whole chain,
 /// `after`-nesting drawn one rail step deeper each link.
-fn future_rows(ix: &Ix, task: &Task, prefix: &str, unroll: bool) -> Vec<Row> {
+fn future_rows(task: &Task, prefix: &str, unroll: bool) -> Vec<Row> {
     let Some(policy) = &task.policy else { return Vec::new() };
     let tid = task.id.as_deref().unwrap_or("");
+    // a future naming an existing task is a link, not something under this
+    // one: the details list it
     let firsts: Vec<usize> = (0..policy.futures.len())
-        .filter(|&i| policy.futures[i].after.is_none())
+        .filter(|&i| policy.futures[i].after.is_none() && policy.futures[i].reference.is_none())
         .collect();
     let mut out = Vec::new();
 
@@ -2258,7 +2035,7 @@ fn future_rows(ix: &Ix, task: &Task, prefix: &str, unroll: bool) -> Vec<Row> {
     };
 
     let shown: Vec<usize> = if unroll {
-        (0..policy.futures.len()).collect()
+        (0..policy.futures.len()).filter(|&i| policy.futures[i].reference.is_none()).collect()
     } else {
         firsts.clone()
     };
@@ -2275,32 +2052,7 @@ fn future_rows(ix: &Ix, task: &Task, prefix: &str, unroll: bool) -> Vec<Row> {
                 _ => Seg(format!("if {}", streak_marks(f.streak)), Style::fg(style::REJECTED)),
             }
         };
-        if let Some(target) = f.reference.as_deref() {
-            let ttitle = ix
-                .task_by_id
-                .get(target)
-                .and_then(|&ti| ix.tasks[ti].title.as_deref())
-                .unwrap_or("");
-            // titles carry a "kind: " prefix; the » row already names its
-            // target, so the doubled prefix reads as stutter (F21)
-            let ttitle = ttitle.split_once(": ").map(|(_, t)| t).unwrap_or(ttitle);
-            let towner = ix
-                .task_by_id
-                .get(target)
-                .and_then(|&ti| ix.tasks[ti].owner.as_deref())
-                .unwrap_or("");
-            let mut row = Row::blank(&format!("{tid}»{target}"), tid, "future");
-            row.rail = rail;
-            row.dotted = true;
-            row.glyph = '»';
-            row.glyph_color = style::ACCENT;
-            row.name = target.to_string();
-            row.title = format!("pass ⇒ unblocks: {ttitle}");
-            row.title_dim = true;
-            row.agent = towner.to_string();
-            row.status = vec![cond];
-            out.push(row);
-        } else if let Some(node) = &f.node {
+        if let Some(node) = &f.node {
             let nid = node.id.clone().unwrap_or_default();
             let loopy = f.loop_back.unwrap_or(false);
             let mut row = Row::blank(&nid, tid, "future");
@@ -2315,6 +2067,10 @@ fn future_rows(ix: &Ix, task: &Task, prefix: &str, unroll: bool) -> Vec<Row> {
             let predicted = node.attribution.as_deref() == Some("predicted");
             let actor = node.actor.clone().unwrap_or_default();
             row.agent = if predicted { format!("≈ {actor}") } else { actor };
+            // no detail view names a future's actor, so its note does
+            if !row.agent.is_empty() {
+                row.chips.push(Seg(row.agent.clone(), Style::dim(style::GHOST)));
+            }
             row.status = vec![cond];
             if let Some(src) = f.source.as_deref() {
                 let _ = src; // provenance shown in the focus card, not the row
@@ -2325,49 +2081,222 @@ fn future_rows(ix: &Ix, task: &Task, prefix: &str, unroll: bool) -> Vec<Row> {
     out
 }
 
-/// Selected gate: fan-in unrolls as dotted reference rows — inputs with
-/// their live glyphs, the blocker marked `holds`.
-fn fanin_rows(ix: &Ix, task: &Task, prefix: &str) -> Vec<Row> {
-    let tid = task.id.as_deref().unwrap_or("");
-    let inputs = task.inputs.clone().unwrap_or_else(|| task.deps.clone());
-    let mut out = Vec::new();
-    for (i, input) in inputs.iter().enumerate() {
-        let Some(&ti) = ix.task_by_id.get(input.as_str()) else { continue };
-        let it = &ix.tasks[ti];
-        let ist = it.state.as_deref().unwrap_or("queued");
-        let met = ist == "done";
-        let lead = if i == inputs.len() - 1 { '╰' } else { '├' };
-        let current = ix.current_node(ti);
-        let name = ix.display_name(current);
-        let ev = ix
-            .attempt(current)
-            .and_then(|a| a.outcome.as_ref())
-            .and_then(|o| o.evidence.as_deref());
-        let mut row = Row::blank(&format!("{tid}←{input}"), tid, "ref");
-        row.rail = format!("{prefix}{lead}┄");
-        row.dotted = true;
-        row.glyph = style::state_glyph(ist);
-        row.glyph_color = style::state_color(ist);
-        row.hot = !met;
-        row.name = name;
-        row.title = it.title.clone().unwrap_or_default();
-        row.title_dim = met;
-        row.model = String::new();
-        row.agent = it.owner.clone().unwrap_or_default();
-        row.status = if met {
-            let (g, c) = style::evidence(ev.unwrap_or("asserted"));
-            vec![Seg(format!("in {g}"), Style::dim(c))]
-        } else {
-            vec![Seg("holds".into(), Style::bold(style::state_color(ist)))]
-        };
-        out.push(row);
-    }
-    out
-}
-
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// Groups, a dependency listed after its dependent, a gate with two
+    /// inputs, and a task with a retry.
+    fn layout_doc() -> Doc {
+        serde_json::from_value(serde_json::json!({
+            "dagr": 3,
+            "run": {"id": "layout"},
+            "projects": [{"id": "one", "title": "One"}, {"id": "two", "title": "Two"}],
+            "tasks": [
+                {"id": "G", "title": "Join", "kind": "gate", "project": "one", "state": "queued",
+                 "deps": ["B"], "inputs": ["B", "C"]},
+                {"id": "B", "title": "Second", "project": "one", "state": "queued", "deps": ["A"]},
+                {"id": "A", "title": "First", "project": "one", "state": "done", "deps": [], "attempts": [
+                    {"id": "A·a1", "n": 1, "state": "rejected", "actor": "w"},
+                    {"id": "A·a2", "n": 2, "state": "done", "actor": "w",
+                     "cause": {"type": "sent_back", "ref": "A·a1", "reason": "tests missing"}}]},
+                {"id": "C", "title": "Third", "project": "one", "state": "done", "deps": [],
+                 "attempts": [{"id": "C·a1", "n": 1, "state": "done", "actor": "w"}]},
+                {"id": "D", "title": "Elsewhere", "project": "two", "state": "queued", "deps": ["B"],
+                 "policy": {"futures": [{"on": "pass", "ref": "G"}]}}
+            ]
+        }))
+        .unwrap()
+    }
+
+    fn drawn_rows(doc: &Doc, selected: Option<&str>, opts: &ViewOpts) -> Vec<(String, String)> {
+        build(doc, selected, None, None, opts).rows.iter().map(|r| (r.rail.clone(), r.name.clone())).collect()
+    }
+
+    fn pairs(rows: &[(&str, &str)]) -> Vec<(String, String)> {
+        rows.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect()
+    }
+
+    #[test]
+    fn indent_means_belongs_to_and_tasks_follow_their_dependencies() {
+        let doc = layout_doc();
+        // every task one level under its group, inputs before dependents, a
+        // retry under its task
+        let expected = pairs(&[
+            ("", "one"), ("├ ", "A"), ("│ ╰ ", "try 2"), ("├ ", "B"), ("├ ", "C"), ("╰ ", "G"),
+            ("", "two"), ("╰ ", "D"),
+        ]);
+        assert_eq!(drawn_rows(&doc, None, &ViewOpts::default()), expected);
+        // selecting a gate adds no rows: its links are lit instead
+        assert_eq!(drawn_rows(&doc, Some("G"), &ViewOpts::default()), expected);
+    }
+
+    #[test]
+    fn a_selection_lights_its_inputs_and_its_dependents() {
+        let doc = layout_doc();
+        let lit = |selected: &str| {
+            build(&doc, Some(selected), None, None, &ViewOpts::default())
+                .rows
+                .iter()
+                .filter(|r| r.lit)
+                .map(|r| r.name.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(lit("B"), ["A", "G", "D"]);
+        assert_eq!(lit("G"), ["B", "C"]);
+    }
+
+    #[test]
+    fn the_task_row_keeps_its_own_state_over_its_tries_and_folds_them() {
+        let doc = layout_doc();
+        let scene = build(&doc, None, None, None, &ViewOpts::default());
+        let head = scene.rows.iter().find(|r| r.name == "A").unwrap();
+        assert_eq!((head.key.as_str(), head.state.as_str(), head.title.as_str()), ("A", "done", "First"));
+        let retry = scene.rows.iter().find(|r| r.name == "try 2").unwrap();
+        assert_eq!((retry.key.as_str(), retry.title.as_str()), ("A·a2", "tests missing"));
+        assert_eq!(ancestors(&doc, "A·a2"), ["A", "project:one"]);
+        assert_eq!(ancestors(&doc, "A·a1"), ["A", "project:one"], "the first try is the task row");
+
+        let folded: std::collections::HashSet<String> = ["A".to_string()].into();
+        let scene = build(&doc, None, None, None, &ViewOpts { zoom: None, folded: Some(&folded), ..Default::default() });
+        let head = scene.rows.iter().find(|r| r.name == "A").unwrap();
+        assert_eq!((head.glyph, head.title.as_str()), (style::state_glyph("done"), "First"));
+        assert!(head.fold.as_ref().unwrap().segs.iter().any(|Seg(t, _)| t.contains("1 try folded")));
+        assert!(scene.rows.iter().all(|r| r.name != "try 2"));
+    }
+
+    /// One task per status word.
+    pub(crate) fn words_doc() -> Doc {
+        let sent = serde_json::json!({"id": "L-1", "version": 2, "delivery_id": "d2",
+            "recipient": {"provider": "claude", "session_id": "s-1"}});
+        let receipt = |accepts: bool, version: u64, delivery: &str| {
+            serde_json::json!({"kind": "received", "accepts": accepts, "assignment_id": "L-1",
+                "version": version, "delivery_id": delivery, "recipient_session": "s-1"})
+        };
+        let done = |id: &str, delivery: serde_json::Value| {
+            serde_json::json!({"id": id, "title": id, "state": "done", "delivery": delivery, "attempts": [
+                {"id": format!("{id}·a1"), "n": 1, "state": "done", "outcome": {"result": "done", "evidence": "verified"}}]})
+        };
+        let sent_task = |id: &str, state: &str, receipts: Vec<serde_json::Value>| {
+            serde_json::json!({"id": id, "title": id, "state": state, "attempts": [
+                {"id": format!("{id}·a1"), "n": 1, "state": state, "actor": "w-1",
+                 "assignment": sent, "receipts": receipts}]})
+        };
+        let mut tasks = vec![
+            serde_json::json!({"id": "OPEN", "title": "open", "state": "queued", "owner": "w-1"}),
+            serde_json::json!({"id": "K", "title": "k", "state": "queued"}),
+            serde_json::json!({"id": "WAITS", "title": "waits", "kind": "gate", "state": "queued",
+                "deps": ["OPEN", "PLAIN"], "inputs": ["K", "OPEN"]}),
+            sent_task("SENT", "queued", vec![receipt(false, 2, "d2")]),
+            sent_task("OLD", "working", vec![receipt(true, 1, "d1")]),
+            sent_task("TAKEN", "working", vec![receipt(false, 2, "d2"), receipt(true, 2, "d2")]),
+            serde_json::json!({"id": "BARE", "title": "bare", "state": "working", "attempts": [
+                {"id": "BARE·a1", "n": 1, "state": "working", "actor": "stranger"}]}),
+            serde_json::json!({"id": "REVIEW", "title": "review", "state": "review", "owner": "r-1", "attempts": [
+                {"id": "REVIEW·a1", "n": 1, "state": "working", "actor": "w-1"}]}),
+            serde_json::json!({"id": "BLOCK", "title": "block", "state": "blocked", "unblock": "r-1"}),
+            serde_json::json!({"id": "FAIL", "title": "fail", "state": "failed", "attempts": [
+                {"id": "FAIL·a1", "n": 1, "state": "failed"}]}),
+            serde_json::json!({"id": "GONE", "title": "gone", "state": "canceled"}),
+            serde_json::json!({"id": "ASK", "title": "ask", "kind": "question", "state": "queued"}),
+            done("PLAIN", serde_json::Value::Null),
+            done("TOMERGE", serde_json::json!({"needs": "merge"})),
+            done("CLAIMED", serde_json::json!({"needs": "install"})),
+            done("MERGED", serde_json::json!({"merged": "PR #1"})),
+            done("TOINSTALL", serde_json::json!({"merged": "PR #1", "needs": "install"})),
+            done("LIVE", serde_json::json!({"merged": "PR #1", "installed": "0.4.4"})),
+            done("APPROVE", serde_json::json!({"needs": "approval", "merged": "PR #1"})),
+        ];
+        tasks.iter_mut().for_each(|t| t["project"] = "P".into());
+        serde_json::from_value(serde_json::json!({
+            "dagr": 3,
+            "run": {"id": "words"},
+            "projects": [{"id": "P", "title": "All"}],
+            "team": [{"role": "Writer", "agent": "w-1"}, {"role": "Reviewer", "agent": "r-1"}],
+            "tasks": tasks
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn a_try_says_what_became_of_it_and_a_queue_label_keeps_its_words() {
+        let mut doc = words_doc();
+        let tasks = doc.tasks.as_mut().unwrap();
+        let task = tasks.iter_mut().find(|t| t.id.as_deref() == Some("LIVE")).unwrap();
+        task.attempts.push(
+            serde_json::from_value(serde_json::json!({"id": "LIVE·a2", "n": 2, "state": "done"})).unwrap(),
+        );
+        let blocked = tasks.iter_mut().find(|t| t.id.as_deref() == Some("BLOCK")).unwrap();
+        blocked.title = Some("Shopping list: group items by aisle".into());
+        blocked.kind = Some("impl".into());
+        let scene = build(&doc, None, None, None, &ViewOpts::default());
+        let words = |key: &str| -> String {
+            scene.rows.iter().find(|r| r.key == key).unwrap().status.iter().map(|s| s.0.as_str()).collect()
+        };
+        assert_eq!(words("LIVE"), "live");
+        assert_eq!(words("LIVE·a2"), "done");
+        let item = scene.queue.iter().find(|q| q.task_id == "BLOCK").unwrap();
+        assert_eq!(item.kind, "impl");
+        assert_eq!(item.label, "Shopping list: group items by aisle");
+    }
+
+    #[test]
+    fn every_state_has_one_status_word() {
+        let scene = build(&words_doc(), None, None, None, &ViewOpts::default());
+        let text = |segs: &[Seg]| segs.iter().map(|s| s.0.as_str()).collect::<String>();
+        let row = |id: &str| scene.rows.iter().find(|r| r.name == id).unwrap_or_else(|| panic!("{id}"));
+        let done = style::state_glyph("done");
+        let open = style::state_glyph("unclaimed");
+        let working = style::state_glyph("working");
+        for (id, words, glyph) in [
+            ("OPEN", "unclaimed", open),
+            ("WAITS", "waits OPEN, K", open),
+            ("SENT", "waits reply · Writer", open),
+            ("OLD", "waits reply · Writer", open),
+            ("TAKEN", "working · Writer", working),
+            ("BARE", "working · stranger", working),
+            ("REVIEW", "waits review · Reviewer", open),
+            ("BLOCK", "blocked", '■'),
+            ("FAIL", "failed", '✗'),
+            ("GONE", "canceled", '×'),
+            ("ASK", "waits you", open),
+            ("PLAIN", "done", done),
+            ("TOMERGE", "done · waits merge", done),
+            ("CLAIMED", "done", done),
+            ("MERGED", "merged", done),
+            ("TOINSTALL", "merged · waits install", done),
+            ("LIVE", "live", done),
+            ("APPROVE", "waits you", done),
+        ] {
+            assert_eq!((text(&row(id).status).as_str(), row(id).glyph), (words, glyph), "{id}");
+        }
+        assert_eq!(text(&row("BLOCK").status_note), "→ Reviewer");
+        let role = row("TAKEN").status.last().unwrap();
+        assert_eq!(role.1.fg, Some(style::WORKING), "the role is blue");
+        let open_row = row("OPEN");
+        assert_ne!(open_row.glyph_color, style::DONE, "green means finished");
+        assert!(open_row.status.iter().all(|s| s.1.fg != Some(style::DONE)), "green means finished");
+        assert!(scene.rows.iter().all(|r| r.glyph != '◎'));
+        // the group counts with the same words
+        assert_eq!(
+            text(&row("P").status),
+            "1 blocked · 1 waits review · 2 waits you · 2 working · 1 waiting · 2 unclaimed · \
+             2 waits reply · 1 failed · 1 canceled · 3 done · 2 merged · 1 live"
+        );
+        assert!(scene.queue.iter().any(|q| q.task_id == "APPROVE" && q.state == "needs_answer"));
+    }
+
+    #[test]
+    fn z_folds_settled_groups_and_settled_tries() {
+        let mut raw = layout_doc();
+        assert_eq!(settled_roots(&raw), ["A"]);
+        for task in raw.tasks.as_mut().unwrap() {
+            if task.project.as_deref() == Some("one") {
+                task.state = Some("done".into());
+            }
+        }
+        assert_eq!(settled_roots(&raw), ["project:one"]);
+    }
 
     /// A·a1 ── B·a1 ── D (stub, done)
     ///      ╰─ C·a1 (working attempt, task blocked)
@@ -2408,38 +2337,11 @@ mod tests {
     }
 
     #[test]
-    fn the_full_walk_emits_every_node_with_parents() {
+    fn the_full_walk_emits_every_task_as_its_own_root() {
         let doc = mini();
         let scene = build(&doc, None, None, None, &ViewOpts::default());
-        assert_eq!(keys(&scene), ["A·a1", "B·a1", "D", "C·a1"]);
-        let by_key = |k: &str| scene.rows.iter().find(|r| r.key == k).unwrap();
-        assert_eq!(by_key("A·a1").parent, None);
-        assert_eq!(by_key("B·a1").parent.as_deref(), Some("A·a1"));
-        assert_eq!(by_key("D").parent.as_deref(), Some("B·a1"));
-        assert!(by_key("A·a1").has_kids && by_key("B·a1").has_kids);
-        assert!(!by_key("D").has_kids);
-    }
-
-    #[test]
-    fn all_queued_dependencies_render_as_a_connected_spine() {
-        let doc = queued_tasks(serde_json::json!([
-            {"id": "A", "title": "a", "state": "queued", "deps": [], "attempts": []},
-            {"id": "B", "title": "b", "state": "queued", "deps": ["A"], "attempts": []},
-            {"id": "C", "title": "c", "state": "queued", "deps": ["B"], "attempts": []}
-        ]));
-
-        let scene = build(&doc, None, None, None, &ViewOpts::default());
-        assert_eq!(keys(&scene), ["A", "B", "C"]);
-        assert_eq!(scene.rows.iter().map(|r| r.parent.as_deref()).collect::<Vec<_>>(), [
-            None,
-            Some("A"),
-            Some("B"),
-        ]);
-        assert_eq!(scene.rows.iter().map(|r| r.rail.as_str()).collect::<Vec<_>>(), [
-            " ",
-            " ╰─",
-            "   ╰─",
-        ]);
+        assert_eq!(keys(&scene), ["A·a1", "B·a1", "C·a1", "D"]);
+        assert!(scene.rows.iter().all(|r| r.parent.is_none() && !r.has_kids && r.rail == " "));
     }
 
     #[test]
@@ -2451,48 +2353,16 @@ mod tests {
         ]));
 
         let full = build(&doc, None, None, None, &ViewOpts::default());
-        assert_eq!(keys(&full), ["A", "B", "C"], "rootless cycles fall back to flat rows");
-        assert_eq!(ancestors(&doc, "A"), ["C", "B", "A"], "ancestor walk stops at the cycle");
-
-        let zoomed = build(
-            &doc,
-            None,
-            None,
-            None,
-            &ViewOpts { zoom: Some("A"), folded: None },
-        );
-        assert_eq!(keys(&zoomed), ["A", "B", "C"], "zoomed cycle visits each node once");
+        assert_eq!(keys(&full), ["A", "B", "C"], "a cycle keeps record order");
+        assert!(ancestors(&doc, "A").is_empty());
 
         let fold_set: std::collections::HashSet<String> = ["A".to_string()].into();
-        let folded_scene = build(
-            &doc,
-            None,
-            None,
-            None,
-            &ViewOpts { zoom: Some("A"), folded: Some(&fold_set) },
-        );
-        assert_eq!(keys(&folded_scene), ["A"]);
-        assert_eq!(folded_scene.rows[0].name, "A");
-        assert!(folded_scene.rows[0].title.contains("3 items"));
+        let zoomed = build(&doc, None, None, None, &ViewOpts { zoom: Some("A"), folded: Some(&fold_set), ..Default::default() });
+        assert_eq!(keys(&zoomed), ["A"]);
     }
 
     #[test]
-    fn attempted_dependency_remains_the_parent_of_a_queued_stub() {
-        let doc = queued_tasks(serde_json::json!([
-            {"id": "A", "title": "a", "state": "done", "deps": [], "attempts": [
-                {"id": "A·a1", "n": 1, "state": "done", "started_at": "2026-08-16T10:00:00Z"}
-            ]},
-            {"id": "B", "title": "b", "state": "queued", "deps": ["A"], "attempts": []}
-        ]));
-
-        let scene = build(&doc, None, None, None, &ViewOpts::default());
-        assert_eq!(keys(&scene), ["A·a1", "B"]);
-        assert_eq!(scene.rows[1].parent.as_deref(), Some("A·a1"));
-        assert_eq!(scene.rows[1].rail, " ╰─");
-    }
-
-    #[test]
-    fn all_stub_fanin_is_a_scope_milestone_not_a_lane_child() {
+    fn all_stub_fanin_is_listed_after_its_lanes_not_inside_one() {
         let doc = queued_tasks(serde_json::json!([
             {"id": "R", "title": "root", "state": "queued", "deps": [], "attempts": []},
             {"id": "A1", "title": "lane a plan", "state": "queued", "deps": ["R"], "attempts": []},
@@ -2508,15 +2378,8 @@ mod tests {
         assert_eq!(keys(&scene), ["R", "A1", "A2", "B1", "B2", "G", "OUT"]);
         let gate = scene.rows.iter().find(|r| r.key == "G").expect("gate row");
         assert_eq!(gate.parent, None);
-        assert!(gate.milestone);
-        assert_eq!(
-            gate.join.as_ref().map(|j| j.states.as_slice()),
-            Some(["waiting".to_string(), "waiting".to_string()].as_slice())
-        );
-        assert_eq!(
-            scene.rows.iter().find(|r| r.key == "OUT").unwrap().parent.as_deref(),
-            Some("G")
-        );
+        assert_eq!(gate.status.iter().map(|s| s.0.as_str()).collect::<String>(), "waits A2, B2");
+        assert_eq!(scene.rows.iter().find(|r| r.key == "OUT").unwrap().parent, None);
     }
 
     #[test]
@@ -2620,8 +2483,8 @@ mod tests {
         assert!(pos("project:B") < pos("PG"), "shared gate follows both child streams");
         assert!(pos("PG") < pos("project:C"), "product gate remains inside product project");
         assert!(pos("project:C") < pos("RG"), "cross-project gate is a run-level milestone");
-        assert_eq!(scene.rows.iter().find(|r| r.key == "AG").unwrap().rail, "  │ ╰─");
-        assert_eq!(scene.rows.iter().find(|r| r.key == "PG").unwrap().rail, "  ╰─");
+        assert_eq!(scene.rows.iter().find(|r| r.key == "AG").unwrap().rail, "│ ╰ ");
+        assert_eq!(scene.rows.iter().find(|r| r.key == "PG").unwrap().rail, "╰ ");
         assert_eq!(scene.rows.iter().find(|r| r.key == "RG").unwrap().rail, " ");
     }
 
@@ -2653,9 +2516,9 @@ mod tests {
                 .as_str()
         };
         assert_eq!(rail("project:P"), "");
-        assert_eq!(rail("A"), "  ├─", "a later milestone keeps the project rail open");
-        assert_eq!(rail("B"), "  │ ╰─", "the continuation survives the whole branch");
-        assert_eq!(rail("G"), "  ╰─", "only the final project item closes the rail");
+        assert_eq!(rail("A"), "├ ", "a later milestone keeps the project rail open");
+        assert_eq!(rail("B"), "├ ", "a task never nests under its dependency");
+        assert_eq!(rail("G"), "╰ ", "only the final project item closes the rail");
     }
 
     #[test]
@@ -2725,7 +2588,7 @@ mod tests {
     }
 
     #[test]
-    fn cross_project_dependency_is_an_edge_chip_not_a_false_visual_home() {
+    fn cross_project_dependency_is_a_status_not_a_false_visual_home() {
         let doc: Doc = serde_json::from_value(serde_json::json!({
             "dagr": 2,
             "run": {"id": "r"},
@@ -2739,14 +2602,14 @@ mod tests {
         let scene = build(&doc, None, None, None, &ViewOpts::default());
         let b = scene.rows.iter().find(|r| r.key == "B1").unwrap();
         assert_eq!(b.parent.as_deref(), Some("project:B"));
-        assert!(b.chips.iter().any(|s| s.0.contains("⇠ A1")));
+        assert_eq!(b.status.iter().map(|s| s.0.as_str()).collect::<String>(), "waits A1");
     }
 
     #[test]
-    fn gate_join_glyph_keeps_blocked_and_review_attention_overlays() {
+    fn a_gate_shows_its_own_state_like_any_task() {
         for (task_state, expected_color, status_word) in [
-            ("blocked", style::BLOCKED, "BLOCKED "),
-            ("review", style::REVIEW, "review "),
+            ("blocked", style::BLOCKED, "blocked"),
+            ("review", style::REVIEW, "waits review"),
         ] {
             let doc = queued_tasks(serde_json::json!([
                 {"id": "A", "title": "input", "state": "done", "deps": [], "attempts": [
@@ -2760,7 +2623,7 @@ mod tests {
 
             let scene = build(&doc, None, None, None, &ViewOpts::default());
             let gate = scene.rows.iter().find(|r| r.name == "G").expect("gate row");
-            assert_eq!(gate.glyph, style::state_glyph("working"));
+            assert_eq!(gate.glyph, style::state_glyph(task_state));
             assert_eq!(gate.glyph_color, expected_color);
             assert_eq!(gate.status.first().map(|s| s.0.as_str()), Some(status_word));
         }
@@ -2774,7 +2637,7 @@ mod tests {
         ]));
         let scene = build(&canceled, None, None, None, &ViewOpts::default());
         let gate = scene.rows.iter().find(|r| r.name == "G").expect("gate row");
-        assert_eq!(gate.glyph, style::state_glyph("working"));
+        assert_eq!(gate.glyph, style::state_glyph("canceled"));
         assert_eq!(gate.glyph_color, style::MUTED);
         assert_eq!(gate.status.first().map(|s| s.0.as_str()), Some("canceled"));
     }
@@ -2836,19 +2699,19 @@ mod tests {
                 .map(|seg| seg.0.as_str())
                 .collect::<String>()
         };
-        assert_eq!(status("R"), "ready");
+        assert_eq!(status("R"), "unclaimed", "an owner alone is not an assignment");
         assert_eq!(status("W"), "waits R");
-        assert_eq!(status("U"), "unassigned");
-        assert_eq!(status("Q"), "needs answer");
+        assert_eq!(status("U"), "unclaimed");
+        assert_eq!(status("Q"), "waits you");
         assert_eq!(status("X"), "waits C", "cancellation is not success");
-        assert_eq!(status("G"), "unassigned", "gates use the same assignment rule");
+        assert_eq!(status("G"), "unclaimed", "gates use the same assignment rule");
         assert_eq!(scene.queue.len(), 1, "only questions enter attention");
         assert_eq!(scene.queue[0].task_id, "Q");
         assert_eq!(scene.queue[0].state, "needs_answer");
     }
 
     #[test]
-    fn queued_attempt_actor_drives_every_task_projection() {
+    fn a_queued_attempt_without_an_assignment_is_unclaimed_everywhere() {
         let doc: Doc = serde_json::from_value(serde_json::json!({
             "dagr": 3,
             "run": {"id": "attempt-owner"},
@@ -2869,39 +2732,37 @@ mod tests {
         let open = build(&doc, None, None, None, &ViewOpts::default());
         let task = open.rows.iter().find(|row| row.task_id == "A").unwrap();
         let task_status = task.status.iter().map(|seg| seg.0.as_str()).collect::<String>();
-        assert_eq!((task.state.as_str(), task_status.as_str()), ("ready", "ready"));
-        assert_eq!(selection_state(&doc, "A").as_deref(), Some("ready"));
-        assert_eq!(selection_state(&doc, "A·a1").as_deref(), Some("ready"));
+        assert_eq!((task.state.as_str(), task_status.as_str()), ("unclaimed", "unclaimed"));
+        assert_eq!(selection_state(&doc, "A").as_deref(), Some("unclaimed"));
+        assert_eq!(selection_state(&doc, "A·a1").as_deref(), Some("unclaimed"));
         let project = open.rows.iter().find(|row| row.key == "project:P").unwrap();
         let project_status = project.status.iter().map(|seg| seg.0.as_str()).collect::<String>();
-        assert!(project_status.contains("1 ready"), "{project_status}");
-        assert!(!project_status.contains("unassigned"), "{project_status}");
+        assert!(project_status.contains("1 unclaimed"), "{project_status}");
         assert!(open.queue.iter().all(|item| item.task_id != "A"));
 
-        let folded: std::collections::HashSet<String> = ["ROOT·a1".to_string()].into();
+        let folded: std::collections::HashSet<String> = ["project:P".to_string()].into();
         let closed = build(
             &doc,
             None,
             None,
             None,
-            &ViewOpts { zoom: None, folded: Some(&folded) },
+            &ViewOpts { zoom: None, folded: Some(&folded), ..Default::default() },
         );
         let aggregate = closed
             .rows
             .iter()
-            .find(|row| row.key == "ROOT·a1")
+            .find(|row| row.key == "project:P")
             .and_then(|row| row.fold.as_ref())
             .unwrap()
             .segs
             .iter()
             .map(|seg| seg.0.as_str())
             .collect::<String>();
-        assert!(aggregate.contains("1 ready"), "{aggregate}");
-        assert!(!aggregate.contains("unassigned"), "{aggregate}");
+        assert!(aggregate.contains("1 unclaimed"), "{aggregate}");
 
-        let focus = crate::render::focus_card(&doc, "A", 48, None, &[]).join("\n");
-        assert!(focus.contains("· READY"), "{focus}");
-        assert!(!focus.contains("QUEUED"), "{focus}");
+        let focus = crate::render::focus_card(&doc, "A", 48, None, &[], None).join("\n");
+        assert!(focus.contains("· unclaimed"), "{focus}");
+        assert!(!focus.contains("queued"), "{focus}");
     }
 
     #[test]
@@ -2940,17 +2801,17 @@ mod tests {
         ]));
 
         let scene = build(&doc, None, None, None, &ViewOpts::default());
-        assert_eq!(keys(&scene), ["D·a1", "R·a1", "R", "X"]);
+        assert_eq!(keys(&scene), ["D·a1", "R", "R·a1", "X"]);
         let failed = scene.rows.iter().find(|row| row.key == "R·a1").unwrap();
         let current = scene.rows.iter().find(|row| row.key == "R").unwrap();
         let downstream = scene.rows.iter().find(|row| row.key == "X").unwrap();
         assert_eq!((failed.state.as_str(), failed.glyph), ("failed", '✗'));
-        assert_eq!((current.state.as_str(), current.glyph), ("ready", '○'));
-        assert_eq!(current.parent.as_deref(), Some("R·a1"));
-        assert_eq!(downstream.parent.as_deref(), Some("R"));
+        assert_eq!((current.state.as_str(), current.glyph), ("unclaimed", '○'));
+        assert_eq!(failed.parent.as_deref(), Some("R"));
+        assert_eq!(downstream.parent, None);
         assert_eq!(
             current.status.iter().map(|seg| seg.0.as_str()).collect::<String>(),
-            "ready"
+            "unclaimed"
         );
         assert_eq!(
             downstream.status.iter().map(|seg| seg.0.as_str()).collect::<String>(),
@@ -2960,27 +2821,30 @@ mod tests {
     }
 
     #[test]
-    fn a_fold_hides_the_subtree_but_not_the_alarm() {
-        let doc = mini();
-        let folded: std::collections::HashSet<String> = ["A·a1".to_string()].into();
-        let scene = build(&doc, None, None, None, &ViewOpts { zoom: None, folded: Some(&folded) });
-        assert_eq!(keys(&scene), ["A·a1"], "fallback must not resurrect folded rows");
+    fn a_fold_hides_the_group_but_not_the_alarm() {
+        let mut doc = mini();
+        doc.projects = serde_json::from_value(serde_json::json!([{"id": "P", "title": "Group"}])).unwrap();
+        for task in doc.tasks.as_mut().unwrap() {
+            task.project = Some("P".into());
+        }
+        let folded: std::collections::HashSet<String> = ["project:P".to_string()].into();
+        let scene = build(&doc, None, None, None, &ViewOpts { zoom: None, folded: Some(&folded), ..Default::default() });
+        assert_eq!(keys(&scene), ["project:P"], "fallback must not resurrect folded rows");
         let chip = scene.rows[0].fold.as_ref().expect("fold chip");
-        // C's working attempt displays as BLOCKED (task state outranks) —
+        // C's working attempt displays as blocked (task state outranks) —
         // the chip must carry that, in blocked ink
         assert_eq!(chip.hot, Some(crate::style::BLOCKED));
         let text: String = chip.segs.iter().map(|Seg(s, _)| s.as_str()).collect();
         assert_eq!(scene.rows[0].glyph, '▸');
-        assert_eq!(scene.rows[0].name, "A");
-        assert!(scene.rows[0].title.contains("4 items"));
+        assert_eq!(scene.rows[0].title, "Group", "a folded group keeps its name");
         assert!(text.contains("1 blocked") && text.contains("3 done"), "{text}");
     }
 
     #[test]
     fn zoom_reroots_and_counts_attention_left_outside() {
         let doc = mini();
-        let scene = build(&doc, None, None, None, &ViewOpts { zoom: Some("B·a1"), folded: None });
-        assert_eq!(keys(&scene), ["B·a1", "D"]);
+        let scene = build(&doc, None, None, None, &ViewOpts { zoom: Some("B·a1"), folded: None, ..Default::default() });
+        assert_eq!(keys(&scene), ["B·a1"]);
         let z = scene.zoom.as_ref().expect("zoom note");
         assert_eq!(z.root, "B·a1");
         assert_eq!(z.outside, 1, "blocked C is outside the zoom and must be counted");
@@ -2990,53 +2854,9 @@ mod tests {
     #[test]
     fn unknown_zoom_key_draws_the_full_run() {
         let doc = mini();
-        let scene = build(&doc, None, None, None, &ViewOpts { zoom: Some("nope"), folded: None });
+        let scene = build(&doc, None, None, None, &ViewOpts { zoom: Some("nope"), folded: None, ..Default::default() });
         assert_eq!(scene.rows.len(), 4);
         assert!(scene.zoom.is_none());
-    }
-
-    #[test]
-    fn settled_roots_find_the_topmost_finished_branch_only() {
-        let doc = mini();
-        // A's subtree holds blocked C → not settled; B·a1's subtree (D) is
-        // all done → the one foldable settled branch. C is live, D a leaf.
-        assert_eq!(settled_roots(&doc), ["B·a1"]);
-    }
-
-    #[test]
-    fn ancestors_walk_to_the_root_nearest_first() {
-        let doc = mini();
-        assert_eq!(ancestors(&doc, "D"), ["B·a1", "A·a1"]);
-        assert_eq!(ancestors(&doc, "A·a1"), Vec::<String>::new());
-        assert_eq!(ancestors(&doc, "nope"), Vec::<String>::new());
-    }
-
-    #[test]
-    fn ancestor_walk_is_bounded_by_identity_not_an_arbitrary_depth_cap() {
-        let attempts = (1..=80)
-            .map(|n| {
-                let mut attempt = serde_json::json!({
-                    "id": format!("A·a{n}"),
-                    "n": n,
-                    "state": "failed"
-                });
-                if n > 1 {
-                    attempt["cause"] = serde_json::json!({
-                        "type": "followup",
-                        "ref": format!("A·a{}", n - 1)
-                    });
-                }
-                attempt
-            })
-            .collect::<Vec<_>>();
-        let doc = queued_tasks(serde_json::json!([
-            {"id": "A", "title": "many retries", "state": "failed", "deps": [], "attempts": attempts}
-        ]));
-
-        let chain = ancestors(&doc, "A·a80");
-        assert_eq!(chain.len(), 79);
-        assert_eq!(chain.first().map(String::as_str), Some("A·a79"));
-        assert_eq!(chain.last().map(String::as_str), Some("A·a1"));
     }
 
     #[test]
@@ -3082,11 +2902,8 @@ mod tests {
         assert!(row("project:ROOT").has_kids);
         assert_eq!(row("project:CHILD").parent.as_deref(), Some("project:ROOT"));
         assert_eq!(row("PLAN·a1").parent.as_deref(), Some("project:CHILD"));
-        assert_eq!(row("DEV").parent.as_deref(), Some("PLAN·a1"));
-        assert_eq!(
-            ancestors(&doc, "DEV"),
-            ["PLAN·a1", "project:CHILD", "project:ROOT"]
-        );
+        assert_eq!(row("DEV").parent.as_deref(), Some("project:CHILD"));
+        assert_eq!(ancestors(&doc, "DEV"), ["project:CHILD", "project:ROOT"]);
         assert!(key_exists(&doc, "project:CHILD"));
 
         let folded: std::collections::HashSet<String> = ["project:ROOT".to_string()].into();
@@ -3098,6 +2915,7 @@ mod tests {
             &ViewOpts {
                 zoom: None,
                 folded: Some(&folded),
+                ..Default::default()
             },
         );
         assert_eq!(
@@ -3117,6 +2935,7 @@ mod tests {
             &ViewOpts {
                 zoom: Some("project:CHILD"),
                 folded: None,
+                ..Default::default()
             },
         );
         assert_eq!(
@@ -3171,7 +2990,7 @@ mod tests {
     }
 
     #[test]
-    fn folded_and_project_rollups_share_ready_waiting_and_needs_answer_signals() {
+    fn folded_and_project_rollups_share_unclaimed_waiting_and_waits_you_signals() {
         let doc: Doc = serde_json::from_value(serde_json::json!({
             "dagr": 2,
             "run": {"id": "signals"},
@@ -3202,15 +3021,15 @@ mod tests {
                 .map(|seg| seg.0.as_str())
                 .collect::<String>()
         };
-        assert_eq!(status("READY"), "ready");
+        assert_eq!(status("READY"), "unclaimed");
         assert_eq!(status("WAIT"), "waits READY");
-        assert_eq!(status("QUESTION"), "needs answer");
+        assert_eq!(status("QUESTION"), "waits you");
         let project = status("project:P");
-        assert!(project.contains("1 ready"), "{project}");
+        assert!(project.contains("1 unclaimed"), "{project}");
         assert!(project.contains("1 waiting"), "{project}");
-        assert!(project.contains("1 needs answer"), "{project}");
+        assert!(project.contains("1 waits you"), "{project}");
 
-        let folded: std::collections::HashSet<String> = ["ROOT·a1".to_string()].into();
+        let folded: std::collections::HashSet<String> = ["project:P".to_string()].into();
         let closed = build(
             &doc,
             None,
@@ -3219,12 +3038,13 @@ mod tests {
             &ViewOpts {
                 zoom: None,
                 folded: Some(&folded),
+                ..Default::default()
             },
         );
         let aggregate = closed
             .rows
             .iter()
-            .find(|row| row.key == "ROOT·a1")
+            .find(|row| row.key == "project:P")
             .unwrap()
             .fold
             .as_ref()
@@ -3233,9 +3053,9 @@ mod tests {
             .iter()
             .map(|seg| seg.0.as_str())
             .collect::<String>();
-        assert!(aggregate.contains("1 ready"), "{aggregate}");
+        assert!(aggregate.contains("1 unclaimed"), "{aggregate}");
         assert!(aggregate.contains("1 waiting"), "{aggregate}");
-        assert!(aggregate.contains("1 needs answer"), "{aggregate}");
+        assert!(aggregate.contains("1 waits you"), "{aggregate}");
     }
 
     #[test]
@@ -3293,7 +3113,7 @@ mod tests {
             None,
             None,
             None,
-            &ViewOpts { zoom: None, folded: Some(&folded) },
+            &ViewOpts { zoom: None, folded: Some(&folded), ..Default::default() },
         );
         let aggregate = closed.rows[0]
             .fold
@@ -3424,109 +3244,69 @@ mod tests {
     }
 
     #[test]
-    fn phase_summary_maps_the_project_tally_to_phase_states() {
-        let scene = build(&phase_doc(), None, None, None, &ViewOpts::default());
-        assert!(scene.purpose.is_empty(), "no run.purpose");
-        let got: Vec<(usize, &str, PhaseState)> = scene
-            .phase_summary
-            .iter()
-            .map(|p| (p.number, p.title.as_str(), p.state))
-            .collect();
-        assert_eq!(
-            got,
-            vec![
-                (1, "Done", PhaseState::Complete),
-                (2, "Dropped", PhaseState::Retired),
-                (3, "Building", PhaseState::Current),
-                (4, "Next", PhaseState::Waiting),
-                (5, "Nothing yet", PhaseState::Empty),
-                (6, "Mixed", PhaseState::Complete),
-                (7, "Stuck", PhaseState::Current),
-                (8, "Parent", PhaseState::Complete),
-            ],
-            "top-level projects only, in record order; nested tasks count for their top"
-        );
-        let p = &scene.phase_summary;
-        assert_eq!(p[0].description.as_deref(), Some("All finished."), "CRLF joins to one line");
-        assert_eq!(p[3].after, vec![3], "Next waits on Building");
-        assert!(p[6].hot && p[6].signal == "blocked", "a blocked phase keeps its alarm");
-        assert!(!p[2].hot && p[2].signal == "working");
-        assert_eq!(p[6].after, vec![1], "B1 depends on D1 in phase 1");
-        // the phase state rides the same tally as the project row
-        let row_state = |id: &str| {
-            scene
-                .rows
-                .iter()
-                .find(|r| r.key == format!("project:{id}"))
-                .map(|r| r.state.clone())
+    fn only_current_phases_start_open() {
+        let doc = phase_doc();
+        let mut folded: Vec<String> = default_folded(&doc).into_iter().collect();
+        folded.sort();
+        // finished, canceled, not started and finished-through-a-child; the
+        // working, blocked and empty ones stay open, and so do nested groups
+        assert_eq!(folded, ["project:P1", "project:P2", "project:P4", "project:P6", "project:P8"]);
+
+        // a phase with work done and the rest waiting has started
+        let mut started = phase_doc();
+        started.tasks.as_mut().unwrap()[0].project = Some("P4".into());
+        assert!(!default_folded(&started).contains("project:P4"));
+
+        // a zoom is an explicit look: what it points at stays open
+        let none = std::collections::HashSet::new();
+        let opts = ViewOpts { zoom: Some("project:P1"), opened: Some(&none), ..Default::default() };
+        assert!(build(&doc, None, None, None, &opts).rows.iter().any(|r| r.key == "D1"));
+    }
+
+    #[test]
+    fn a_group_row_has_its_counts_and_explains_itself_where_that_helps() {
+        let doc = phase_doc();
+        let row = |opts: &ViewOpts, id: &str| {
+            let key = format!("project:{id}");
+            let scene = build(&doc, None, None, None, opts);
+            let r = scene.rows.iter().find(|r| r.key == key).unwrap();
+            let counts: String = r.status.iter().map(|s| s.0.as_str()).collect();
+            (counts, r.explain.clone(), r.state.clone())
         };
-        assert_eq!(row_state("P2").as_deref(), Some("canceled"));
-        assert_eq!(row_state("P6").as_deref(), Some("canceled"), "mix reads canceled on the row");
-        assert_eq!(row_state("P4").as_deref(), Some("waiting"));
+        let none = std::collections::HashSet::new();
+        let first = ViewOpts { opened: Some(&none), ..Default::default() };
+        assert_eq!(row(&first, "P4"), ("not started · 1 waiting".into(), None, "waiting".into()));
+        assert_eq!(row(&first, "P2").0, "2 canceled");
+        assert_eq!(row(&first, "P1").1, None, "a folded finished phase says nothing more");
+        assert_eq!(row(&ViewOpts::default(), "P1").1.as_deref(), Some("All finished."), "CRLF joins");
+        assert_eq!(row(&first, "P6").2, "canceled", "a mix reads canceled on the row");
+        let quiet = ViewOpts { quiet: true, ..Default::default() };
+        assert_eq!(row(&quiet, "P1").1, None);
+        let less = ViewOpts { detail: Detail::Less, ..Default::default() };
+        assert_eq!(row(&less, "P1").1, None);
     }
 
     #[test]
-    fn phase_summary_waits_on_prerequisite_phases_not_on_inner_deps() {
-        let raw = std::fs::read_to_string(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/skills/dagr-producer/examples/09-purpose-phases-and-team.json"
-        ))
-        .expect("example 09");
-        let doc: Doc = serde_json::from_str(&raw).expect("example parses");
-        let scene = build(&doc, None, None, None, &ViewOpts::default());
-        assert_eq!(
-            scene.purpose,
-            vec![
-                "We add saved searches to the app so people find their reports again in one click."
-                    .to_string(),
-                "The API lands first, then the UI, then one gate ships both.".to_string(),
-            ]
-        );
-        let p = &scene.phase_summary;
-        assert_eq!(p.len(), 2);
-        // A1 is ready and A2 waits on A1 inside the phase: the phase can start.
-        assert_eq!(p[0].state, PhaseState::Current);
-        assert!(p[0].after.is_empty());
-        // U1 waits on A2 in phase 1.
-        assert_eq!(p[1].state, PhaseState::Waiting);
-        assert_eq!(p[1].after, vec![1]);
-        assert_eq!(
-            p[1].description.as_deref(),
-            Some("We show saved searches in the sidebar and let people pin one.")
-        );
-    }
-
-    #[test]
-    fn purpose_splits_on_lf_and_crlf_and_keeps_two_lines() {
-        assert_eq!(purpose_lines("one line"), vec!["one line"]);
-        assert_eq!(purpose_lines("first\r\nsecond"), vec!["first", "second"]);
-        assert_eq!(purpose_lines("first\n\n  second  \n"), vec!["first", "second"]);
-        assert_eq!(purpose_lines("a\nb\nc"), vec!["a", "b…"]);
-        assert!(purpose_lines(" \r\n ").is_empty());
-        // control characters stay for the paint boundary to escape
-        assert_eq!(purpose_lines("x\u{1b}[31my"), vec!["x\u{1b}[31my"]);
-    }
-
-    #[test]
-    fn records_without_the_descriptive_fields_have_no_band() {
+    fn the_header_counts_only_what_is_not_zero() {
         let mut doc = phase_doc();
-        for p in &mut doc.projects {
-            p.description = None;
+        let scene = build(&doc, None, None, None, &ViewOpts::default());
+        assert_eq!(scene.run_counts, ["1 working", "1 blocked"]);
+        for task in doc.tasks.as_mut().unwrap() {
+            task.state = Some("done".into());
         }
+        doc.run.as_mut().unwrap().started_at = Some("2026-01-05T10:00:00Z".into());
+        doc.generated_at = Some("2026-01-05T13:05:00Z".into());
         let scene = build(&doc, None, None, None, &ViewOpts::default());
-        assert!(scene.purpose.is_empty() && scene.phase_summary.is_empty());
-        assert_eq!(scene.band_rows, None);
+        assert!(scene.run_counts.is_empty(), "{:?}", scene.run_counts);
+        assert_eq!(scene.run_meta, ["started 10:00", "ran 3h 5m"]);
+    }
 
-        // a nested description alone does not opt in
-        doc.projects[8].description = Some(serde_json::json!("child only"));
-        let scene = build(&doc, None, None, None, &ViewOpts::default());
-        assert!(scene.phase_summary.is_empty());
-
-        // run.purpose alone opts in, and lists every phase
-        doc.run.as_mut().unwrap().purpose = Some(serde_json::json!("Why we run."));
-        let scene = build(&doc, None, None, None, &ViewOpts::default());
-        assert_eq!(scene.purpose, vec!["Why we run."]);
-        assert_eq!(scene.phase_summary.len(), 8);
-        assert!(scene.phase_summary.iter().all(|p| p.description.is_none()));
+    #[test]
+    fn the_purpose_lines_join_into_one_paragraph() {
+        assert_eq!(one_line("first\r\nsecond").as_deref(), Some("first second"));
+        assert_eq!(one_line("a\n\n  b  \nc\n").as_deref(), Some("a b c"));
+        assert_eq!(one_line(" \r\n "), None);
+        // control characters stay for the paint boundary to escape
+        assert_eq!(one_line("x\u{1b}[31my").as_deref(), Some("x\u{1b}[31my"));
     }
 }

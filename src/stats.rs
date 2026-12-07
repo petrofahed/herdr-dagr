@@ -270,20 +270,21 @@ pub fn compute(doc: &Doc) -> Flow {
     }
 }
 
-/// One-line flow summary for the pane header.
+/// The flow figures for the pane header, beside the task counts: rework and
+/// the naive estimate, each only when there is one.
 pub fn header_chip(doc: &Doc) -> Option<String> {
     let f = compute(doc);
     if f.tasks.is_empty() {
         return None;
     }
-    let mut s = format!("wip {} · blk {}", f.wip, f.blocked);
-    if f.rework_den > 0 {
-        s.push_str(&format!(" · rework {}%", 100 * f.rework_num / f.rework_den));
+    let mut parts = Vec::new();
+    if f.rework_num > 0 && f.rework_den > 0 {
+        parts.push(format!("rework {}%", 100 * f.rework_num / f.rework_den));
     }
     if let (Some(eta), false) = (f.eta_min, f.critical_path.is_empty()) {
-        s.push_str(&format!(" · eta ~{eta}m"));
+        parts.push(format!("eta ~{eta}m"));
     }
-    Some(s)
+    (!parts.is_empty()).then(|| parts.join(" · "))
 }
 
 fn fmt_min(v: Option<i64>) -> String {

@@ -8,11 +8,11 @@ fn repo_file(path: &str) -> String {
 }
 
 #[test]
-fn package_plugin_contract_and_binary_versions_are_0_4_5() {
-    assert!(repo_file("Cargo.toml").contains("version = \"0.4.5\""));
-    assert!(repo_file("herdr-plugin.toml").contains("version = \"0.4.5\""));
+fn package_plugin_contract_and_binary_versions_are_0_4_6() {
+    assert!(repo_file("Cargo.toml").contains("version = \"0.4.6\""));
+    assert!(repo_file("herdr-plugin.toml").contains("version = \"0.4.6\""));
     let cargo_lock = repo_file("Cargo.lock").replace("\r\n", "\n");
-    assert!(cargo_lock.contains("name = \"dagr\"\nversion = \"0.4.5\""));
+    assert!(cargo_lock.contains("name = \"dagr\"\nversion = \"0.4.6\""));
     assert!(repo_file("CONTRACT.md").starts_with("# The dagr run-state contract — v3"));
 
     let output = Command::new(env!("CARGO_BIN_EXE_dagr"))
@@ -22,7 +22,7 @@ fn package_plugin_contract_and_binary_versions_are_0_4_5() {
     assert!(output.status.success());
     assert_eq!(
         String::from_utf8_lossy(&output.stdout).trim(),
-        "dagr 0.4.5 (contract v3; reads v1/v2)"
+        "dagr 0.4.6 (contract v3; reads v1/v2)"
     );
 }
 

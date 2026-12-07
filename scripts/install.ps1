@@ -151,7 +151,8 @@ $StagedBin = Join-Path $BinDir ('.dagr-install-' + [System.Guid]::NewGuid().ToSt
 try {
     Copy-Item -LiteralPath $SourceBin -Destination $StagedBin
     if (Test-Path -LiteralPath $InstalledBin -PathType Leaf) {
-        [System.IO.File]::Replace($StagedBin, $InstalledBin, $null)
+        # [NullString]: PowerShell would pass $null as "", which Replace rejects
+        [System.IO.File]::Replace($StagedBin, $InstalledBin, [NullString]::Value)
     } elseif (Test-Path -LiteralPath $InstalledBin) {
         throw "${Name}: refusing to replace a non-file install target: $InstalledBin"
     } else {

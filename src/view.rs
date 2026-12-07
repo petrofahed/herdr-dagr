@@ -4,7 +4,7 @@
 //! reference. The renderer never crashes on bad input: contract errors
 //! become a banner, and the last good scene stays up.
 
-use crate::{alert, check, contract::Doc, herdr, message, model, picker, render, select, stats, style, team};
+use crate::{alert, check, contract::Doc, herdr, marker, message, model, picker, render, select, stats, style, team};
 use crossterm::{
     cursor, event, execute, queue,
     terminal::{self, ClearType},
@@ -129,8 +129,10 @@ fn snapshot(args: &ViewArgs) -> ExitCode {
     // underflowed layout math (a resize can momentarily report tiny sizes).
     let w = args.width.unwrap_or(120).max(20);
     let selected = args.select.as_deref();
-    let mut scene =
-        model::build(&loaded.doc, selected, None, loaded.chip.as_deref(), &model::ViewOpts::default());
+    let opened: std::collections::HashSet<String> =
+        selected.map(|k| model::ancestors(&loaded.doc, k)).unwrap_or_default().into_iter().collect();
+    let opts = model::ViewOpts { opened: Some(&opened), ..Default::default() };
+    let mut scene = model::build(&loaded.doc, selected, None, loaded.chip.as_deref(), &opts);
     // The team from the record alone: live state is a live concern.
     scene.team = team::view(&loaded.doc, &team::Live::default());
     let input = render::FrameInput {
@@ -173,6 +175,10 @@ enum Mode {
 }
 
 struct App {
+    /// The view's own clock for the working animation, and whether the last
+    /// frame drawn had a moving mark on screen.
+    started: Instant,
+    animating: bool,
     path: String,
     loaded: Loaded,
     selected: Option<String>,
@@ -215,14 +221,21 @@ struct App {
     zoom: Vec<String>,
     /// Row keys folded shut (← on a branch, `z` for settled ones).
     folded: std::collections::HashSet<String>,
+    /// Phases that start folded and the viewer opened.
+    opened: std::collections::HashSet<String>,
+    /// How much the view shows.
+    detail: model::Detail,
     /// Last committed `/` query (n/N cycle it) and its match count.
     search: Option<String>,
     search_matches: usize,
-    /// Previous plain click, for double-click zoom: when, and which
-    /// frame line it landed on.
-    last_click: Option<(std::time::Instant, usize)>,
+    /// The previous plain click: when, on which line, and on what. A second
+    /// one on the line in time makes a double-click.
+    last_click: Option<(Instant, usize, Option<render::HitTarget>)>,
     /// `p` hides the summary band (run purpose and phases) for this session.
     band_hidden: bool,
+    /// Lines scrolled above the first row, to reach the top of a plan that
+    /// is taller than the graph rows.
+    lift: usize,
     /// `t` hides the team section for this session.
     team_hidden: bool,
     /// The team's live Herdr and git reader; `None` for runs without a team
@@ -234,6 +247,10 @@ struct App {
     alert_settings: Option<alert::Settings>,
     alerts: Option<alert::Alerts>,
     alert_rx: Option<std::sync::mpsc::Receiver<Result<(), String>>>,
+    /// The pane markers' thread, started by the view holding the alert
+    /// lease; `marker_source` gives it Herdr.
+    markers: Option<marker::Flasher>,
+    marker_source: fn(Option<&str>) -> Option<Box<dyn marker::Panes + Send>>,
 }
 
 impl App {
@@ -245,7 +262,72 @@ impl App {
         model::ViewOpts {
             zoom: self.zoom.last().map(String::as_str),
             folded: Some(&self.folded),
+            opened: Some(&self.opened),
+            detail: self.detail,
+            quiet: self.band_hidden,
         }
+    }
+
+    fn is_folded(&self, key: &str) -> bool {
+        self.folded.contains(key)
+            || (!self.opened.contains(key) && model::default_folded(&self.loaded.doc).contains(key))
+    }
+
+    /// Open a row. A phase that starts folded stays open from now on.
+    fn unfold(&mut self, key: &str) {
+        self.folded.remove(key);
+        if model::default_folded(&self.loaded.doc).contains(key) {
+            self.opened.insert(key.to_string());
+        }
+    }
+
+    fn fold(&mut self, key: String) {
+        self.opened.remove(&key);
+        self.folded.insert(key);
+    }
+
+    /// The keys the toolbar has buttons for. `false`: not one of them.
+    fn view_key(&mut self, key: char) -> bool {
+        match key {
+            'e' => self.open_all(),
+            'c' => self.close_all(),
+            '-' => self.step_detail(false),
+            '+' | '=' => self.step_detail(true),
+            _ => return false,
+        }
+        true
+    }
+
+    /// Open every phase, and whatever was folded inside one.
+    fn open_all(&mut self) {
+        self.folded.clear();
+        self.opened.extend(model::default_folded(&self.loaded.doc));
+        self.flash = Some(("every phase opened".into(), 6));
+    }
+
+    fn close_all(&mut self) {
+        for key in model::phase_keys(&self.loaded.doc) {
+            self.fold(key);
+        }
+        self.snap_selection();
+        self.flash = Some(("every phase closed".into(), 6));
+    }
+
+    fn step_detail(&mut self, more: bool) {
+        use model::Detail::{Less, More, Normal};
+        self.detail = match (self.detail, more) {
+            (Less, true) | (More, false) => Normal,
+            (_, true) => More,
+            (_, false) => Less,
+        };
+        // a level can drop the selected row (a task's tries)
+        self.snap_selection();
+        let word = match self.detail {
+            Less => "less",
+            Normal => "normal",
+            More => "more",
+        };
+        self.flash = Some((format!("detail: {word}"), 6));
     }
 
     fn scene(&self) -> model::Scene {
@@ -322,10 +404,37 @@ impl App {
         polled.agents
     }
 
+    /// One alert step and, with it, what the pane markers should show.
+    /// Does nothing without `--alert-lead`.
+    fn tick_alerts(&mut self) {
+        self.step_alerts();
+        self.tick_markers();
+    }
+
+    /// Tell the marker thread which team panes are working. Only the view
+    /// holding the alert lease marks; the thread makes every Herdr call.
+    fn tick_markers(&mut self) {
+        if self.alert_settings.is_none() {
+            return;
+        }
+        let held = self.alerts.as_ref().is_some_and(alert::Alerts::holds_lease);
+        let wanted = held.then(|| marker::wanted(&self.loaded.doc, &self.team_state(self.hints().as_ref())));
+        if self.markers.is_none() {
+            if wanted.as_ref().map_or(true, |w| w.team.is_empty()) {
+                return;
+            }
+            let Some(panes) = (self.marker_source)(self.herdr_session.as_deref()) else { return };
+            self.markers = Some(marker::Flasher::start(panes, marker::FLASH));
+        }
+        if let Some(markers) = &self.markers {
+            markers.want(wanted);
+        }
+    }
+
     /// One alert step (each loop tick and each fresh live state): collect a
     /// finished delivery, observe, and start the next delivery if one is
-    /// due. Does nothing without `--alert-lead`.
-    fn tick_alerts(&mut self) {
+    /// due.
+    fn step_alerts(&mut self) {
         let Some(settings) = self.alert_settings else { return };
         let path = std::path::Path::new(&self.path);
         let run_id = self.loaded.doc.run.as_ref().and_then(|r| r.id.as_deref());
@@ -430,6 +539,16 @@ impl App {
             .selected
             .as_deref()
             .and_then(|s| keys.iter().position(|k| k == s));
+        // At the first row the keys scroll the view before they move the
+        // selection; `draw` caps the lift at what there is to scroll.
+        if delta < 0 && cur == Some(0) {
+            self.lift = self.lift.saturating_add(delta.unsigned_abs() as usize);
+            return;
+        }
+        if delta > 0 && self.lift > 0 {
+            self.lift = self.lift.saturating_sub(delta as usize);
+            return;
+        }
         let next = match cur {
             None => 0,
             Some(i) => (i as i64 + delta).clamp(0, keys.len() as i64 - 1) as usize,
@@ -457,7 +576,7 @@ impl App {
     fn toggle_band(&mut self) {
         self.band_hidden = !self.band_hidden;
         let word = if self.band_hidden { "hidden" } else { "shown" };
-        self.flash = Some((format!("phase band {word}"), 6));
+        self.flash = Some((format!("purpose and phase notes {word}"), 6));
     }
 
     fn move_detail(&mut self, delta: i64) {
@@ -495,7 +614,9 @@ impl App {
             })
             .unwrap_or_else(|| tid.to_string());
         self.reveal(&key);
-        self.selected = Some(key);
+        // a later try has no row of its own at the least detail
+        let row = if self.selectable_keys().contains(&key) { key } else { tid.to_string() };
+        self.selected = Some(row);
     }
 
     /// Open the way to a row: unfold every folded ancestor, and drop the
@@ -508,7 +629,7 @@ impl App {
             }
         }
         for a in &anc {
-            self.folded.remove(a);
+            self.unfold(a);
         }
     }
 
@@ -524,7 +645,7 @@ impl App {
     fn open_or_zoom(&mut self, key: String) {
         let Some((folded, has_kids, _)) = self.row_state(&key) else { return };
         if folded {
-            self.folded.remove(&key);
+            self.unfold(&key);
         } else if has_kids {
             if self.zoom.last() != Some(&key) {
                 self.zoom.push(key);
@@ -546,7 +667,7 @@ impl App {
         }
         let Some((folded, has_kids, parent)) = self.row_state(&key) else { return };
         if !folded && has_kids {
-            self.folded.insert(key);
+            self.fold(key);
             return;
         }
         if let Some(p) = parent {
@@ -561,14 +682,16 @@ impl App {
             self.flash = Some(("no settled branches to fold".into(), 8));
             return;
         }
-        if roots.iter().all(|k| self.folded.contains(k)) {
+        if roots.iter().all(|k| self.is_folded(k)) {
             for k in &roots {
-                self.folded.remove(k);
+                self.unfold(k);
             }
             self.flash = Some(("settled branches unfolded".into(), 8));
         } else {
             let n = roots.len();
-            self.folded.extend(roots);
+            for k in roots {
+                self.fold(k);
+            }
             self.snap_selection();
             self.flash = Some((
                 format!("folded {n} settled branch{}", if n == 1 { "" } else { "es" }),
@@ -594,6 +717,12 @@ impl App {
         self.selected = keys.first().cloned();
     }
 
+    /// Every row there is, nothing folded: what a search looks through.
+    fn open_scene(&self) -> model::Scene {
+        let opts = model::ViewOpts { folded: None, opened: None, ..self.view_opts() };
+        model::build(&self.loaded.doc, self.selected.as_deref(), None, None, &opts)
+    }
+
     /// Recompute matches for the live query; land on the first one unless
     /// the cursor already sits on a match (incremental `/` typing).
     fn search_apply(&mut self) {
@@ -601,7 +730,7 @@ impl App {
             self.search_matches = 0;
             return;
         };
-        let scene = self.scene();
+        let scene = self.open_scene();
         let matches: Vec<String> = scene
             .rows
             .iter()
@@ -614,6 +743,7 @@ impl App {
         {
             return;
         }
+        self.reveal(&matches[0]);
         self.selected = Some(matches[0].clone());
     }
 
@@ -623,7 +753,7 @@ impl App {
             self.flash = Some(("no search — press / first".into(), 8));
             return;
         };
-        let scene = self.scene();
+        let scene = self.open_scene();
         let idxs: Vec<usize> = scene
             .rows
             .iter()
@@ -649,7 +779,9 @@ impl App {
             (false, None) => *idxs.last().unwrap(),
         };
         let nth = idxs.iter().position(|&i| i == next).unwrap_or(0) + 1;
-        self.selected = Some(scene.rows[next].key.clone());
+        let key = scene.rows[next].key.clone();
+        self.reveal(&key);
+        self.selected = Some(key);
         self.flash = Some((format!("match {nth}/{}", idxs.len()), 8));
     }
 
@@ -677,6 +809,7 @@ impl App {
         self.path = path.to_string_lossy().to_string();
         self.zoom.clear();
         self.folded.clear();
+        self.opened.clear();
         self.search = None;
         self.search_matches = 0;
         self.selected = None;
@@ -707,7 +840,7 @@ impl App {
                     .rows
                     .iter()
                     .rev()
-                    .find(|r| r.task_id == tid && !r.dotted)
+                    .find(|r| r.task_id == tid && !r.dotted && !r.retry)
                     .map(|r| r.key.clone())
             })
             .or_else(|| scene.rows.iter().find(|r| r.selectable).map(|r| r.key.clone()));
@@ -795,6 +928,54 @@ impl App {
         }
     }
 
+    /// A plain left release. A click selects; a double-click opens or closes
+    /// what its first click was on: a phase its tasks, a task its details.
+    /// The mouse never zooms.
+    fn mouse_click(&mut self, col: usize, row: usize, now: Instant) {
+        if row >= self.view_rows {
+            return;
+        }
+        let first = self
+            .last_click
+            .take()
+            .filter(|(at, line, _)| *line == row && now.duration_since(*at) < DOUBLE_CLICK);
+        // the layout may have moved under the pointer since the first click,
+        // so the double-click acts on what that one hit
+        match first.map(|(_, _, target)| target) {
+            // the message box is a button, not something to close
+            Some(Some(render::HitTarget::Message)) => {}
+            Some(_) if self.details_open => self.toggle_details(),
+            // the arrow answered on the first click
+            Some(Some(render::HitTarget::Fold(_))) => {}
+            Some(Some(render::HitTarget::Row(key))) if key.starts_with("project:") => self.toggle_fold(key),
+            Some(Some(render::HitTarget::Row(_) | render::HitTarget::Task(_) | render::HitTarget::Details)) => {
+                self.toggle_details()
+            }
+            _ => {
+                let target = self
+                    .hits
+                    .iter()
+                    .find(|h| h.line == row && col >= h.x0 && col < h.x1)
+                    .map(|h| h.target.clone());
+                self.click(col, row);
+                // a toolbar button answers every click: none is half of a
+                // double-click
+                use render::HitTarget::{CloseAll, Less, More, OpenAll};
+                let button = matches!(target, Some(OpenAll | CloseAll | Less | More));
+                self.last_click = (!button).then_some((now, row, target));
+            }
+        }
+    }
+
+    fn toggle_fold(&mut self, key: String) {
+        if self.is_folded(&key) {
+            self.unfold(&key);
+        } else {
+            self.fold(key);
+            self.snap_selection();
+        }
+    }
+
     /// Left-click: replay (column, terminal row) against the hit regions
     /// of the frame that is actually on screen. Anything that isn't a
     /// recorded hit is dead space — a click never invents an action.
@@ -813,17 +994,15 @@ impl App {
             // same move as tab: the queue thinks in tasks, the cursor in
             // rows — land on the task's latest real row, unfolding to it
             Some(render::HitTarget::Task(tid)) => self.jump_to_task(&tid),
-            // the ▸ chip only exists on a folded row: a click opens it
-            Some(render::HitTarget::Fold(key)) => {
-                self.folded.remove(&key);
-            }
+            // the arrow, or a task's "tries folded" chip
+            Some(render::HitTarget::Fold(key)) => self.toggle_fold(key),
             Some(render::HitTarget::Message) => self.start_message(),
-            Some(render::HitTarget::Details) => {
-                if !self.details_open {
-                    self.toggle_details();
-                }
-            }
-            None => {}
+            Some(render::HitTarget::OpenAll) => self.open_all(),
+            Some(render::HitTarget::CloseAll) => self.close_all(),
+            Some(render::HitTarget::Less) => self.step_detail(false),
+            Some(render::HitTarget::More) => self.step_detail(true),
+            // the dock takes a double-click, like a task row
+            Some(render::HitTarget::Details) | None => {}
         }
     }
 
@@ -1148,6 +1327,8 @@ fn interactive(args: &ViewArgs) -> Result<(), String> {
         picker::mru_add(std::path::Path::new(&args.path));
     }
     let mut app = App {
+        started: Instant::now(),
+        animating: false,
         path: args.path.clone(),
         loaded,
         selected: args.select.clone(),
@@ -1170,16 +1351,21 @@ fn interactive(args: &ViewArgs) -> Result<(), String> {
         painted: Vec::new(),
         zoom: Vec::new(),
         folded: std::collections::HashSet::new(),
+        opened: std::collections::HashSet::new(),
+        detail: model::Detail::Normal,
         search: None,
         search_matches: 0,
         last_click: None,
         band_hidden: false,
+        lift: 0,
         team_hidden: false,
         team_live: None,
         herdr_session: args.herdr_session.clone(),
         alert_settings: args.alerts,
         alerts: None,
         alert_rx: None,
+        markers: None,
+        marker_source: marker::cli,
     };
     app.update_watch();
     app.tick_alerts();
@@ -1208,6 +1394,8 @@ fn interactive(args: &ViewArgs) -> Result<(), String> {
         terminal::LeaveAlternateScreen
     );
     let _ = terminal::disable_raw_mode();
+    // quitting: put every pane label back
+    app.markers = None;
     result
 }
 
@@ -1309,6 +1497,7 @@ fn event_loop(app: &mut App, stdout: &mut std::io::Stdout) -> Result<(), String>
                             let keys = app.selectable_keys();
                             if let Some(f) = keys.first() {
                                 app.selected = Some(f.clone());
+                                app.lift = usize::MAX; // the very top
                             }
                         }
                         Char('G') => {
@@ -1353,6 +1542,9 @@ fn event_loop(app: &mut App, stdout: &mut std::io::Stdout) -> Result<(), String>
                             app.team_hidden = !app.team_hidden;
                             let word = if app.team_hidden { "hidden" } else { "shown" };
                             app.flash = Some((format!("team {word}"), 6));
+                        }
+                        Char(c) if !ctrl => {
+                            app.view_key(c);
                         }
                         _ => {}
                     }
@@ -1420,29 +1612,8 @@ fn event_loop(app: &mut App, stdout: &mut std::io::Stdout) -> Result<(), String>
                                 // everything else just drops the highlight
                                 if app.help {
                                     app.help = false;
-                                } else if row < app.view_rows {
-                                    // two clicks on the same line inside
-                                    // 450ms zoom the row (a folded one
-                                    // opens instead) — same as →
-                                    let line = row;
-                                    let now = std::time::Instant::now();
-                                    let double = app.last_click.take().is_some_and(|(t, l)| {
-                                        l == line
-                                            && now.duration_since(t)
-                                                < Duration::from_millis(450)
-                                    });
-                                    let hit_row = app
-                                        .hits
-                                        .iter()
-                                        .find(|h| h.line == line && col >= h.x0 && col < h.x1)
-                                        .map(|h| h.target.clone());
-                                    app.click(col, row);
-                                    match (double, hit_row) {
-                                        (true, Some(render::HitTarget::Row(key))) => {
-                                            app.open_or_zoom(key)
-                                        }
-                                        _ => app.last_click = Some((now, line)),
-                                    }
+                                } else {
+                                    app.mouse_click(col, row, Instant::now());
                                 }
                                 app.sel = None;
                             } else {
@@ -1510,37 +1681,60 @@ fn event_loop(app: &mut App, stdout: &mut std::io::Stdout) -> Result<(), String>
     }
 }
 
+/// One frame of the working mark. A spinner cycle is eight of them (1.2 s),
+/// and a group's arrow changes colour every third.
+const ANIM_STEP: Duration = Duration::from_millis(150);
+
+/// The animation step after `elapsed`, or none with the `*` glyph override.
+fn animation_step(working_glyph: char, elapsed: Duration) -> Option<usize> {
+    (working_glyph != '*').then(|| (elapsed.as_millis() / ANIM_STEP.as_millis()) as usize)
+}
+
 /// The event loop's tick: input, file watches and flash lifetimes run at
 /// this cadence.
 const TICK: Duration = Duration::from_millis(300);
 
-/// Wait one tick for input. Without a live team this is one plain poll, as
-/// before. With one, the wait is sliced into [`team::WAKE_SLICE`] polls and
-/// a fresh live result is drawn as soon as it is published, without ending
-/// the tick (flash lifetimes and file watches keep their cadence). Worst
-/// case from a Herdr state change to the screen on the CLI poller: the wait
-/// for the next read (0.4 s), the read (at most 0.35 s, else it counts as a
-/// failed read) and one slice (0.05 s) plus the draw, about 0.8 s.
+/// Wait one tick for input. With neither a live team nor a moving mark this
+/// is one plain poll, as before. Otherwise the wait is sliced, and a fresh
+/// live result or the next animation step is drawn without ending the tick
+/// (flash lifetimes and file watches keep their cadence). Worst case from a
+/// Herdr state change to the screen on the CLI poller: the wait for the
+/// next read (0.4 s), the read (at most 0.35 s, else it counts as a failed
+/// read) and one slice (0.05 s) plus the draw, about 0.8 s.
 fn wait_for_input(app: &mut App, stdout: &mut std::io::Stdout) -> Result<bool, String> {
-    if app.team_live.is_none() {
+    if app.team_live.is_none() && !app.animating {
         return event::poll(TICK).map_err(|e| e.to_string());
     }
     let deadline = Instant::now() + TICK;
+    let step = |app: &App| app.started.elapsed().as_millis() / ANIM_STEP.as_millis();
     let mut seen = app.team_generation();
+    let mut drawn_step = step(app);
     loop {
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
             return Ok(false);
         }
-        if event::poll(left.min(team::WAKE_SLICE)).map_err(|e| e.to_string())? {
+        let mut slice = left;
+        if app.team_live.is_some() {
+            slice = slice.min(team::WAKE_SLICE);
+        }
+        if app.animating {
+            let into = app.started.elapsed().as_millis() % ANIM_STEP.as_millis();
+            slice = slice.min(ANIM_STEP - Duration::from_millis(into as u64));
+        }
+        if event::poll(slice).map_err(|e| e.to_string())? {
             return Ok(true);
         }
         let now = app.team_generation();
+        let now_step = step(app);
         if now != seen {
             seen = now;
             app.tick_alerts();
-            draw(app, stdout)?;
+        } else if !app.animating || now_step == drawn_step {
+            continue;
         }
+        drawn_step = now_step;
+        draw(app, stdout)?;
     }
 }
 
@@ -1593,14 +1787,17 @@ struct ScreenFrame {
     /// header when it is pinned).
     graph_start: usize,
     /// Screen rows of the whole graph region, pinned header included.
-    #[cfg_attr(not(test), allow(dead_code))]
     graph_rows: usize,
     /// Screen rows that scroll: `graph_rows` less the pinned header. Page
     /// navigation moves by these.
     body_rows: usize,
+    /// The lift that was applied.
+    lift: usize,
     detail_scroll: usize,
     detail_scroll_max: usize,
     detail_page_rows: usize,
+    /// An animated mark is on screen.
+    animated: bool,
 }
 
 /// When a producer-controlled detail value is taller than the terminal can
@@ -1786,12 +1983,13 @@ fn link_indicator(socket: Option<bool>, polled: Option<&team::Live>) -> Option<b
     }
 }
 
-/// Rows the summary band may take on a pane with `visible` rows: at most a
-/// third of the pane, and never rows the graph needs. Compact mode keeps
+/// Rows the summary band may take on a pane with `visible` rows and still
+/// be pinned: at most a third of the pane, and never rows the graph needs. Compact mode keeps
 /// the title, spacer, `MIN_GRAPH_ROWS` graph rows, the `inspector` rows
 /// (four, more in narrow panes) and the `footer` rows. Focus mode keeps the title, spacer, the six-row
 /// causal lens, its five-row minimum detail, the rule and the `footer` rows;
-/// when they do not fit, the band goes before the lens loses a row.
+/// when they do not fit, the band goes before the lens loses a row. A taller
+/// band is never shortened: in browse mode it scrolls with the graph.
 fn band_budget(visible: usize, details_open: bool, inspector: usize, footer: usize) -> usize {
     let reserved = if details_open {
         2 + 6 + 5 + 1 + footer
@@ -1806,7 +2004,41 @@ fn band_budget(visible: usize, details_open: bool, inspector: usize, footer: usi
 /// the title, spacer, `MIN_GRAPH_ROWS` graph rows, the `inspector` rows
 /// or the `footer` rows.
 fn team_budget(visible: usize, band: usize, inspector: usize, footer: usize) -> usize {
-    (visible / 3).min(visible.saturating_sub(2 + band + MIN_GRAPH_ROWS + inspector + footer))
+    // one row of the section is the blank line before it
+    (visible / 3)
+        .min(visible.saturating_sub(2 + band + MIN_GRAPH_ROWS + inspector + footer))
+        .saturating_sub(1)
+}
+
+/// Compose the frame, and compose it again with the queue's entries capped
+/// where the sidecar's right column does not fit the graph rows that this
+/// frame leaves it.
+fn compose_fitted(
+    scene: &mut model::Scene,
+    visible: usize,
+    width: usize,
+    compose: impl Fn(&model::Scene) -> render::Frame,
+) -> render::Frame {
+    let frame = compose(scene);
+    if frame.column_end == 0 {
+        return frame;
+    }
+    // the dock and the footer decide the graph's rows; the queue does not
+    let rows = screen_frame_lifted(&frame, visible, width, 0, false, 0, 0).graph_rows;
+    if frame.column_end <= rows {
+        return frame;
+    }
+    scene.column_rows = Some(rows);
+    compose(scene)
+}
+
+/// Two releases on one line within this make a double-click.
+const DOUBLE_CLICK: Duration = Duration::from_millis(450);
+
+/// The most rows the browse dock takes on a pane with `visible` rows: a
+/// quarter of it, so that a long note does not push the list away.
+fn dock_cap(visible: usize) -> usize {
+    (visible / 4).max(4)
 }
 
 /// What the row budgets of a frame depend on.
@@ -1832,18 +2064,29 @@ fn set_budgets(scene: &mut model::Scene, b: Budgets<'_>) {
     let banner_rows = b.banner.map_or(0, |text| render::banner_lines(text, b.w).len());
     let header_rows = render::header_lines(scene, b.stale, b.w).len().max(1);
     let pane_rows = b.h.saturating_sub(1 + banner_rows + header_rows - 1);
-    let inspector_rows = render::compact_inspector_rows(b.w);
+    // the band is budgeted for the usual dock, so it does not pin and
+    // unpin as the selection moves
+    let inspector_rows = render::INSPECTOR_ROWS;
+    // browse mode draws a blank line above the footer; focus draws a rule
+    let footer_rows = b.footer_rows + usize::from(!b.details_open);
+    let budget = band_budget(pane_rows, b.details_open, inspector_rows, footer_rows);
     scene.band_rows = Some(if !b.band_on || !b.normal {
         0
+    } else if b.details_open {
+        budget
     } else {
-        band_budget(pane_rows, b.details_open, inspector_rows, b.footer_rows)
+        // zero would hide it: too short to pin only means it scrolls
+        budget.max(1)
     });
     scene.team_rows = if b.w >= render::FOLD_WIDTH && !b.details_open {
         None
     } else if b.details_open || !b.normal {
         Some(0)
     } else {
-        Some(team_budget(pane_rows, render::band_height(scene, b.w), inspector_rows, b.footer_rows))
+        // only a pinned band takes rows away from the team
+        let band = render::band_height(scene, b.w);
+        let pinned = if band <= scene.band_rows.unwrap_or(usize::MAX) { band } else { 0 };
+        Some(team_budget(pane_rows, pinned, inspector_rows, footer_rows))
     };
 }
 
@@ -1855,6 +2098,7 @@ fn rows_per_page(frame: &render::Frame, body_rows: usize) -> usize {
     (body_rows * frame.row_starts.len() / lines).clamp(1, body_rows.max(1))
 }
 
+#[cfg(test)]
 fn screen_frame_mode(
     frame: &render::Frame,
     visible: usize,
@@ -1863,6 +2107,19 @@ fn screen_frame_mode(
     details_open: bool,
     detail_scroll: usize,
 ) -> ScreenFrame {
+    screen_frame_lifted(frame, visible, width, scroll, details_open, detail_scroll, 0)
+}
+
+/// `lift` scrolls above the first row, see [`App::move_sel`].
+fn screen_frame_lifted(
+    frame: &render::Frame,
+    visible: usize,
+    width: usize,
+    scroll: usize,
+    details_open: bool,
+    detail_scroll: usize,
+    lift: usize,
+) -> ScreenFrame {
     if visible == 0 {
         return ScreenFrame {
             lines: Vec::new(),
@@ -1870,9 +2127,11 @@ fn screen_frame_mode(
             graph_start: 0,
             graph_rows: 0,
             body_rows: 0,
+            lift: 0,
             detail_scroll: 0,
             detail_scroll_max: 0,
             detail_page_rows: 0,
+            animated: false,
         };
     }
 
@@ -1896,9 +2155,16 @@ fn screen_frame_mode(
         // The team section docks above the detail dock with what the graph
         // reserve and the inspector leave; the view budgets it to fit.
         let graph_reserve = graph_end.min(MIN_GRAPH_ROWS).min(remaining);
-        let detail_budget = remaining.saturating_sub(graph_reserve);
+        let spare = remaining.saturating_sub(graph_reserve);
+        // the browse dock starts with its titled rule: past its two rows it
+        // takes only what the team leaves, and never much of the pane
+        let detail_budget = if frame.lines.get(team_end).is_some_and(|l| !l.is_empty()) {
+            spare.saturating_sub(team_len).min(dock_cap(visible)).max(render::INSPECTOR_ROWS.min(spare))
+        } else {
+            spare
+        };
         let detail_take = detail_len.min(detail_budget);
-        let team_take = team_len.min(detail_budget - detail_take);
+        let team_take = team_len.min(spare - detail_take);
         (remaining.saturating_sub(detail_take + team_take), team_take, detail_take)
     };
     // When a summary band is drawn, the run header (title, banner, band,
@@ -1926,9 +2192,35 @@ fn screen_frame_mode(
         });
         pinned + viewport_start_span(graph_end - pinned, body_rows, sel, scroll.saturating_sub(pinned))
     };
+    // A header that is not pinned has scrolled away. On the first
+    // row the view starts as high as it can while showing that row, so the
+    // plan comes back; `lift` goes further up when the plan alone fills it.
+    let at_top = !details_open
+        && pinned == 0
+        && frame.toolbar.is_some()
+        && frame.sel_line.is_some()
+        && frame.sel_line == frame.row_starts.first().copied();
+    let (graph_start, lift) = if at_top {
+        let sel = frame.sel_line.map(|first| (first, frame.sel_end.unwrap_or(first + 1)));
+        let settled = viewport_start_span(graph_end, body_rows, sel, 0);
+        (settled - lift.min(settled), lift.min(settled))
+    } else {
+        (graph_start, 0)
+    };
+
+    // The toolbar stays: once it has scrolled off, it takes the first row.
+    let stuck = frame
+        .toolbar
+        .filter(|&at| !details_open && pinned == 0 && graph_start > at && graph_rows > MIN_GRAPH_ROWS);
+    let (graph_start, body_rows) = if stuck.is_some() {
+        let sel = frame.sel_line.map(|first| (first, frame.sel_end.unwrap_or(first + 1)));
+        (viewport_start_span(graph_end, body_rows - 1, sel, graph_start), body_rows - 1)
+    } else {
+        (graph_start, body_rows)
+    };
 
     let mut planned = Vec::with_capacity(visible);
-    planned.extend((0..pinned).map(ScreenLine::Frame));
+    planned.extend((0..pinned).chain(stuck).map(ScreenLine::Frame));
     planned.extend(
         (graph_start..graph_end)
             .take(body_rows)
@@ -1940,8 +2232,20 @@ fn screen_frame_mode(
     planned.extend((graph_end..team_end).take(team_take).map(ScreenLine::Frame));
     let (detail_lines, detail_scroll, detail_scroll_max, detail_page_rows) = if details_open {
         scroll_detail(frame, team_end, detail_end, detail_take, width, detail_scroll)
-    } else {
+    } else if frame.lines.get(team_end).is_some_and(String::is_empty) {
         (fit_detail(team_end, detail_end, detail_take, width), 0, 0, 0)
+    } else {
+        // the browse dock reads from its titled rule down
+        let mut dock: Vec<ScreenLine> = (team_end..detail_end).take(detail_take).map(ScreenLine::Frame).collect();
+        if detail_take < detail_end - team_end && detail_take > render::INSPECTOR_ROWS {
+            let more = style::Style::dim(style::MUTED);
+            // indented like the dock's text, less where that would reach the
+            // last cell
+            let hint = "↓ d shows the rest";
+            let indent = width.saturating_sub(1 + hint.chars().count()).min(3);
+            dock[detail_take - 1] = ScreenLine::Generated(style::paint(&format!("{:indent$}{hint}", ""), more));
+        }
+        (dock, 0, 0, 0)
     };
     planned.extend(detail_lines);
     planned.extend((footer_start..frame.lines.len()).map(ScreenLine::Frame));
@@ -1963,6 +2267,7 @@ fn screen_frame_mode(
             Some(hit)
         })
         .collect();
+    let animated = frame.animated.iter().any(|&line| source_to_screen.get(line).copied().flatten().is_some());
     let lines = planned
         .into_iter()
         .map(|line| match line {
@@ -1976,9 +2281,38 @@ fn screen_frame_mode(
         graph_start,
         graph_rows,
         body_rows,
+        lift,
         detail_scroll,
         detail_scroll_max,
         detail_page_rows,
+        animated,
+    }
+}
+
+impl App {
+    /// The `/` search text shown on the bottom row, if any.
+    fn search_line(&self) -> Option<String> {
+        let es = |n: usize| if n == 1 { "" } else { "es" };
+        match (&self.mode, &self.search) {
+            (Mode::Search { buf: q }, _) => Some(format!(
+                "/{q}▏  {} match{} — enter keeps it · esc clears",
+                self.search_matches,
+                es(self.search_matches)
+            )),
+            (Mode::Picker(_), _) => None,
+            (_, Some(q)) => Some(format!(
+                "/{q}  n/N cycles {} match{}",
+                self.search_matches,
+                es(self.search_matches)
+            )),
+            _ => None,
+        }
+    }
+
+    /// Rows the frame gets on a terminal of `h` rows: all of them, so that
+    /// the key hints sit on the bottom border.
+    fn frame_height(&self, h: usize) -> usize {
+        h.saturating_sub(usize::from(self.search_line().is_some()))
     }
 }
 
@@ -1987,9 +2321,10 @@ fn draw(app: &mut App, stdout: &mut std::io::Stdout) -> Result<(), String> {
     let (w, h) = ((w as usize).min(crate::scale::MAX_FRAME_WIDTH), h as usize);
     let main_view = !app.help && !matches!(app.mode, Mode::Picker(_));
     let frame = if app.help {
-        let lines = render::help_lines();
+        let lines = render::help_lines(w);
         render::Frame {
             header_end: 0,
+            toolbar: None,
             graph_end: lines.len(),
             team_end: lines.len(),
             detail_end: lines.len(),
@@ -1997,13 +2332,16 @@ fn draw(app: &mut App, stdout: &mut std::io::Stdout) -> Result<(), String> {
             sel_line: None,
             sel_end: None,
             row_starts: Vec::new(),
+            animated: Vec::new(),
             row_end: 0,
+            column_end: 0,
             hits: Vec::new(),
         }
     } else if let Mode::Picker(st) = &app.mode {
         let (lines, sel) = picker::lines(st, w);
         render::Frame {
             header_end: 0,
+            toolbar: None,
             graph_end: lines.len(),
             team_end: lines.len(),
             detail_end: lines.len(),
@@ -2011,7 +2349,9 @@ fn draw(app: &mut App, stdout: &mut std::io::Stdout) -> Result<(), String> {
             sel_line: sel,
             sel_end: sel.map(|s| s + 1),
             row_starts: Vec::new(),
+            animated: Vec::new(),
             row_end: 0,
+            column_end: 0,
             hits: Vec::new(),
         }
     } else {
@@ -2061,6 +2401,7 @@ fn draw(app: &mut App, stdout: &mut std::io::Stdout) -> Result<(), String> {
             w,
         )
         .len();
+        scene.anim = animation_step(style::state_glyph("working"), app.started.elapsed());
         set_budgets(
             &mut scene,
             Budgets {
@@ -2074,39 +2415,44 @@ fn draw(app: &mut App, stdout: &mut std::io::Stdout) -> Result<(), String> {
                 footer_rows,
             },
         );
-        render::compose_with_inspector(
-            &render::FrameInput {
-                doc: &app.loaded.doc,
-                scene: &scene,
-                selected: app.selected.as_deref(),
-                banner,
-                flash,
-                stale_min: stale,
-                watching: true,
-                herdr: hints.as_ref(),
-                herdr_link,
-                prompt: app.prompt_line(),
-                messages: &app.loaded.message_summaries,
-            },
-            w,
-            if app.details_open {
-                render::InspectorMode::Focus
-            } else {
-                render::InspectorMode::Compact
-            },
-        )
+        compose_fitted(&mut scene, app.frame_height(h), w, |scene| {
+            render::compose_with_inspector(
+                &render::FrameInput {
+                    doc: &app.loaded.doc,
+                    scene,
+                    selected: app.selected.as_deref(),
+                    banner: banner.clone(),
+                    flash: flash.clone(),
+                    stale_min: stale,
+                    watching: true,
+                    herdr: hints.as_ref(),
+                    herdr_link,
+                    prompt: app.prompt_line(),
+                    messages: &app.loaded.message_summaries,
+                },
+                w,
+                if app.details_open {
+                    render::InspectorMode::Focus
+                } else {
+                    render::InspectorMode::Compact
+                },
+            )
+        })
     };
-    let visible = h.saturating_sub(1);
+    let search = app.search_line();
+    let visible = app.frame_height(h);
     let layout_scroll = if app.help { 0 } else { app.scroll };
     let layout_details = main_view && app.details_open;
-    let screen = screen_frame_mode(
+    let screen = screen_frame_lifted(
         &frame,
         visible,
         w,
         layout_scroll,
         layout_details,
         app.detail_scroll,
+        app.lift,
     );
+    app.animating = screen.animated;
     app.hits = screen.hits;
     app.view_rows = visible;
     app.page_rows = rows_per_page(&frame, screen.body_rows);
@@ -2115,6 +2461,7 @@ fn draw(app: &mut App, stdout: &mut std::io::Stdout) -> Result<(), String> {
     app.detail_page_rows = screen.detail_page_rows;
     if main_view && !app.details_open {
         app.scroll = screen.graph_start;
+        app.lift = screen.lift;
     }
     app.frame = screen.lines;
     // Paint into ONE buffer and write it in ONE syscall. The old path
@@ -2141,34 +2488,17 @@ fn draw(app: &mut App, stdout: &mut std::io::Stdout) -> Result<(), String> {
         queue!(buf, cursor::MoveTo(0, i as u16), terminal::Clear(ClearType::UntilNewLine))
             .map_err(|e| e.to_string())?;
     }
-    // the bottom terminal row is never part of the frame — the live `/`
-    // query draws there, always on screen no matter where the trace is
-    if h > 0 {
+    // the live `/` query takes the bottom row while it is shown, so it is
+    // always on screen no matter where the trace is
+    if let Some(t) = search.filter(|_| h > 0) {
         queue!(buf, cursor::MoveTo(0, (h - 1) as u16), terminal::Clear(ClearType::UntilNewLine))
             .map_err(|e| e.to_string())?;
-        let es = |n: usize| if n == 1 { "" } else { "es" };
-        let text = match (&app.mode, &app.search) {
-            (Mode::Search { buf: q }, _) => Some(format!(
-                "/{q}▏  {} match{} — enter keeps it · esc clears",
-                app.search_matches,
-                es(app.search_matches)
-            )),
-            (Mode::Picker(_), _) => None,
-            (_, Some(q)) => Some(format!(
-                "/{q}  n/N cycles {} match{}",
-                app.search_matches,
-                es(app.search_matches)
-            )),
-            _ => None,
-        };
-        if let Some(t) = text {
-            write!(
-                buf,
-                " {}",
-                style::paint(&style::trunc(&t, w.saturating_sub(3)), style::Style::bold(style::ACCENT))
-            )
-            .map_err(|e| e.to_string())?;
-        }
+        write!(
+            buf,
+            " {}",
+            style::paint(&style::trunc(&t, w.saturating_sub(3)), style::Style::bold(style::ACCENT))
+        )
+        .map_err(|e| e.to_string())?;
     }
     // An identical frame is not worth a repaint: the event loop wakes on a
     // 300ms poll timeout whether or not anything happened, and repainting
@@ -2190,6 +2520,8 @@ mod tests {
     fn message_test_app() -> App {
         let starters = message::defaults();
         App {
+            started: Instant::now(),
+            animating: false,
             path: "run.json".into(),
             loaded: Loaded {
                 doc: serde_json::from_str(
@@ -2223,16 +2555,21 @@ mod tests {
             painted: Vec::new(),
             zoom: Vec::new(),
             folded: std::collections::HashSet::new(),
+            opened: std::collections::HashSet::new(),
+            detail: model::Detail::Normal,
             search: None,
             search_matches: 0,
             last_click: None,
             band_hidden: false,
+        lift: 0,
             team_hidden: false,
             team_live: None,
             herdr_session: None,
             alert_settings: None,
             alerts: None,
             alert_rx: None,
+            markers: None,
+            marker_source: |_| None,
         }
     }
 
@@ -2271,7 +2608,7 @@ mod tests {
 
         app.selected = Some("DEV".into());
         app.fold_or_up();
-        assert_eq!(app.selected.as_deref(), Some("PLAN"));
+        assert_eq!(app.selected.as_deref(), Some("project:CORE"));
         app.selected = Some("project:CORE".into());
         assert!(app.task_target().is_none(), "project rows cannot receive task messages");
 
@@ -2516,18 +2853,19 @@ mod tests {
                 assert!(unicode_width::UnicodeWidthStr::width(line.as_str()) <= w, "{at}: {line:?}\n{dump}");
             }
             // the inspector and the key footer (wrapped when narrow) are the last rows
-            let inspector = render::compact_inspector_rows(w);
+            let inspector = render::inspector_rows(&doc, Some(&scene), Some("A1·a1"), w).min(dock_cap(visible));
             let keys = plain[visible - footer_rows..].join(" ");
             assert!(keys.contains("d details") && keys.contains("⟳ watching"), "{at}\n{dump}");
-            assert!(plain[visible - footer_rows - inspector].starts_with('╭'), "{at}\n{dump}");
-            assert!(plain[visible - footer_rows - 1].starts_with('╰'), "{at}\n{dump}");
-            // band and team keep within a third of the pane each
+            assert!(plain[visible - footer_rows - 1 - inspector].starts_with("── A1"), "{at}\n{dump}");
+            assert_eq!(plain[visible - footer_rows - 1].trim(), "", "{at}\n{dump}");
+            // a pinned band and the team keep within a third of the pane each
             let band = render::band_height(&scene, w);
             let team = frame.team_end - frame.graph_end;
-            assert!(band <= visible / 3 && team <= visible / 3, "{at}: band {band} team {team}\n{dump}");
+            assert!(frame.header_end == 0 || band <= visible / 3, "{at}: band {band}\n{dump}");
+            assert!(team <= visible / 3, "{at}: team {team}\n{dump}");
             // every line of the stacked selection is on screen and clickable
             let (first, end) = (frame.sel_line.unwrap(), frame.sel_end.unwrap());
-            assert!(end - first >= 3, "{at}: A1 stacks");
+            assert!(end - first >= 2, "{at}: A1 stacks");
             let hits = screen
                 .hits
                 .iter()
@@ -2538,7 +2876,7 @@ mod tests {
             assert!(plain.iter().any(|l| l.contains("A1 store")), "{at}: the selected row's head is on screen\n{dump}");
             if h >= 56 {
                 let text = plain.join(" ").split_whitespace().collect::<Vec<_>>().join(" ");
-                for want in ["⚠ record says working", "⚠ not in record", "WORKING", "IDLE", "1. CURRENT", "2. WAITING"] {
+                for want in ["⚠ record says working", "⚠ not in record", "idle: Verifier", "Phase 1: API", "Phase 2: sidebar"] {
                     assert!(text.contains(want), "{at}: {want:?} not on screen\n{dump}");
                 }
                 // the title, banner, band and graph rows have room: nothing
@@ -2550,6 +2888,534 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Five phases with descriptions long enough that the whole plan needs
+    /// more than a third of a 68-column pane, and a few tasks under each.
+    fn plan_doc() -> Doc {
+        let words = "we browse the box for something warming after so we can serve lunch ";
+        let projects = (1..=5)
+            .map(|i| serde_json::json!({"id": format!("P{i}"), "title": format!("Phase {i}"),
+                "description": format!("{words}{}end-of-{i}.", words.repeat(i / 3))}))
+            .collect::<Vec<_>>();
+        let tasks = (0..30)
+            .map(|i| serde_json::json!({"id": format!("T{i:02}"), "title": format!("task {i:02}"),
+                "kind": "impl", "owner": "dev", "project": format!("P{}", i / 6 + 1),
+                "state": "done", "deps": [], "attempts": []}))
+            .collect::<Vec<_>>();
+        serde_json::from_value(serde_json::json!({
+            "dagr": 2,
+            "run": {"id": "plan", "title": "Plan",
+                    "purpose": format!("Add search to the recipe box so a cook finds dishes,\n{}by name or by an ingredient on hand, without scrolling at all.", words.repeat(15))},
+            "projects": projects,
+            "tasks": tasks
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn only_a_working_mark_on_screen_asks_for_animation() {
+        let doc: Doc = serde_json::from_value(crate::render::tests::run_like_doc()).unwrap();
+        let screen = |h: usize, details: bool| {
+            let mut scene = model::build(&doc, Some("project:survey"), None, None, &model::ViewOpts::default());
+            scene.anim = Some(1);
+            scene.band_rows = Some(0);
+            let frame = render::compose_with_inspector(
+                &render::FrameInput {
+                    doc: &doc,
+                    scene: &scene,
+                    selected: Some("project:survey"),
+                    banner: None,
+                    flash: None,
+                    stale_min: None,
+                    watching: true,
+                    herdr: None,
+                    herdr_link: None,
+                    prompt: None,
+                    messages: &[],
+                },
+                87,
+                if details { render::InspectorMode::Focus } else { render::InspectorMode::Compact },
+            );
+            screen_frame_mode(&frame, h, 87, 0, details, 0)
+        };
+        assert!(screen(60, false).animated, "the working rows are on screen");
+        assert!(!screen(12, false).animated, "they are below the fold");
+        assert!(!screen(60, true).animated, "the detail view draws no tree");
+    }
+
+    #[test]
+    fn the_star_glyph_override_turns_the_animation_off() {
+        assert_eq!(animation_step('◎', Duration::from_millis(0)), Some(0));
+        assert_eq!(animation_step('◎', Duration::from_millis(470)), Some(3));
+        assert_eq!(animation_step('*', Duration::from_millis(470)), None);
+    }
+
+    /// The live view's own budgets, composition and screen plan.
+    fn live_screen(doc: &Doc, selected: &str, w: usize, h: usize, details: bool, lift: usize) -> (render::Frame, ScreenFrame) {
+        let chip = crate::stats::header_chip(doc);
+        let mut scene = model::build(doc, Some(selected), None, chip.as_deref(), &model::ViewOpts::default());
+        scene.team = crate::team::view(doc, &crate::team::Live::default());
+        let footer = render::Footer { focus: details, watching: true, flash: None, herdr: Some(false) };
+        let footer_rows = render::footer_lines(&footer, w).len();
+        set_budgets(
+            &mut scene,
+            Budgets { banner: None, stale: Some(1390), h, w, band_on: true, details_open: details, normal: true, footer_rows },
+        );
+        let frame = compose_fitted(&mut scene, h - 1, w, |scene| {
+            render::compose_with_inspector(
+                &render::FrameInput {
+                    doc,
+                    scene,
+                    selected: Some(selected),
+                    banner: None,
+                    flash: None,
+                    stale_min: Some(1390),
+                    watching: true,
+                    herdr: None,
+                    herdr_link: Some(false),
+                    prompt: None,
+                    messages: &[],
+                },
+                w,
+                if details { render::InspectorMode::Focus } else { render::InspectorMode::Compact },
+            )
+        });
+        let screen = screen_frame_lifted(&frame, h - 1, w, 0, details, 0, lift);
+        (frame, screen)
+    }
+
+    fn run_like() -> Doc {
+        serde_json::from_value(crate::render::tests::run_like_doc()).unwrap()
+    }
+
+    /// The whole composed frame of the live view, plain, at usual pane sizes.
+    fn run_like_frame(w: usize, h: usize, selected: &str) -> (render::Frame, Vec<String>) {
+        let (frame, _) = live_screen(&run_like(), selected, w, h, false, 0);
+        let plain = frame.lines.iter().map(|l| select::plain(l).trim_end().to_string()).collect();
+        (frame, plain)
+    }
+
+    #[test]
+    fn exactly_one_blank_line_or_titled_rule_separates_the_sections() {
+        for w in [68usize, 87] {
+            let (frame, plain) = run_like_frame(w, 61, "project:survey");
+            let dump = plain.join("\n");
+            assert!(!plain.windows(2).any(|p| p[0].is_empty() && p[1].is_empty()), "w={w}\n{dump}");
+            let at = |start: &str| plain.iter().position(|l| l.starts_with(start)).unwrap_or_else(|| panic!("w={w} no {start:?}\n{dump}"));
+            let blanks_before = |i: usize| (plain[i - 1].is_empty(), !plain[i - 2].is_empty());
+            for start in [" j/k"] {
+                assert_eq!(blanks_before(at(start)), (true, true), "w={w} before {start:?}\n{dump}");
+            }
+            let toolbar = frame.toolbar.expect("toolbar");
+            assert_eq!(frame.row_starts[0], toolbar + 1, "w={w}: right above the first phase\n{dump}");
+            assert_eq!(blanks_before(toolbar), (true, true), "w={w} before the tree\n{dump}");
+            assert_eq!(blanks_before(at(" team  ")), (true, true), "w={w} before the team\n{dump}");
+            // the detail box opens with its titled rule: no blank line too
+            let detail = &plain[frame.team_end];
+            assert!(detail.contains('─') && detail.contains("1 Survey"), "w={w}: {detail:?}");
+            assert!(!plain[frame.team_end - 1].is_empty(), "w={w}\n{dump}");
+        }
+    }
+
+    #[test]
+    fn the_metrics_never_break_inside_a_figure() {
+        for w in [30usize, 40, 55, 60, 66, 68, 72, 80, 87] {
+            let (_, plain) = run_like_frame(w, 61, "project:survey");
+            let end = plain.iter().position(|l| l.is_empty()).unwrap();
+            let header = &plain[..end];
+            for unit in ["started 13:25", "running 23h 10m", "2 working", "1 blocked", "eta ~60m", "⚠ data 1390m old"] {
+                assert!(header.iter().any(|l| l.contains(unit)), "w={w}: {unit:?} split: {header:#?}");
+            }
+            assert!(!header.iter().any(|l| l.starts_with(" ·") || l.ends_with(" ·")), "w={w}: {header:#?}");
+        }
+    }
+
+    #[test]
+    fn the_purpose_flows_as_one_paragraph() {
+        let (_, plain) = run_like_frame(87, 61, "project:survey");
+        let first = plain.iter().position(|l| l.starts_with(" Add search so cooks")).unwrap();
+        assert!(plain[first].contains("on hand, with"), "{:#?}", &plain[first..first + 3]);
+    }
+
+    #[test]
+    fn the_footer_takes_the_bottom_row_unless_a_search_is_shown() {
+        let mut app = message_test_app();
+        assert_eq!(app.frame_height(61), 61);
+        app.search = Some("w1".into());
+        assert_eq!(app.frame_height(61), 60);
+        app.search = None;
+        app.mode = Mode::Search { buf: String::new() };
+        assert_eq!(app.frame_height(61), 60);
+    }
+
+    fn flowed(lines: &[String]) -> String {
+        let text = lines.iter().map(|l| select::plain(l)).collect::<Vec<_>>().join(" ");
+        text.split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+
+    fn on_screen(screen: &ScreenFrame, key: &str) -> bool {
+        screen.hits.iter().any(|h| matches!(&h.target, render::HitTarget::Row(k) if k == key))
+    }
+
+    #[test]
+    fn the_live_view_never_cuts_a_plan_line_at_any_height() {
+        let doc = plan_doc();
+        for w in [37usize, 68, 87, 160] {
+            for h in 14..=90 {
+                for selected in ["project:P1", "T14", "T29"] {
+                    let (frame, screen) = live_screen(&doc, selected, w, h, false, 0);
+                    let at = format!("{w}x{h} {selected}");
+                    let plan = &frame.lines[..frame.graph_end];
+                    assert!(!plan.iter().any(|l| select::plain(l).contains('…')), "{at}: {plan:#?}");
+                    let text = flowed(plan);
+                    for i in 1..=5 {
+                        assert!(text.contains(&format!("end-of-{i}.")), "{at}: phase {i} not whole: {text}");
+                    }
+                    assert!(text.contains("without scrolling at all."), "{at}: {text}");
+                    assert!(on_screen(&screen, selected), "{at}: selection off screen");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_plan_taller_than_a_third_scrolls_and_the_first_row_brings_it_back() {
+        let doc = plan_doc();
+        // tall enough for the whole plan beside the first row, too short to pin it
+        let (frame, screen) = live_screen(&doc, "T29", 68, 50, false, 0);
+        assert_eq!(frame.header_end, 0, "not pinned");
+        assert!(screen.graph_start > 0 && on_screen(&screen, "T29"), "it scrolled away");
+        let (_, screen) = live_screen(&doc, "project:P1", 68, 50, false, 0);
+        assert_eq!(screen.graph_start, 0);
+        assert!(flowed(&screen.lines).contains("Add search to the recipe box"), "title and purpose back");
+        assert!(flowed(&screen.lines).contains("end-of-1."));
+
+        // shorter still: the plan alone fills the graph rows; scrolling up
+        // from the first row reaches its top, one line at a time
+        let (_, still) = live_screen(&doc, "project:P1", 68, 26, false, 0);
+        assert!(still.graph_start > 1 && on_screen(&still, "project:P1"));
+        let (_, one) = live_screen(&doc, "project:P1", 68, 26, false, 1);
+        assert_eq!((one.graph_start, one.lift), (still.graph_start - 1, 1));
+        let (_, top) = live_screen(&doc, "project:P1", 68, 26, false, usize::MAX);
+        assert_eq!((top.graph_start, top.lift), (0, still.graph_start));
+        // only the first row lifts the view
+        let (_, other) = live_screen(&doc, "T29", 68, 26, false, usize::MAX);
+        assert_eq!(other.lift, 0);
+        assert!(on_screen(&other, "T29"));
+
+        // a pane tall enough keeps it pinned, as before
+        let (frame, screen) = live_screen(&doc, "T29", 68, 90, false, 0);
+        assert!(frame.header_end > 0);
+        assert!(flowed(&screen.lines).contains("end-of-5."));
+    }
+
+    #[test]
+    fn keys_scroll_above_the_first_row_before_the_selection_moves() {
+        let mut app = message_test_app();
+        app.loaded.doc = plan_doc();
+        let keys = app.selectable_keys();
+        app.selected = Some(keys[0].clone());
+        app.move_sel(-1);
+        app.move_sel(-1);
+        assert_eq!((app.lift, app.selected.as_deref()), (2, Some(keys[0].as_str())));
+        app.move_sel(1);
+        assert_eq!((app.lift, app.selected.as_deref()), (1, Some(keys[0].as_str())));
+        app.move_sel(1);
+        app.move_sel(1);
+        assert_eq!((app.lift, app.selected.as_deref()), (0, Some(keys[1].as_str())));
+    }
+
+    #[test]
+    fn a_long_dock_takes_a_third_and_says_there_is_more() {
+        let doc: Doc = serde_json::from_value(crate::render::tests::run_like_doc()).unwrap();
+        let (frame, screen) = live_screen(&doc, "W1·a1", 40, 24, false, 0);
+        assert!(frame.detail_end - frame.team_end > dock_cap(23), "the fixture needs a long dock");
+        let plain: Vec<String> = screen.lines.iter().map(|l| select::plain(l)).collect();
+        let head = plain.iter().position(|l| l.starts_with("── W1")).expect("dock");
+        assert!(plain[head + dock_cap(23) - 1].starts_with("   ↓ d shows the rest"), "{plain:#?}");
+        assert!(screen.graph_rows >= 8, "{plain:#?}");
+    }
+
+    #[test]
+    fn the_more_below_line_fits_a_narrow_dock() {
+        let doc: Doc = serde_json::from_value(crate::render::tests::run_like_doc()).unwrap();
+        for w in [20, 21, 22, 40] {
+            let (_, screen) = live_screen(&doc, "W1·a1", w, 24, false, 0);
+            let plain: Vec<String> = screen.lines.iter().map(|l| select::plain(l).trim_end().to_string()).collect();
+            let line = plain.iter().find(|l| l.ends_with("d shows the rest")).unwrap_or_else(|| panic!("w={w}: {plain:#?}"));
+            // the terminal's last cell stays empty
+            assert!(line.chars().count() < w, "w={w}: {line:?}");
+            assert_eq!(line.trim_start(), "↓ d shows the rest", "w={w}");
+        }
+    }
+
+    #[test]
+    fn the_queue_wraps_in_full_only_where_the_right_column_fits_the_pane() {
+        let title = "Open the beta to cooks and their families next week and tell them how to send notes";
+        let run = |n: usize| -> Doc {
+            let tasks: Vec<serde_json::Value> = (1..=n)
+                .map(|i| serde_json::json!({"id": format!("B{i}"), "title": title, "kind": "impl",
+                    "state": "blocked", "unblock": "owner decides whether guests may search too", "deps": []}))
+                .collect();
+            serde_json::from_value(serde_json::json!({"dagr": 3, "run": {"id": "jam"}, "tasks": tasks,
+                "team": [{"role": "Lead"}, {"role": "Writer", "agent": "w"}]}))
+            .unwrap()
+        };
+        let column = |n: usize, h: usize| -> (usize, usize, Vec<String>) {
+            let (frame, screen) = live_screen(&run(n), "B1", 160, h, false, 0);
+            let right = screen.lines.iter().take(screen.graph_rows)
+                .map(|l| select::slice(&select::plain(l), 160 - 53, 160).trim_end().to_string())
+                .collect();
+            (frame.column_end, screen.graph_rows, right)
+        };
+        // few entries: in full, the long name on its own lines
+        let (end, rows, right) = column(3, 45);
+        assert!(end <= rows, "{right:#?}");
+        assert!(!right.iter().any(|l| l.contains('…')), "{right:#?}");
+        assert!(right.iter().any(|l| l.trim_start().starts_with("→ owner decides")), "{right:#?}");
+        // too many for the pane: capped, so every entry and the team stay on screen
+        let (end, rows, right) = column(8, 45);
+        assert!(end <= rows, "{end} > {rows}: {right:#?}");
+        assert_eq!(right.iter().filter(|l| l.contains("■ B")).count(), 8, "{right:#?}");
+        assert!(right.iter().any(|l| l.trim_start().starts_with("team")), "{right:#?}");
+        assert!(right.iter().any(|l| l.contains("… 0m")), "{right:#?}");
+        // a taller pane holds them in full again
+        let (_, _, right) = column(8, 80);
+        assert!(!right.iter().any(|l| l.contains('…')), "{right:#?}");
+    }
+
+    /// Compose what the app would draw and take its click regions.
+    fn lay_out(app: &mut App) -> Vec<String> {
+        let scene = app.scene();
+        let frame = render::compose_with_inspector(
+            &render::FrameInput {
+                doc: &app.loaded.doc,
+                scene: &scene,
+                selected: app.selected.as_deref(),
+                banner: None,
+                flash: None,
+                stale_min: None,
+                watching: false,
+                herdr: None,
+                herdr_link: None,
+                prompt: None,
+                messages: &[],
+            },
+            80,
+            if app.details_open { render::InspectorMode::Focus } else { render::InspectorMode::Compact },
+        );
+        let screen = screen_frame_mode(&frame, 60, 80, 0, app.details_open, 0);
+        app.hits = screen.hits;
+        app.view_rows = screen.lines.len();
+        screen.lines.iter().map(|l| select::plain(l)).collect()
+    }
+
+    fn line_with(lines: &[String], text: &str) -> usize {
+        lines.iter().position(|l| l.contains(text)).unwrap_or_else(|| panic!("no {text:?}: {lines:#?}"))
+    }
+
+    fn click_at(app: &mut App, col: usize, text: &str, at: Instant) {
+        let row = line_with(&lay_out(app), text);
+        app.mouse_click(col, row, at);
+    }
+
+    /// Two clicks 100ms apart at one spot, the screen redrawn between them.
+    fn double_at(app: &mut App, col: usize, row: usize, at: Instant) {
+        lay_out(app);
+        app.mouse_click(col, row, at);
+        lay_out(app);
+        app.mouse_click(col, row, at + Duration::from_millis(100));
+    }
+
+    fn recipe_app() -> App {
+        let mut app = message_test_app();
+        app.loaded.doc = serde_json::from_value(crate::render::tests::run_like_doc()).unwrap();
+        app.selected = Some("project:beta".into());
+        app
+    }
+
+    fn shown(app: &mut App) -> String {
+        lay_out(app).join("\n")
+    }
+
+    /// Click `text` on the toolbar row.
+    fn press(app: &mut App, text: &str, at: Instant) {
+        let lines = lay_out(app);
+        let row = line_with(&lines, "[−] [+]");
+        let byte = lines[row].find(text).unwrap_or_else(|| panic!("no {text:?}: {:?}", lines[row]));
+        app.mouse_click(style::text_width(&lines[row][..byte]), row, at);
+    }
+
+    const PHASES: [&str; 6] =
+        ["1 Survey", "2 Index", "3 Verify", "4 Pantry Sync", "5 Beta kitchen", "6 Launch"];
+
+    fn arrows(app: &mut App) -> String {
+        let lines = lay_out(app);
+        PHASES
+            .iter()
+            .filter_map(|p| lines.iter().find(|l| l.contains(p) && (l.starts_with(" ▸ ") || l.starts_with(" ▾ "))))
+            .map(|l| l.chars().nth(1).unwrap())
+            .collect()
+    }
+
+    fn phased_app() -> App {
+        let mut app = recipe_app();
+        app.loaded.doc = crate::render::tests::phased_doc();
+        app
+    }
+
+    #[test]
+    fn one_click_or_key_opens_or_closes_every_phase() {
+        let mut app = phased_app();
+        let t = Instant::now();
+        let at_first = arrows(&mut app);
+        assert!(at_first.contains('▸') && at_first.contains('▾'), "{at_first}");
+        press(&mut app, "▾▾", t);
+        let all = arrows(&mut app);
+        assert!(!all.contains('▸') && all.len() > at_first.len() / 2, "{all}\n{}", shown(&mut app));
+        press(&mut app, "close all", secs(t, 1));
+        let none = arrows(&mut app);
+        assert!(!none.contains('▾') && none.chars().count() == all.chars().count(), "{none}");
+        assert!(app.selected.as_deref().is_some_and(|s| s.starts_with("project:")), "{:?}", app.selected);
+
+        assert!(app.view_key('e'));
+        assert_eq!(arrows(&mut app), all);
+        assert!(app.view_key('c'));
+        assert_eq!(arrows(&mut app), none);
+    }
+
+    #[test]
+    fn the_detail_buttons_and_keys_step_one_level_and_stop_at_the_ends() {
+        let mut app = phased_app();
+        let t = Instant::now();
+        let level = |app: &App| match app.detail {
+            model::Detail::Less => "less",
+            model::Detail::Normal => "normal",
+            model::Detail::More => "more",
+        };
+        press(&mut app, "[+]", t);
+        assert_eq!(level(&app), "more");
+        // a fast second click is a second click, never a double-click
+        press(&mut app, "[+]", t + Duration::from_millis(100));
+        assert_eq!(level(&app), "more");
+        assert!(!app.details_open);
+        assert!(shown(&mut app).contains("detail more [−] [+]"));
+        press(&mut app, "[−]", secs(t, 1));
+        press(&mut app, "[−]", secs(t, 1) + Duration::from_millis(100));
+        assert_eq!(level(&app), "less");
+        assert!(!app.details_open);
+        for (key, want) in [('-', "less"), ('+', "normal"), ('=', "more"), ('+', "more"), ('-', "normal")] {
+            assert!(app.view_key(key));
+            assert_eq!(level(&app), want, "after {key}");
+        }
+        assert!(!app.view_key('x'));
+    }
+
+    #[test]
+    fn a_level_that_drops_the_selected_try_lands_on_its_task() {
+        let mut app = recipe_app();
+        let mut doc = crate::render::tests::run_like_doc();
+        let task = doc["tasks"].as_array_mut().unwrap().iter_mut().find(|t| t["id"] == "W1").unwrap();
+        let mut again = task["attempts"][0].clone();
+        again["id"] = "W1·a2".into();
+        again["n"] = 2.into();
+        task["attempts"].as_array_mut().unwrap().push(again);
+        app.loaded.doc = serde_json::from_value(doc).unwrap();
+        app.selected = Some("W1·a2".into());
+        assert!(app.selectable_keys().contains(&"W1·a2".to_string()), "{:?}", app.selectable_keys());
+        app.view_key('-');
+        let keys = app.selectable_keys();
+        assert!(app.selected.as_ref().is_some_and(|s| keys.contains(s) && s.starts_with("W1")), "{:?} {keys:?}", app.selected);
+    }
+
+    #[test]
+    fn the_toolbar_stays_on_screen_when_an_unpinned_list_scrolls() {
+        let doc = tall_doc(None);
+        for (visible, selected) in [(24, "T39"), (24, "T20"), (12, "T39")] {
+            let frame = composed_with(&doc, selected, 72, render::InspectorMode::Compact);
+            assert_eq!(frame.header_end, 0, "no band, so no pinned header");
+            let screen = screen_frame_mode(&frame, visible, 72, 0, false, 0);
+            let plain: Vec<String> = screen.lines.iter().map(|l| select::plain(l)).collect();
+            let at = format!("{visible} {selected}: {plain:#?}");
+            assert!(screen.graph_start > frame.toolbar.unwrap(), "{at}");
+            assert!(plain[0].contains("[−] [+]"), "{at}");
+            assert_eq!(screen.body_rows, screen.graph_rows - 1, "{at}");
+            assert!(plain[1..screen.graph_rows].iter().any(|l| l.contains(selected)), "{at}");
+            let row = screen
+                .hits
+                .iter()
+                .find(|h| matches!(&h.target, render::HitTarget::Row(k) if k == selected))
+                .unwrap_or_else(|| panic!("{at}"));
+            assert!(plain[row.line].contains(selected), "{at}");
+            assert!(screen.hits.iter().any(|h| h.line == 0 && matches!(h.target, render::HitTarget::More)), "{at}");
+        }
+        // at the top it is where it was drawn, once
+        let frame = composed_with(&doc, "T00", 72, render::InspectorMode::Compact);
+        let screen = screen_frame_mode(&frame, 24, 72, 0, false, 0);
+        let plain: Vec<String> = screen.lines.iter().map(|l| select::plain(l)).collect();
+        assert_eq!(plain.iter().filter(|l| l.contains("[−] [+]")).count(), 1, "{plain:#?}");
+        assert_eq!(screen.body_rows, screen.graph_rows);
+    }
+
+    fn secs(start: Instant, n: u64) -> Instant {
+        start + Duration::from_secs(n)
+    }
+
+    #[test]
+    fn a_click_selects_and_a_double_click_opens_and_closes_what_is_under_it() {
+        let mut app = recipe_app();
+        let t = Instant::now();
+        // a task: its details
+        click_at(&mut app, 12, "Review the photo layout", t);
+        assert_eq!((app.selected.as_deref(), app.details_open), (Some("Q1"), false));
+        let row = line_with(&lay_out(&mut app), "Review the photo layout");
+        double_at(&mut app, 12, row, secs(t, 1));
+        assert!(app.details_open && app.zoom.is_empty());
+        double_at(&mut app, 12, row, secs(t, 2));
+        assert!(!app.details_open && app.selected.as_deref() == Some("Q1"));
+
+        // a phase: its tasks; a second double-click reverses it
+        let row = line_with(&lay_out(&mut app), "2 Index");
+        double_at(&mut app, 12, row, secs(t, 3));
+        assert!(lay_out(&mut app).iter().any(|l| l.contains("Port the query parser")));
+        double_at(&mut app, 12, row, secs(t, 4));
+        assert!(lay_out(&mut app).iter().all(|l| !l.contains("Port the query parser")));
+        assert!(!app.details_open && app.zoom.is_empty(), "the mouse never zooms");
+
+        // two slow clicks are two clicks
+        click_at(&mut app, 12, "2 Index", secs(t, 6));
+        click_at(&mut app, 12, "2 Index", secs(t, 7));
+        assert!(app.is_folded("project:index"));
+    }
+
+    #[test]
+    fn the_arrow_opens_and_closes_and_its_two_clicks_do_not_undo_each_other() {
+        let mut app = recipe_app();
+        let t = Instant::now();
+        assert!(!app.is_folded("project:beta") && app.is_folded("project:index"));
+        click_at(&mut app, 1, "5 Beta kitchen", t);
+        assert!(app.is_folded("project:beta"), "a click on the open arrow closes");
+        click_at(&mut app, 1, "5 Beta kitchen", secs(t, 1));
+        assert!(!app.is_folded("project:beta"));
+        let row = line_with(&lay_out(&mut app), "2 Index");
+        double_at(&mut app, 1, row, secs(t, 2));
+        assert!(!app.is_folded("project:index"), "one double-click, one change");
+        let row = line_with(&lay_out(&mut app), "2 Index");
+        double_at(&mut app, 1, row, secs(t, 3));
+        assert!(app.is_folded("project:index"));
+        assert!(app.zoom.is_empty() && !app.details_open);
+    }
+
+    #[test]
+    fn the_dock_takes_a_double_click_too() {
+        let mut app = recipe_app();
+        app.selected = Some("Q1".into());
+        let t = Instant::now();
+        click_at(&mut app, 12, "── Q1", t);
+        assert!(!app.details_open, "one click only selects");
+        click_at(&mut app, 12, "── Q1", t + Duration::from_millis(100));
+        assert!(app.details_open);
     }
 
     #[test]
@@ -2579,18 +3445,18 @@ mod tests {
     }
 
     #[test]
-    fn compact_inspector_keeps_selection_geometry_constant() {
+    fn a_long_dock_never_pushes_the_list_away() {
         let short = tall_doc(None);
         let long = tall_doc(Some("criterion ".repeat(120)));
         let short = composed_with(&short, "T20", 72, render::InspectorMode::Compact);
         let long = composed_with(&long, "T20", 72, render::InspectorMode::Compact);
-        assert_eq!(short.detail_end - short.graph_end, 4);
-        assert_eq!(long.detail_end - long.graph_end, 4);
+        assert_eq!(short.detail_end - short.graph_end, render::INSPECTOR_ROWS);
+        assert!(long.detail_end - long.graph_end > dock_cap(20));
 
         let short_screen = screen_frame_mode(&short, 20, 72, 0, false, 0);
         let long_screen = screen_frame_mode(&long, 20, 72, 0, false, 0);
-        assert_eq!(short_screen.graph_rows, long_screen.graph_rows);
-        assert_eq!(short_screen.graph_rows, 15, "20 rows - 4 inspector - 1 footer");
+        assert_eq!(long_screen.graph_rows + dock_cap(20), short_screen.graph_rows + render::INSPECTOR_ROWS);
+        assert_eq!(short_screen.graph_rows, 15, "20 rows - 2 dock - blank - 2 footer");
         assert_eq!(short_screen.lines.len(), 20);
         assert_eq!(long_screen.lines.len(), 20);
         assert!(
@@ -2749,9 +3615,9 @@ mod tests {
             let at = format!("w={w}\n{}", screen.lines.iter().map(|l| select::plain(l)).collect::<Vec<_>>().join("\n"));
             assert_eq!(screen.lines.len(), visible, "{at}");
             assert_eq!(&screen.lines[visible - keys.len()..], &keys[..], "{at}");
-            let inspector = render::compact_inspector_rows(w);
-            assert_eq!(screen.graph_rows, visible - keys.len() - inspector, "{at}");
-            assert_eq!(screen.body_rows, screen.graph_rows, "{at}");
+            let inspector = render::inspector_rows(&doc, Some(&scene), Some("T20"), w).min(dock_cap(visible));
+            assert_eq!(screen.graph_rows, visible - keys.len() - 1 - inspector, "{at}: a blank line above the keys");
+            assert_eq!(screen.body_rows, screen.graph_rows - 1, "{at}: the toolbar keeps a row");
             // ctrl-d/u move by graph rows on screen, not counting the footer
             assert_eq!(rows_per_page(&frame, screen.body_rows), screen.body_rows, "{at}");
             if w < 60 {
@@ -2791,8 +3657,8 @@ mod tests {
         assert_eq!(band_budget(30, false, 4, 3), 10);
         assert_eq!(band_budget(20, true, 4, 1), 5);
         assert_eq!(band_budget(20, true, 4, 3), 3);
-        assert_eq!(team_budget(13, 0, 4, 1), 3);
-        assert_eq!(team_budget(13, 0, 4, 3), 1);
+        assert_eq!(team_budget(13, 0, 4, 1), 2, "three rows, one of them the blank before it");
+        assert_eq!(team_budget(13, 0, 4, 3), 0);
     }
 
     #[test]
@@ -2816,8 +3682,8 @@ mod tests {
         assert!(plain.iter().any(|line| line.contains("[m] message orchestrator")), "action survives");
         assert!(plain.iter().any(|line| line.ends_with('┘')), "card remains framed");
         // 40 columns wrap the key legend; its last line ends the screen
-        assert!(plain.last().is_some_and(|line| line.contains("? · q")), "{}", plain.join("\n"));
-        assert!(plain[plain.len() - 2].contains("d details"), "{}", plain.join("\n"));
+        assert!(plain.last().is_some_and(|line| line.contains("q quit")), "{}", plain.join("\n"));
+        assert!(plain.iter().rev().take(3).any(|line| line.contains("d details")), "{}", plain.join("\n"));
     }
 
     #[test]
@@ -2835,7 +3701,7 @@ mod tests {
         for line in ["line one", "line two", "line three"] {
             assert!(plain.iter().any(|row| row.contains(line)), "missing prompt {line:?}");
         }
-        assert!(plain.last().is_some_and(|line| line.contains("j/k")));
+        assert!(plain[plain.len() - 2].contains("j/k move"), "{}", plain.join("\n"));
     }
 
     fn banded_doc() -> Doc {
@@ -2862,7 +3728,7 @@ mod tests {
         serde_json::from_value(serde_json::json!({
             "dagr": 3,
             "run": {"id": "banded", "title": "Banded",
-                    "purpose": "Why the run exists.\nHow it gets there."},
+                    "purpose": format!("Why the run exists.\n{}", "It gets there one phase at a time. ".repeat(13))},
             "projects": projects,
             "tasks": tasks
         }))
@@ -2891,18 +3757,14 @@ mod tests {
         )
     }
 
-    /// Rows between the title and the spacer: the drawn band.
+    /// Lines of the purpose between the title and the spacer.
     fn band_len(frame: &render::Frame) -> usize {
-        frame
-            .lines
-            .iter()
-            .position(|line| select::plain(line).trim().is_empty())
-            .expect("spacer")
-            - 1
+        let plain = frame.lines.iter().map(|l| select::plain(l)).collect::<Vec<_>>();
+        plain.iter().position(|l| l.trim().is_empty()).map_or(0, |end| end - 1)
     }
 
     #[test]
-    fn short_panes_drop_the_band_before_the_graph() {
+    fn short_panes_unpin_the_band_instead_of_cutting_it() {
         assert_eq!(band_budget(10, false, 4, 1), 0, "title + 3 graph rows + inspector + footer");
         assert_eq!(band_budget(12, false, 4, 1), 2);
         assert_eq!(band_budget(30, false, 4, 1), 10, "a third of the pane");
@@ -2911,34 +3773,22 @@ mod tests {
 
         let doc = banded_doc();
         let full = banded_frame(&doc, "T00", usize::MAX, render::InspectorMode::Compact);
-        assert_eq!(band_len(&full), 6, "two purpose lines + four phases");
+        assert_eq!(band_len(&full), 7, "the whole purpose");
 
-        for visible in 6..=40 {
+        for visible in 10..=40 {
             let budget = band_budget(visible, false, 4, 1);
-            let frame = banded_frame(&doc, "T00", budget, render::InspectorMode::Compact);
-            let band = band_len(&frame);
-            assert!(band <= visible / 3, "visible={visible}: band {band} over a third");
+            let frame = banded_frame(&doc, "T00", budget.max(1), render::InspectorMode::Compact);
+            assert_eq!(band_len(&frame), 7, "visible={visible}: never shortened");
+            assert_eq!(frame.header_end > 0, budget >= 7, "visible={visible}: pinned only within budget");
             let screen = screen_frame_mode(&frame, visible, 72, 0, false, 0);
-            if visible >= 10 {
-                assert!(
-                    screen.graph_rows >= 2 + band + MIN_GRAPH_ROWS,
-                    "visible={visible}: band {band} took graph rows ({})",
-                    screen.graph_rows
-                );
-                let plain = screen.lines.iter().map(|l| select::plain(l)).collect::<Vec<_>>();
-                assert!(plain.iter().any(|l| l.contains("T00")), "visible={visible}: selection on screen");
-            } else {
-                assert_eq!(band, 0, "visible={visible}: no room, no band");
-            }
+            let plain = screen.lines.iter().map(|l| select::plain(l)).collect::<Vec<_>>();
+            assert!(plain.iter().any(|l| l.contains("T00")), "visible={visible}: selection on screen");
         }
-        let twelve = banded_frame(&doc, "T00", band_budget(12, false, 4, 1), render::InspectorMode::Compact);
-        let plain = twelve.lines.iter().map(|l| select::plain(l)).collect::<Vec<_>>();
-        assert_eq!(plain[1].trim_end(), " Why the run exists.");
-        assert!(plain[2].starts_with(" phases 1 CURRENT · 2 WAITING"), "{:?}", plain[2]);
 
         for visible in 15..=40 {
             let budget = band_budget(visible, true, 4, 1);
             let frame = banded_frame(&doc, "T15", budget, render::InspectorMode::Focus);
+            assert!(matches!(band_len(&frame), 0 | 7), "visible={visible}: focus: whole or absent");
             let screen = screen_frame_mode(&frame, visible, 72, 0, true, 0);
             assert_eq!(
                 screen.graph_rows, frame.graph_end,
@@ -2955,7 +3805,7 @@ mod tests {
         for selected in ["T00", "T25", "T39"] {
             let frame = banded_frame(&doc, selected, budget, render::InspectorMode::Compact);
             let header = frame.header_end;
-            assert_eq!(header, 1 + 6 + 1, "title, two purpose lines, four phases, spacer");
+            assert_eq!(header, 1 + 7 + 1 + 1, "title, purpose, spacer, toolbar");
             let logical = frame.lines.iter().map(|l| select::plain(l)).collect::<Vec<_>>();
             for scroll in [0, 10, 1000] {
                 let screen = screen_frame_mode(&frame, visible, 72, scroll, false, 0);
@@ -2965,7 +3815,6 @@ mod tests {
                 assert_eq!(&plain[..header], &logical[..header], "{at}: the header is pinned");
                 assert!(plain[0].contains("Banded"), "{at}");
                 assert!(plain[1].contains("Why the run exists."), "{at}");
-                assert!(plain[3].contains("1. ") && plain[3].contains("Phase 1"), "{at}: {:?}", plain[3]);
                 assert!(screen.graph_start >= header, "{at}");
                 assert_eq!(screen.body_rows, screen.graph_rows - header, "{at}");
                 // the selected row is on screen under the header, and its
@@ -2992,7 +3841,7 @@ mod tests {
         // header scroll with the graph, as before.
         let short = banded_frame(&doc, "T39", band_budget(9, false, 4, 1), render::InspectorMode::Compact);
         let screen = screen_frame_mode(&short, 9, 72, 0, false, 0);
-        assert_eq!(screen.body_rows, screen.graph_rows, "nothing pinned");
+        assert_eq!(screen.body_rows, screen.graph_rows - 1, "nothing pinned but the toolbar");
         let plain = screen.lines.iter().map(|l| select::plain(l)).collect::<Vec<_>>();
         assert!(!plain[0].contains("Banded"), "the title scrolled away: {:?}", plain[0]);
         assert!(plain.iter().any(|l| l.contains("T39")));
@@ -3002,8 +3851,9 @@ mod tests {
         let frame = composed_with(&plain_doc, "T39", 72, render::InspectorMode::Compact);
         assert_eq!(frame.header_end, 0);
         let screen = screen_frame_mode(&frame, visible, 72, 0, false, 0);
-        assert_eq!(screen.body_rows, screen.graph_rows);
+        assert_eq!(screen.body_rows, screen.graph_rows - 1);
         let plain = screen.lines.iter().map(|l| select::plain(l)).collect::<Vec<_>>();
+        assert!(plain[0].contains("[−] [+]"), "only the toolbar stays: {:?}", plain[0]);
         assert!(!plain[0].contains("tall"), "the title scrolls with the graph: {:?}", plain[0]);
         assert!(plain.iter().any(|l| l.contains("T39")));
     }
@@ -3023,13 +3873,13 @@ mod tests {
         let mut scene = model::build(doc, Some("T00"), None, None, &model::ViewOpts::default());
         let footer = render::Footer { focus: false, watching: false, flash: None, herdr: None };
         let footer_rows = render::footer_lines(&footer, w).len();
-        scene.band_rows = Some(band_budget(visible, false, render::compact_inspector_rows(w), footer_rows));
+        scene.band_rows = Some(band_budget(visible, false, render::INSPECTOR_ROWS, footer_rows));
         let live = crate::team::Live {
             agents: Some(crate::team::tests::agents(&[("w1:p1", "working"), ("w1:p2", "working")])),
             ..crate::team::Live::default()
         };
         scene.team = crate::team::view(doc, &live);
-        scene.team_rows = Some(team_budget(visible, render::band_height(&scene, w), render::compact_inspector_rows(w), footer_rows));
+        scene.team_rows = Some(team_budget(visible, render::band_height(&scene, w), render::INSPECTOR_ROWS, footer_rows + 1));
         let frame = render::compose_with_inspector(
             &render::FrameInput {
                 doc,
@@ -3054,10 +3904,10 @@ mod tests {
     #[test]
     fn cockpit_docks_a_bounded_team_above_the_inspector() {
         assert_eq!(team_budget(10, 0, 4, 1), 0, "title, spacer, 3 graph rows, inspector, footer");
-        assert_eq!(team_budget(13, 0, 4, 1), 3);
-        assert_eq!(team_budget(30, 0, 4, 1), 10, "a third of the pane");
-        assert_eq!(team_budget(30, 4, 4, 1), 10);
-        assert_eq!(team_budget(20, 6, 4, 1), 4, "the band's rows come first");
+        assert_eq!(team_budget(13, 0, 4, 1), 2);
+        assert_eq!(team_budget(30, 0, 4, 1), 9, "a third of the pane, less the blank before it");
+        assert_eq!(team_budget(30, 4, 4, 1), 9);
+        assert_eq!(team_budget(20, 6, 4, 1), 3, "the band's rows come first");
 
         let doc = team_doc();
         for visible in 8..=40 {
@@ -3067,34 +3917,34 @@ mod tests {
             assert_eq!(screen.lines.len(), visible, "visible={visible}");
             let plain = screen.lines.iter().map(|l| select::plain(l)).collect::<Vec<_>>();
             // inspector and footer stay docked at the bottom
-            assert!(plain[visible - 1].contains("d details"), "visible={visible}: {plain:#?}");
+            let keys = render::footer_lines(&render::Footer { focus: false, watching: false, flash: None, herdr: None }, 80).len();
+            assert!(plain[visible - keys..].join(" ").contains("d details"), "visible={visible}: {plain:#?}");
             if visible >= 13 {
                 assert!(screen.graph_rows >= 2 + MIN_GRAPH_ROWS, "visible={visible}: {}", screen.graph_rows);
-                // the team sits directly above the four inspector rows
-                let heading = visible - 1 - 4 - team_rows;
-                assert!(plain[heading].starts_with(" team  3 sessions"), "visible={visible}: {plain:#?}");
+                // the team sits directly above the two dock rows, one blank
+                // line below the graph; the footer has one above it
+                let blank = visible - keys - 1 - render::INSPECTOR_ROWS - team_rows;
+                assert_eq!(plain[blank].trim(), "", "visible={visible}: {plain:#?}");
+                assert!(plain[blank + 1].starts_with(" team  "), "visible={visible}: {plain:#?}");
                 assert!(plain.iter().any(|l| l.contains("T00")), "visible={visible}: selection on screen");
             }
         }
-        // a tall pane shows every member in full
-        let (frame, _) = team_screen(&doc, 40, 80);
-        assert_eq!(frame.team_end - frame.graph_end, 8);
-        // a short one collapses: heading + head rows, idle folded
-        let (frame, screen) = team_screen(&doc, 16, 80);
-        let section = frame.lines[frame.graph_end..frame.team_end]
-            .iter()
-            .map(|l| select::plain(l).trim_end().to_string())
-            .collect::<Vec<_>>();
-        assert_eq!(team_budget(16, 0, 4, 1), 5);
+        // a tall pane shows every active member and who is idle
+        let section = |visible| {
+            let (frame, screen) = team_screen(&doc, visible, 80);
+            assert_eq!(screen.lines.len(), visible);
+            frame.lines[frame.graph_end..frame.team_end]
+                .iter()
+                .map(|l| select::plain(l).trim_end().to_string())
+                .collect::<Vec<_>>()
+        };
         assert_eq!(
-            section,
-            vec![
-                " team  3 sessions · 2 active",
-                " Lead  pl-lead  WORKING  Coordinating",
-                " Writer  pl-writer  WORKING  Implementing the change",
-                " +1 idle: Verifier",
-            ]
+            section(40),
+            ["", " team  ✻ Lead: Coordinating", "       ✻ Writer on build", "       idle: Verifier"]
         );
+        // a short one has the counts
+        assert_eq!(section(12), ["", " team  2 working · 1 idle"]);
+        let (_, screen) = team_screen(&doc, 16, 80);
         assert_eq!(screen.lines.len(), 16);
     }
 
@@ -3130,6 +3980,46 @@ mod tests {
         assert_eq!(app.alert_status(), None, "no status line");
         assert!(!message::journal_path(&path).exists(), "no journal writes");
         assert_eq!(std::fs::read(&path).unwrap(), raw);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// Two views of one run: only the one holding the alert lease marks the
+    /// working pane, and quitting it puts the label back.
+    #[test]
+    fn only_the_view_with_the_alert_lease_marks_working_panes() {
+        use crate::marker::tests::Fake;
+        let (path, _) = alert_run("marks");
+        let doc = serde_json::json!({
+            "dagr": 3, "run": {"id": "r", "orchestrator": {"pane": "w1:p1"}},
+            "tasks": [{"id": "T7", "state": "working", "attempts": [
+                {"id": "a", "state": "working", "actor": "Writer", "locator": {"pane": "w1:p2"}}]}],
+            "team": [{"role": "Lead", "pane": "w1:p1"},
+                     {"role": "Writer", "pane": "w1:p2", "task": "T7"}]
+        });
+        let view = |fake: &Fake| {
+            let mut app = message_test_app();
+            app.path = path.display().to_string();
+            app.loaded.doc = serde_json::from_value(doc.clone()).unwrap();
+            app.alert_settings = Some(alert::Settings { grace: Duration::ZERO, silent: Duration::ZERO });
+            app.markers = Some(marker::Flasher::start(Box::new(fake.clone()), Duration::from_millis(10)));
+            app.tick_alerts();
+            app
+        };
+        let panes = [("w1:p1", Some("lead")), ("w1:p2", Some("writer"))];
+        let (held, other) = (Fake::with(&panes), Fake::with(&panes));
+        let first = view(&held);
+        let second = view(&other);
+        let until = Instant::now() + Duration::from_secs(2);
+        while held.label("w1:p2").as_deref() == Some("writer") && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(held.label("w1:p2").unwrap().ends_with(" T7 · writer"), "{:?}", held.label("w1:p2"));
+        assert!(held.state().renames.iter().all(|(pane, _)| pane == "w1:p2"));
+        let calls = { let s = other.state(); (s.lists, s.renames.len()) };
+        assert_eq!(calls, (0, 0), "no lease, no calls");
+        drop(second);
+        drop(first);
+        assert_eq!(held.label("w1:p2").as_deref(), Some("writer"));
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 

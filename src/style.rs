@@ -6,23 +6,48 @@ pub struct Style {
     pub fg: Option<u8>,
     pub bold: bool,
     pub dim: bool,
+    /// A line through the text: canceled or retired work.
+    pub strike: bool,
 }
 
 impl Style {
     pub const fn fg(c: u8) -> Self {
-        Style { fg: Some(c), bold: false, dim: false }
+        Style { fg: Some(c), bold: false, dim: false, strike: false }
     }
     pub const fn bold(c: u8) -> Self {
-        Style { fg: Some(c), bold: true, dim: false }
+        Style { fg: Some(c), bold: true, dim: false, strike: false }
     }
     pub const fn dim(c: u8) -> Self {
-        Style { fg: Some(c), bold: false, dim: true }
+        Style { fg: Some(c), bold: false, dim: true, strike: false }
     }
     pub const fn plain() -> Self {
-        Style { fg: None, bold: false, dim: false }
+        Style { fg: None, bold: false, dim: false, strike: false }
     }
     pub const fn plain_dim() -> Self {
-        Style { fg: None, bold: false, dim: true }
+        Style { fg: None, bold: false, dim: true, strike: false }
+    }
+    /// The same ink, struck through when `on`.
+    pub const fn struck(self, on: bool) -> Self {
+        Style { strike: on, ..self }
+    }
+
+    /// The SGR codes that switch this style on. Terminal faint on a grey is
+    /// unreadable on a dark background, so a dim grey is only its grey, and
+    /// dim default-colour text takes `MUTED`. Hues keep the faint step.
+    fn sgr(self, out: &mut String) {
+        let fg = self.fg.or(self.dim.then_some(MUTED));
+        if self.bold {
+            out.push_str("\x1b[1m");
+        }
+        if self.dim && fg.is_some_and(|c| c < GREY_RAMP) {
+            out.push_str("\x1b[2m");
+        }
+        if self.strike {
+            out.push_str("\x1b[9m");
+        }
+        if let Some(c) = fg {
+            out.push_str(&format!("\x1b[38;5;{c}m"));
+        }
     }
 }
 
@@ -31,27 +56,28 @@ pub const DONE: u8 = 114;
 pub const WORKING: u8 = 81;
 pub const BLOCKED: u8 = 203;
 pub const REVIEW: u8 = 221;
-pub const QUEUED: u8 = 245;
+pub const QUEUED: u8 = 249;
 pub const FAILED: u8 = 167;
 pub const REJECTED: u8 = 209; // orange — a human/review sent it back
 pub const EDGE: u8 = 240;
-pub const TEXT: u8 = 252;
-pub const MUTED: u8 = 245;
+pub const TEXT: u8 = 255;
+pub const MUTED: u8 = 249; // secondary text: readable, still below TEXT
 pub const ACCENT: u8 = 141; // all relational ink: » ← ▍ tags
 pub const RULE: u8 = 238;
-pub const GHOST: u8 = 246; // dotted-future rows
+pub const GHOST: u8 = 247; // dotted-future rows
 pub const EV_REPORTED: u8 = 110;
 pub const EV_HEURISTIC: u8 = 180;
 pub const SEL_BG: u8 = 236;
+/// First index of the 256-colour grey ramp.
+const GREY_RAMP: u8 = 232;
 
 pub fn state_color(state: &str) -> u8 {
     match state {
-        "done" => DONE,
+        "done" | "merged" | "live" => DONE,
         "working" => WORKING,
         "blocked" => BLOCKED,
         "review" => REVIEW,
-        "queued" | "waiting" | "unassigned" => QUEUED,
-        "ready" => DONE,
+        "queued" | "waiting" | "unclaimed" | "waits_reply" => QUEUED,
         "failed" => FAILED,
         "rejected" => REJECTED,
         "canceled" => MUTED,
@@ -64,21 +90,19 @@ pub fn state_color(state: &str) -> u8 {
 
 pub fn state_glyph(state: &str) -> char {
     match state {
-        "done" => '●',
-        // Some terminal/font stacks fall back to a mismatched face for
-        // geometric symbols. ◎ is the coherent default; an explicit `*`
-        // override is the portable escape hatch (auto-detecting visual font
-        // metrics is not possible through a terminal protocol).
+        "done" | "merged" | "live" => '●',
+        // Some terminal/font stacks fall back to a mismatched face for the
+        // star. An explicit `*` is the portable escape hatch, and keeps the
+        // mark still (auto-detecting visual font metrics is not possible
+        // through a terminal protocol).
         "working" if std::env::var("DAGR_WORKING_GLYPH").as_deref() == Ok("*") => '*',
-        "working" => '◎',
+        "working" => '✻',
         "blocked" => '■',
-        "review" => '◈',
-        "queued" | "waiting" | "ready" | "unassigned" => '○',
+        "queued" | "waiting" | "unclaimed" | "waits_reply" | "review" | "needs_answer" => '○',
+        "settled_unverified" => '○',
         "failed" | "rejected" => '✗',
         "canceled" => '×',
-        "settled_unverified" => '◌',
         "lost" => '?',
-        "needs_answer" => '◈',
         _ => '·',
     }
 }
@@ -135,14 +159,6 @@ pub fn evidence(tier: &str) -> (char, u8) {
     }
 }
 
-/// Live-state chip mark for compact dependency lists.
-pub fn chip_mark(state: &str) -> char {
-    match state {
-        "done" => '✓',
-        s => state_glyph(s),
-    }
-}
-
 // ── styled line buffer: build one row as (text, style) spans ────────
 pub struct Line {
     w: usize,
@@ -189,6 +205,13 @@ impl Line {
         xi
     }
 
+    /// Whether cell `i` carries the strike. It runs through words and the
+    /// single space between them, never through padding or wider gaps.
+    fn struck_at(&self, i: usize) -> bool {
+        let ink = |j: usize| j < self.w && self.st[j].strike && self.ch[j] != ' ';
+        self.st[i].strike && (self.ch[i] != ' ' || (i > 0 && ink(i - 1) && ink(i + 1)))
+    }
+
     /// Emit the row as ANSI. `bg` lays a selection background under the
     /// full width; `pad` keeps trailing blank cells (for side-by-side
     /// panel joins) instead of trimming them.
@@ -204,18 +227,13 @@ impl Line {
         }
         let mut cur: Option<Style> = None;
         for i in 0..end {
-            let sty = self.st[i];
+            let sty = self.st[i].struck(self.struck_at(i));
             if cur != Some(sty) {
                 out.push_str("\x1b[39m\x1b[22m");
-                if sty.bold {
-                    out.push_str("\x1b[1m");
+                if cur.is_some_and(|c| c.strike) {
+                    out.push_str("\x1b[29m");
                 }
-                if sty.dim {
-                    out.push_str("\x1b[2m");
-                }
-                if let Some(c) = sty.fg {
-                    out.push_str(&format!("\x1b[38;5;{c}m"));
-                }
+                sty.sgr(&mut out);
                 cur = Some(sty);
             }
             if self.ch[i] != '\0' {
@@ -232,15 +250,7 @@ impl Line {
 
 pub fn paint(s: &str, style: Style) -> String {
     let mut out = String::new();
-    if style.bold {
-        out.push_str("\x1b[1m");
-    }
-    if style.dim {
-        out.push_str("\x1b[2m");
-    }
-    if let Some(c) = style.fg {
-        out.push_str(&format!("\x1b[38;5;{c}m"));
-    }
+    style.sgr(&mut out);
     out.push_str(&terminal_safe(s));
     out.push_str("\x1b[0m");
     out
@@ -291,5 +301,22 @@ mod tests {
         let rendered = line.render(None, false);
         assert!(!rendered.contains("\x1b[31m"));
         assert!(rendered.contains("\\x1b[31m\\u{202e}"), "{rendered:?}");
+    }
+
+    #[test]
+    fn greys_are_never_faint_and_sit_clearly_below_primary_text() {
+        let [muted, queued, ghost, text] = std::hint::black_box([MUTED, QUEUED, GHOST, TEXT]);
+        assert!(muted >= 248 && queued >= 248 && ghost >= 246 && text >= muted + 4);
+        for style in [Style::dim(MUTED), Style::dim(GHOST), Style::dim(RULE), Style::plain_dim()] {
+            let mut line = Line::new(4);
+            line.put(0, "x", style);
+            for out in [line.render(None, false), paint("x", style)] {
+                assert!(!out.contains("\x1b[2m"), "{out:?}");
+            }
+        }
+        // default-colour dim text takes the muted grey instead of faint
+        assert!(paint("x", Style::plain_dim()).contains(&format!("\x1b[38;5;{MUTED}m")));
+        // hues keep their faint step: it is what ranks them below live ones
+        assert!(paint("x", Style::dim(DONE)).contains("\x1b[2m"));
     }
 }

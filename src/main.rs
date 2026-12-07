@@ -7,6 +7,7 @@ mod alert;
 mod check;
 mod contract;
 mod herdr;
+mod marker;
 mod message;
 mod model;
 mod picker;

@@ -6,7 +6,7 @@
 //! of (state, width, presentation mode).
 
 use crate::contract::{Attempt, Doc, Task};
-use crate::model::{parse_min, GateJoin, PhaseState, PhaseSummary, Row, Scene, Seg};
+use crate::model::{parse_min, Detail, Row, Scene, Seg};
 use crate::style::{self, paint, trunc, Line, Style};
 use crate::team::{MemberView, TeamView};
 use unicode_width::UnicodeWidthStr;
@@ -281,7 +281,7 @@ fn child_stem(row: &Row, drawn_rail: &str) -> Option<usize> {
         return None;
     }
     if row.project {
-        return Some(1 + drawn_rail.width() + 2);
+        return Some(1 + drawn_rail.width());
     }
     if row.rail == " " {
         Some(1)
@@ -290,113 +290,18 @@ fn child_stem(row: &Row, drawn_rail: &str) -> Option<usize> {
     }
 }
 
-fn join_mark_style(state: &str) -> Style {
-    Style {
-        fg: Some(style::state_color(state)),
-        bold: matches!(state, "working" | "blocked" | "failed" | "lost"),
-        dim: false,
-    }
-}
-
-/// The join carries the same information at three densities. Prefer the
-/// per-input strip; collapse to state counts, then to N→1 when the rail or
-/// terminal leaves less room. The selected gate still unrolls exact ids.
-fn join_candidates(join: &GateJoin) -> [Vec<Seg>; 3] {
-    let mut full: Vec<Seg> = join
-        .states
-        .iter()
-        .map(|state| {
-            Seg(
-                style::state_glyph(state).to_string(),
-                join_mark_style(state),
-            )
-        })
-        .collect();
-    full.push(Seg("→".into(), Style::fg(style::ACCENT)));
-
-    let mut counts = Vec::new();
-    let mut emitted = 0usize;
-    for state in [
-        "done",
-        "working",
-        "review",
-        "needs_answer",
-        "blocked",
-        "ready",
-        "waiting",
-        "unassigned",
-        "queued",
-        "failed",
-        "rejected",
-        "canceled",
-        "settled_unverified",
-        "lost",
-    ] {
-        let count = join.states.iter().filter(|s| s.as_str() == state).count();
-        if count == 0 {
-            continue;
-        }
-        if emitted > 0 {
-            counts.push(Seg(" ".into(), Style::plain()));
-        }
-        counts.push(Seg(
-            format!("{}{count}", style::state_glyph(state)),
-            join_mark_style(state),
-        ));
-        emitted += count;
-    }
-    let unknown = join.states.len().saturating_sub(emitted);
-    if unknown > 0 {
-        if emitted > 0 {
-            counts.push(Seg(" ".into(), Style::plain()));
-        }
-        counts.push(Seg(format!("·{unknown}"), Style::fg(style::MUTED)));
-    }
-    counts.push(Seg("→".into(), Style::fg(style::ACCENT)));
-
-    let total = vec![Seg(
-        format!("{}→1 ", join.states.len()),
-        Style::bold(style::ACCENT),
-    )];
-    [full, counts, total]
-}
-
-/// Draw the optional join prefix, row glyph, and id while reserving enough
-/// room for a recognizable id. Returns the first column after the id.
-fn row_head(
-    line: &mut Line,
-    row: &Row,
-    mut x: usize,
-    limit: usize,
-    force_tiny_join: bool,
-    name_prefix: usize,
-) -> usize {
-    if let Some(join) = &row.join {
-        let reserve_name = row.name.width().min(name_prefix) + 2; // glyph + gap + useful id
-        let room = limit.saturating_sub(x + reserve_name);
-        let candidates = join_candidates(join);
-        let picked = if force_tiny_join {
-            candidates.get(2).filter(|segs| seg_width(segs) <= room)
-        } else {
-            candidates.iter().find(|segs| seg_width(segs) <= room)
-        };
-        if let Some(segs) = picked {
-            x = seg_put(line, x, segs, limit);
-        }
-    }
-    x = line.put(
-        x,
-        &row.glyph.to_string(),
-        Style { fg: Some(row.glyph_color), bold: row.hot, dim: false },
-    );
+/// Draw the row glyph and id. Returns the first column after the id.
+fn row_head(line: &mut Line, row: &Row, x: usize) -> usize {
+    let (glyph, color) = row.mark();
+    let x = line.put(x, &glyph.to_string(), Style { fg: Some(color), bold: row.hot, dim: false, strike: false });
     let name_style = if row.dotted && row.glyph != '»' {
         Style::fg(style::GHOST)
     } else if row.glyph == '»' {
         Style::fg(style::ACCENT)
     } else {
-        Style { fg: Some(row.glyph_color), bold: row.hot, dim: false }
+        Style { fg: Some(row.glyph_color), bold: row.hot, dim: false, strike: false }
     };
-    line.put(x, &format!(" {}", row.name), name_style)
+    line.put(x, &format!(" {}", row.name), name_style.struck(row.struck))
 }
 
 /// Preserve the row's local branch ending while eliding ancestry that cannot
@@ -429,545 +334,280 @@ fn fit_rail(rail: &str, max_width: usize) -> String {
 
 fn head_min_width(row: &Row, name_prefix: usize) -> usize {
     let name = row.name.width().min(name_prefix);
-    let base = 1 + usize::from(name > 0) + name; // glyph, gap, recognizable id
-    row.join
-        .as_ref()
-        .map(|join| seg_width(&join_candidates(join)[2]))
-        .unwrap_or(0)
-        + base
+    1 + usize::from(name > 0) + name // glyph, gap, recognizable id
 }
 
-/// Lines a stacked trace row may take: title, notes and the state line
-/// each get a few; past that the block ends with `…`.
-const ROW_TITLE_LINES: usize = 3;
+/// A group's explanation starts this far right of its arrow: the column of
+/// its tasks' ids.
+const EXPLAIN_INDENT: usize = 4;
 
-/// Lines a note block (the `⇠` notes) or a criteria block (`✓`) may take
-/// at `width` columns: enough for about 320 characters, at least six, so
-/// a normal ProjectLoop note or criteria line wraps in full even in a
-/// 37-column pane. Only a genuinely huge field ends with `…`.
-fn note_lines(width: usize) -> usize {
-    (320 / width.max(1)).max(6)
-}
-
-/// The row's annotations as wrapped blocks: the `⇠` notes (extra deps and
-/// the task note) and the `✓` criteria, each with its own cap.
-fn chip_blocks(chips: &[Seg], width: usize) -> Vec<Vec<Seg>> {
-    let (criteria, notes): (Vec<Seg>, Vec<Seg>) =
-        chips.iter().cloned().partition(|Seg(s, _)| s.trim_start().starts_with('✓'));
-    let mut out = Vec::new();
-    for block in [notes, criteria] {
-        if !block.is_empty() {
-            out.extend(wrap_capped(&block, width, width, note_lines(width)));
-        }
-    }
-    out
-}
-const ROW_META_LINES: usize = 4;
-
-/// Recursive projects are structural scope nodes, not task records. Keep the
-/// fold caret outside the graph; the aggregate-state node then occupies the
-/// exact column from which the project's direct child rails descend.
-/// When the one-line form would cut something, the row stacks instead.
+/// A group (a top-level one is a phase): a fold arrow, the title, the counts
+/// at the right, and under them its explanation inside the rail. Also the
+/// column span of the arrow and a space either side, for the mouse.
 fn project_line(row: &Row, w: usize, selected: bool) -> (Vec<String>, Option<(usize, usize)>) {
-    let mut l = Line::new(w);
-    let status_full = seg_width(&row.status);
-    let status_w = status_full.min(30);
-    let min_head = 4 + row.name.width().min(8); // ▾ + gap + state node + gap + useful id
-    let show_status =
-        status_w > 0 && w > 1 + row.rail.width() + min_head + 2 + status_w;
-    let status_x = if show_status { w.saturating_sub(status_w + 1) } else { w };
-    let max_rail = status_x.saturating_sub(2).saturating_sub(min_head);
-    let rail = fit_rail(&row.rail, max_rail);
-    let mut fits = rail == row.rail && status_full == status_w && (show_status || status_w == 0);
-    let mut x = l.put(1, &rail, Style::fg(style::EDGE));
-    let fold_x = x;
-    x = l.put(x, &format!("{} ", row.glyph), Style::bold(row.glyph_color));
-    x = l.put(
-        x,
-        &format!("{} ", style::state_glyph(&row.state)),
-        Style::bold(style::state_color(&row.state)),
-    );
-    fits &= row.name.width() <= status_x.saturating_sub(x);
-    x = l.put(
-        x,
-        &trunc(&row.name, status_x.saturating_sub(x)),
-        Style::bold(style::TEXT),
-    );
-    if !row.title.is_empty() {
-        let text = format!(" · {}", row.title);
-        fits &= x + 3 < status_x && text.width() <= status_x.saturating_sub(x + 1);
-    }
-    if !row.title.is_empty() && x + 3 < status_x {
-        x = l.put(
-            x,
-            &trunc(
-                &format!(" · {}", row.title),
-                status_x.saturating_sub(x + 1),
-            ),
-            Style::fg(style::TEXT),
-        );
-    }
-    if !row.chips.is_empty() {
-        fits &= x + 2 + seg_width(&row.chips) <= status_x.saturating_sub(1);
-    }
-    if !row.chips.is_empty() && x + 2 < status_x {
-        x = seg_put(&mut l, x + 2, &row.chips, status_x.saturating_sub(1));
-    }
-    if show_status && x + 2 < status_x {
-        l.put(
-            x + 1,
-            &"─".repeat(status_x.saturating_sub(x + 2)),
-            Style::dim(style::RULE),
-        );
-    }
-    fits &= !show_status || status_x > x + 1;
-    if show_status && status_x > x + 1 {
-        seg_put(&mut l, status_x, &row.status, w.saturating_sub(1));
-    }
-    if !fits && w >= 8 {
-        return project_stacked(row, w, selected);
-    }
-    (
-        vec![l.render(if selected { Some(style::SEL_BG) } else { None }, true)],
-        row.fold.as_ref().map(|_| (fold_x, fold_x + 1)),
-    )
-}
-
-/// A project row on several lines: caret, state node, id and title
-/// wrapped under the title, then the notes and the state tally.
-fn project_stacked(row: &Row, w: usize, selected: bool) -> (Vec<String>, Option<(usize, usize)>) {
     let limit = w.saturating_sub(1);
-    let min_head = 4 + row.name.width().min(8);
-    let rail = fit_rail(&row.rail, limit.saturating_sub(1 + min_head + 6));
+    let rail = fit_rail(&row.rail, limit.saturating_sub(12));
+    let fold_x = 1 + rail.width();
+    let title_x = fold_x + 2;
+    let room = limit.saturating_sub(title_x).max(1);
+    let title = if row.title.is_empty() { &row.name } else { &row.title };
+    let title = [Seg(title.clone(), Style::bold(style::TEXT).struck(row.struck))];
+    let status_w = seg_width(&row.status);
+    let beside = status_w > 0 && seg_width(&title) + 2 + status_w <= room;
+
     let mut l = Line::new(w);
-    let mut x = l.put(1, &rail, Style::fg(style::EDGE));
-    let fold_x = x;
-    x = l.put(x, &format!("{} ", row.glyph), Style::bold(row.glyph_color));
-    let node_x = x;
-    x = l.put(
-        x,
-        &format!("{} ", style::state_glyph(&row.state)),
-        Style::bold(style::state_color(&row.state)),
-    );
-    x = l.put(x, &trunc(&row.name, limit.saturating_sub(x)), Style::bold(style::TEXT));
-    let indent = cap_indent(node_x + 2, node_x, w);
-    let first = limit.saturating_sub(x);
-    let rest = limit.saturating_sub(indent);
-    let mut title_lines = Vec::new();
-    if !row.title.is_empty() && first > 3 && rest > 0 {
-        title_lines = wrap_capped(
-            &[Seg(format!(" · {}", row.title), Style::fg(style::TEXT))],
-            first,
-            rest,
-            ROW_TITLE_LINES,
-        );
+    l.put(1, &rail, Style::fg(style::EDGE));
+    l.put(fold_x, &format!("{} ", row.glyph), Style::bold(row.mark().1));
+    let mut title_lines = wrap_capped(&title, room, room, MAX_FOCUS_BODY_ROWS).into_iter();
+    if let Some(segs) = title_lines.next() {
+        seg_put(&mut l, title_x, &segs, limit);
     }
-    if let Some(segs) = title_lines.first() {
-        seg_put(&mut l, x, segs, limit);
+    if beside {
+        seg_put(&mut l, limit - status_w, &row.status, limit);
     }
-    let stem = child_stem(row, &rail);
     let bg = if selected { Some(style::SEL_BG) } else { None };
     let mut out = vec![l.render(bg, true)];
-    let mut more: Vec<Vec<Seg>> = title_lines.into_iter().skip(1).collect();
-    if rest > 0 {
-        if !row.chips.is_empty() {
-            more.extend(chip_blocks(&row.chips, rest));
-        }
-        if !row.status.is_empty() {
-            more.extend(wrap_capped(&row.status, rest, rest, ROW_META_LINES));
-        }
-    }
-    for segs in &more {
-        out.push(continuation_line(row, &rail, stem, &[(indent, segs, limit)], w, selected));
-    }
-    (out, row.fold.as_ref().map(|_| (fold_x, fold_x + 1)))
-}
-
-/// One full-grammar trace row, responsive: model/status/agent columns
-/// hang off the right edge. Also returns the column span of the fold
-/// chip when one was drawn, so a click on it can toggle the fold. A title,
-/// note, model or agent that does not fit its column wraps inside that
-/// column onto continuation lines instead of being cut.
-fn full_row(row: &Row, w: usize, selected: bool) -> (Vec<String>, Option<(usize, usize)>) {
-    if row.project {
-        return project_line(row, w, selected);
-    }
-    let model_x = w.saturating_sub(44);
-    let st_x = w.saturating_sub(31);
-    let ag_x = w
-        .saturating_sub(21)
-        .max(st_x.saturating_add(seg_width(&row.status).min(13) + 1))
-        .min(w.saturating_sub(1));
-    let mut l = Line::new(w);
-    if row.lit {
-        l.put(0, "▍", Style::bold(style::ACCENT));
-    }
-    let rail_style = if row.dotted { Style::fg(style::GHOST) } else { Style::fg(style::EDGE) };
-    let max_rail = model_x.saturating_sub(2).saturating_sub(head_min_width(row, 8));
-    let rail = fit_rail(&row.rail, max_rail);
-    let mut x = l.put(1, &rail, rail_style);
-    if row.reentry && !rail.is_empty() {
-        // the branch lead's `─` becomes ↩ — the loop lives in the rail
-        l.put(x - 1, "↩", Style::bold(style::REJECTED));
-    }
-    x = row_head(&mut l, row, x, model_x.saturating_sub(1), false, 8);
-    // the fold chip sits BEFORE the title: on a folded row the fold is
-    // the fact, and a long title must never push it off the row
-    let mut fold_span = None;
-    if let Some(f) = &row.fold {
-        let fx = x + 2;
-        x = seg_put(&mut l, fx, &f.segs, model_x.saturating_sub(1));
-        fold_span = Some((fx, x));
-    }
-    x += 2;
-    let title_x = x;
-    let title_room = model_x.saturating_sub(x + 1);
-    let title_style = if row.dotted {
-        Style::dim(style::GHOST)
-    } else if row.title_dim {
-        Style::plain_dim()
-    } else {
-        Style::fg(style::TEXT)
-    };
-    let text_limit = model_x.saturating_sub(1);
-    let chips_fit = row.chips.is_empty()
-        || title_x + row.title.width().min(title_room) + 2 + seg_width(&row.chips) <= text_limit;
-    let model_room = st_x.saturating_sub(model_x + 1).max(1);
-    let agent_room = w.saturating_sub(ag_x);
-    let fits = row.title.width() <= title_room
-        && chips_fit
-        && row.model.width() <= 12
-        && row.agent.width() <= agent_room;
-    if fits || title_room < 4 {
-        x = l.put(x, &trunc(&row.title, title_room), title_style);
-        if !row.chips.is_empty() {
-            x = seg_put(&mut l, x + 2, &row.chips, model_x.saturating_sub(1));
-        }
-        if row.milestone && x + 2 < model_x {
-            l.put(
-                x + 1,
-                &"─".repeat(model_x.saturating_sub(x + 2)),
-                Style::dim(style::ACCENT),
-            );
-        }
-        if let Some(tag) = &row.tag {
-            // selection ink stays in the title column — drop it rather than
-            // run under the right-hung model/status columns
-            if x + 2 + tag.width() < model_x {
-                l.put(x + 2, tag, Style::bold(style::ACCENT));
-            }
-        }
-        l.put(model_x, &trunc(&row.model, 12), Style::dim(style::MUTED));
-        seg_put(&mut l, st_x, &row.status, ag_x.saturating_sub(1));
-        l.put(ag_x, &trunc(&row.agent, w - ag_x), Style::dim(style::MUTED));
-        return (vec![l.render(if selected { Some(style::SEL_BG) } else { None }, true)], fold_span);
-    }
-
-    // Wrapped: every column keeps its own lane, continuation lines below.
-    let mut text = vec![Seg(row.title.clone(), title_style)];
-    if !row.chips.is_empty() {
-        text.push(Seg("  ".into(), Style::plain()));
-        text.extend(row.chips.iter().cloned());
-    }
-    let text_lines =
-        wrap_capped(&text, title_room, title_room, ROW_TITLE_LINES + 2 * note_lines(title_room));
-    let model_lines = if row.model.width() <= 12 {
-        vec![vec![Seg(row.model.clone(), Style::dim(style::MUTED))]]
-    } else {
-        wrap_capped(&[Seg(row.model.clone(), Style::dim(style::MUTED))], model_room, model_room, ROW_META_LINES)
-    };
-    let agent_cell = w.saturating_sub(1).saturating_sub(ag_x).max(1);
-    let agent_lines = if row.agent.width() <= agent_room {
-        vec![vec![Seg(row.agent.clone(), Style::dim(style::MUTED))]]
-    } else {
-        wrap_capped(&[Seg(row.agent.clone(), Style::dim(style::MUTED))], agent_cell, agent_cell, ROW_META_LINES)
-    };
-    if let Some(first) = text_lines.first() {
-        x = seg_put(&mut l, title_x, first, text_limit);
-    }
-    if text_lines.len() == 1 {
-        if row.milestone && x + 2 < model_x {
-            l.put(x + 1, &"─".repeat(model_x.saturating_sub(x + 2)), Style::dim(style::ACCENT));
-        }
-        if let Some(tag) = &row.tag {
-            if x + 2 + tag.width() < model_x {
-                l.put(x + 2, tag, Style::bold(style::ACCENT));
-            }
-        }
-    }
-    let model_limit = st_x.saturating_sub(1).max(model_x + 1);
-    if let Some(first) = model_lines.first() {
-        seg_put(&mut l, model_x, first, model_limit);
-    }
-    seg_put(&mut l, st_x, &row.status, ag_x.saturating_sub(1));
-    if let Some(first) = agent_lines.first() {
-        seg_put(&mut l, ag_x, first, w);
-    }
-    let mut out = vec![l.render(if selected { Some(style::SEL_BG) } else { None }, true)];
     let stem = child_stem(row, &rail);
-    let height = text_lines.len().max(model_lines.len()).max(agent_lines.len());
-    let empty: Vec<Seg> = Vec::new();
-    for i in 1..height {
-        let t = text_lines.get(i).unwrap_or(&empty);
-        let m = model_lines.get(i).unwrap_or(&empty);
-        let a = agent_lines.get(i).unwrap_or(&empty);
-        out.push(continuation_line(
-            row,
-            &rail,
-            stem,
-            &[
-                (title_x, t.as_slice(), text_limit),
-                (model_x, m.as_slice(), model_limit),
-                (ag_x, a.as_slice(), w.saturating_sub(1)),
-            ],
-            w,
-            selected,
-        ));
+    for segs in title_lines {
+        out.push(continuation_line(row, &rail, stem, &[(title_x, &segs, limit)], w, selected));
     }
-    (out, fold_span)
+    if !beside {
+        // no room beside the title: the counts take their own lines, broken
+        // between them
+        let counts: Vec<(&str, Seg)> =
+            row.status.iter().filter(|s| s.0 != " · ").map(|s| (" · ", s.clone())).collect();
+        for line in pack_units(&counts, room).0 {
+            for segs in wrap_capped(&line, room, room, MAX_FOCUS_BODY_ROWS) {
+                out.push(continuation_line(row, &rail, stem, &[(title_x, &segs, limit)], w, selected));
+            }
+        }
+    }
+    if let Some(text) = &row.explain {
+        let x = cap_indent(fold_x + EXPLAIN_INDENT, fold_x, w);
+        let width = limit.saturating_sub(x).max(1);
+        let segs = [Seg(text.clone(), Style::fg(style::MUTED).struck(row.struck))];
+        for segs in wrap_capped(&segs, width, width, MAX_FOCUS_BODY_ROWS) {
+            out.push(continuation_line(row, &rail, stem, &[(x, &segs, limit)], w, selected));
+        }
+    }
+    let arrow = row.has_kids.then(|| (fold_x.saturating_sub(1), fold_x + 2));
+    (out, arrow)
 }
 
-/// Narrow two-column row for the sidecar's left panel and narrow panes.
-/// A row whose title, notes, status and model all fit stays on one line;
-/// otherwise it stacks (see [`stacked_row`]) instead of cutting text.
-fn compact_row(row: &Row, w: usize, selected: bool) -> (Vec<String>, Option<(usize, usize)>) {
+/// The columns every piece row shares: the id, and on the right the status,
+/// then the model. A width of zero means the pane has no room for it.
+#[derive(Clone, Copy)]
+struct Columns {
+    name: usize,
+    status: usize,
+    model: usize,
+}
+
+/// Ids up to this width are padded so that titles line up.
+const NAME_COLUMN: usize = 6;
+/// The status column grows with the pane between these; a longer status
+/// wraps inside it.
+const STATUS_COLUMN: (usize, usize) = (14, 22);
+/// Narrower than this, the state moves from its column to the note.
+const STATUS_COLUMN_FROM: usize = 28;
+/// Narrower than this, the model leaves the row for the details: there is no
+/// room for it beside "working · <Role>".
+const MODEL_COLUMN_FROM: usize = 76;
+/// Fewer columns than this beside the id, and the title starts below it.
+const MIN_TITLE: usize = 8;
+
+/// The column widths of a trace `w` wide. Dotted rows come and go with the
+/// selection, so they do not size the columns.
+fn trace_columns(rows: &[Row], w: usize) -> Columns {
+    let pieces = || rows.iter().filter(|r| !r.project && !r.dotted);
+    let widest = |f: &dyn Fn(&Row) -> usize| pieces().map(f).max().unwrap_or(0);
+    let name = widest(&|r| if r.retry { 0 } else { r.name.width().min(NAME_COLUMN) });
+    let status = widest(&|r| seg_width(&r.status)).min((w / 3).clamp(STATUS_COLUMN.0, STATUS_COLUMN.1));
+    let model = widest(&|r| style::text_width(&style::terminal_safe(&r.model)));
+    Columns {
+        name,
+        status: if w < STATUS_COLUMN_FROM { 0 } else { status },
+        model: if w < MODEL_COLUMN_FROM { 0 } else { model.min(w / 6) },
+    }
+}
+
+/// One trace row, whatever its kind. Also returns the column span of the
+/// fold control when one was drawn, so a click on it can toggle the fold.
+fn trace_row(row: &Row, w: usize, selected: bool, cols: Columns) -> (Vec<String>, Option<(usize, usize)>) {
     if row.project {
-        return project_line(row, w, selected);
+        project_line(row, w, selected)
+    } else {
+        piece_row(row, w, selected, cols)
     }
-    let (line, fold, fits) = compact_line(row, w, selected);
-    if fits || w < 12 {
-        return (vec![line], fold);
-    }
-    stacked_row(row, w, selected)
 }
 
-fn compact_line(row: &Row, w: usize, selected: bool) -> (String, Option<(usize, usize)>, bool) {
-    // Size the right-aligned status before the join/head. Both are primary
-    // signals; title/model text uses only the space that remains.
-    let mut tail: Vec<(String, Style)> =
-        row.status.iter().map(|Seg(s, st)| (s.clone(), *st)).collect();
-    let tw = |t: &[(String, Style)]| t.iter().map(|(s, _)| s.width()).sum::<usize>();
-    let status_w = seg_width(&row.status);
-    if !tail.is_empty() {
-        let avail = w.saturating_sub(2).min(18);
-        while tail.len() > 1 && tw(&tail) > avail {
-            tail.pop();
-        }
-        if tw(&tail) > avail {
-            if let Some((s0, _)) = tail.first_mut() {
-                *s0 = trunc(s0.trim(), avail);
-            }
-        }
+/// A task row: rail, glyph, id and title, with its state and model in the two
+/// right columns, then at most one note block (what the state adds and the
+/// row's chips) two columns in from the title. Title, state and model each
+/// wrap inside their own column; nothing is cut.
+fn piece_row(row: &Row, w: usize, selected: bool, cols: Columns) -> (Vec<String>, Option<(usize, usize)>) {
+    let limit = w.saturating_sub(1); // the last cell stays empty
+    let model_x = limit.saturating_sub(cols.model);
+    let status_end = if cols.model > 0 { model_x.saturating_sub(1) } else { limit };
+    // rail, glyph and the whole id: the columns never cover them
+    let head = 1 + row.rail.width() + head_min_width(row, usize::MAX);
+
+    // where the tree is too deep for the column, the status joins the note
+    let status_x = (cols.status > 0 && !row.status.is_empty() && head + 1 + cols.status <= status_end)
+        .then(|| status_end - cols.status);
+    let status_lines = match status_x {
+        Some(_) => wrap_capped(&row.status, cols.status, cols.status, MAX_FOCUS_BODY_ROWS),
+        None => Vec::new(),
+    };
+    let meta_style = Style::dim(style::MUTED).struck(row.struck);
+    let model_room = cols.model > 0 && !row.model.is_empty() && head + 1 <= model_x;
+    let model_lines = if model_room {
+        wrap_capped(&[Seg(row.model.clone(), meta_style)], cols.model, cols.model, MAX_FOCUS_BODY_ROWS)
+    } else {
+        Vec::new()
+    };
+    // where the title must stop: left of both columns
+    let mut text_limit = limit;
+    if cols.model > 0 {
+        text_limit = model_x.saturating_sub(1);
     }
-    let mut status_x = w.saturating_sub(tw(&tail) + 1);
+    if cols.status > 0 {
+        text_limit = status_end.saturating_sub(cols.status + 1);
+    }
+    let head_limit = status_x.map_or(limit, |x| x.saturating_sub(1));
 
     let mut l = Line::new(w);
     if row.lit {
         l.put(0, "▍", Style::bold(style::ACCENT));
     }
     let rail_style = if row.dotted { Style::fg(style::GHOST) } else { Style::fg(style::EDGE) };
-    let mut rail = row.rail.clone();
-    // A very deep rail can leave less room than the right-anchored status
-    // assumed. The row identity and tiny N→1 join outrank a clipped status
-    // word; shorten or drop the tail before it can overwrite the head.
-    let tail_room = w
-        .saturating_sub(2)
-        .saturating_sub(1 + rail.width() + head_min_width(row, 4));
-    if tw(&tail) > tail_room {
-        while tail.len() > 1 && tw(&tail) > tail_room {
-            tail.pop();
-        }
-        if tw(&tail) > tail_room {
-            if tail_room < 5 {
-                tail.clear();
-            } else if let Some((s0, _)) = tail.first_mut() {
-                *s0 = trunc(s0.trim(), tail_room);
-            }
-        }
-        status_x = w.saturating_sub(tw(&tail) + 1);
-    }
-    let mut fits = tw(&tail) == status_w;
-    let max_rail = status_x
-        .saturating_sub(2)
-        .saturating_sub(head_min_width(row, 4));
-    rail = fit_rail(&rail, max_rail);
-    fits &= rail == row.rail;
+    let rail = fit_rail(&row.rail, head_limit.saturating_sub(1 + head_min_width(row, 4)));
     let mut x = l.put(1, &rail, rail_style);
     if row.reentry && !rail.is_empty() {
-        l.put(x - 1, "↩", Style::bold(style::REJECTED));
-    }
-    x = row_head(&mut l, row, x, status_x.saturating_sub(1), w <= 24, 4);
-    // The aggregate row already says `▸ N items`; use the compact space for
-    // its composition rather than repeating the hidden count.
-    let mut fold_span = None;
-    if let Some(f) = &row.fold {
-        let fx = x + 1;
-        x = seg_put(&mut l, fx, &f.segs, status_x.saturating_sub(1));
-        fold_span = Some((fx, x));
-        fits &= x - fx == seg_width(&f.segs);
-    }
-    // short title: drop the "kind: " prefix, truncate hard
-    let room = status_x.saturating_sub(x + 2);
-    // Relational ink is part of the graph, not decoration. When compact
-    // rows have enough room, reserve a small lane for cross-project/extra
-    // dependency and criteria chips instead of letting the title consume
-    // every remaining cell.
-    let chip_room = if row.chips.is_empty() || room < 10 {
-        0
-    } else {
-        seg_width(&row.chips).min(18).min(room / 2)
-    };
-    let title_room = room.saturating_sub(chip_room + usize::from(chip_room > 0));
-    let short = row.title.split_once(": ").map(|(_, t)| t).unwrap_or(&row.title);
-    fits &= short.width() <= title_room && chip_room >= seg_width(&row.chips);
-    let title_style = if row.dotted {
-        Style::dim(style::GHOST)
-    } else if row.title_dim {
-        Style::plain_dim()
-    } else {
-        Style::fg(style::TEXT)
-    };
-    let mut left_end = l.put(x + 1, &trunc(short, title_room), title_style);
-    if chip_room > 0 {
-        left_end = seg_put(
-            &mut l,
-            left_end + 1,
-            &row.chips,
-            (left_end + 1 + chip_room).min(status_x.saturating_sub(1)),
-        );
-    }
-    // right-anchored annotations, strictly leftover space — never at the
-    // title's expense. The » gate tag (selection ink) outranks the model
-    // chip; each appears only with a 2-col gap on both sides, and both
-    // drop before touching the left content.
-    let mut anchor = status_x;
-    if let Some(tag) = &row.tag {
-        let px = anchor.saturating_sub(tag.width() + 2);
-        if px >= left_end + 2 {
-            l.put(px, tag, Style::bold(style::ACCENT));
-            anchor = px;
-        } else {
-            fits = false;
-        }
-    }
-    if !row.model.is_empty() {
-        let mx = anchor.saturating_sub(row.model.width() + 2);
-        if mx >= left_end + 2 {
-            l.put(mx, &row.model, Style::dim(style::MUTED));
-            anchor = mx;
-        } else {
-            fits = false;
-        }
-    }
-    if row.milestone && left_end + 2 < anchor {
-        l.put(
-            left_end + 1,
-            &"─".repeat(anchor.saturating_sub(left_end + 2)),
-            Style::dim(style::ACCENT),
-        );
-    }
-    // right edge: the pre-sized status tail, right-aligned — the evidence
-    // glyph and waits-target survive compaction (F6).
-    if !tail.is_empty() {
-        let mut sx = status_x;
-        for (s, st) in &tail {
-            sx = l.put(sx, s, *st);
-        }
-    }
-    (l.render(if selected { Some(style::SEL_BG) } else { None }, true), fold_span, fits)
-}
-
-/// A task row on several lines, for panes too narrow for the one-line
-/// grammar: glyph, id and title (wrapped under the title), then the notes
-/// (`⇠ …`, `✓ …`), then `state · agent · model`. Nothing is cut until a
-/// part runs out of its lines.
-fn stacked_row(row: &Row, w: usize, selected: bool) -> (Vec<String>, Option<(usize, usize)>) {
-    let limit = w.saturating_sub(1);
-    let bg = if selected { Some(style::SEL_BG) } else { None };
-    let mut l = Line::new(w);
-    if row.lit {
-        l.put(0, "▍", Style::bold(style::ACCENT));
-    }
-    let rail_style = if row.dotted { Style::fg(style::GHOST) } else { Style::fg(style::EDGE) };
-    // the rail keeps the compact row's geometry; the title moves down
-    // a line when the head leaves it no room
-    let max_rail = limit.saturating_sub(2 + head_min_width(row, 4));
-    let rail = fit_rail(&row.rail, max_rail);
-    let mut x = l.put(1, &rail, rail_style);
-    if row.reentry && !rail.is_empty() {
+        // the branch lead's last cell becomes ↩ — the loop lives in the rail
         l.put(x - 1, "↩", Style::bold(style::REJECTED));
     }
     let head_x = x;
-    x = row_head(&mut l, row, x, limit, w <= 24, 4);
+    x = row_head(&mut l, row, x);
+    if !row.retry {
+        let pad = cols.name.saturating_sub(row.name.width());
+        // padding never takes the room a title needs
+        if x + pad + 1 + MIN_TITLE <= text_limit {
+            x += pad;
+        }
+    }
+    // the fold chip sits before the title, which must never push it away
     let mut fold_span = None;
     if let Some(f) = &row.fold {
         let fx = x + 1;
-        x = seg_put(&mut l, fx, &f.segs, limit);
+        x = seg_put(&mut l, fx, &f.segs, head_limit);
         fold_span = Some((fx, x));
     }
+
     let title_x = x + 1;
-    let indent = cap_indent(title_x, head_x + 2, w);
-    let rest = limit.saturating_sub(indent).max(1);
     let title_style = if row.dotted {
         Style::dim(style::GHOST)
     } else if row.title_dim {
         Style::plain_dim()
     } else {
         Style::fg(style::TEXT)
+    }
+    .struck(row.struck);
+    // narrow panes drop a "kind: " prefix that only repeats the kind
+    let title = match row.title.split_once(": ") {
+        Some((kind, short)) if w < 96 && kind.eq_ignore_ascii_case(&row.kind) => short,
+        _ => row.title.as_str(),
     };
-    let short = row.title.split_once(": ").map(|(_, t)| t).unwrap_or(&row.title);
-    let mut more: Vec<Vec<Seg>> = Vec::new();
-    if !short.is_empty() {
-        let first = limit.saturating_sub(title_x);
-        let title = [Seg(short.to_string(), title_style)];
-        let lines = if first >= 4 {
-            wrap_capped(&title, first, rest, ROW_TITLE_LINES)
-        } else {
-            // no room beside the id: the title starts on the next line
-            std::iter::once(Vec::new())
-                .chain(wrap_capped(&title, rest, rest, ROW_TITLE_LINES))
-                .collect()
-        };
-        let mut lines = lines.into_iter();
-        if let Some(segs) = lines.next() {
-            seg_put(&mut l, title_x, &segs, limit);
-        }
-        more.extend(lines);
-    }
-    if !row.chips.is_empty() {
-        more.extend(chip_blocks(&row.chips, rest));
-    }
-    let mut meta: Vec<Seg> = Vec::new();
-    let sep = |meta: &mut Vec<Seg>| {
-        if !meta.is_empty() {
-            meta.push(Seg(" · ".into(), Style::dim(style::MUTED)));
-        }
+    let title = [Seg(title.to_string(), title_style)];
+    let room = text_limit.saturating_sub(title_x);
+    let word = title[0].0.split_whitespace().map(style::text_width).max().unwrap_or(0);
+    let below = limit.saturating_sub(cap_indent(title_x, head_x + 2, w));
+    let beside = seg_width(&title) <= room || (room >= MIN_TITLE && (word <= room || word > below));
+    let (indent, title_lines) = if row.title.is_empty() {
+        (title_x, Vec::new())
+    } else if beside {
+        (title_x, wrap_capped(&title, room, room, MAX_FOCUS_BODY_ROWS))
+    } else {
+        // no room beside the id: the title starts on the next line
+        let indent = cap_indent(title_x, head_x + 2, w);
+        // it keeps left of the columns while they are still wrapping
+        let rest = text_limit.max(indent + MIN_TITLE).min(limit).saturating_sub(indent).max(1);
+        let wrapped = wrap_capped(&title, rest, rest, MAX_FOCUS_BODY_ROWS);
+        // `MIN_TITLE` can push `rest` past `text_limit`: where the title would
+        // then run into the status or model beside it, it starts under them
+        let covered = wrapped.iter().enumerate().any(|(i, t)| {
+            let status = status_lines.get(i + 1).and(status_x);
+            let model = model_lines.get(i + 1).map(|m| limit.saturating_sub(seg_width(m)));
+            [status, model].into_iter().flatten().any(|x| indent + seg_width(t) >= x)
+        });
+        let above = if covered { status_lines.len().max(model_lines.len()) } else { 1 };
+        let lines = std::iter::repeat_n(Vec::new(), above).chain(wrapped).collect();
+        (indent, lines)
     };
-    meta.extend(row.status.iter().cloned());
-    if let Some(Seg(s, _)) = meta.first_mut() {
-        *s = s.trim_start().to_string();
-    }
-    if !row.agent.is_empty() {
-        sep(&mut meta);
-        meta.push(Seg(row.agent.clone(), Style::dim(style::MUTED)));
-    }
-    if !row.model.is_empty() {
-        sep(&mut meta);
-        meta.push(Seg(row.model.clone(), Style::dim(style::MUTED)));
-    }
-    if let Some(tag) = &row.tag {
-        if !meta.is_empty() {
-            meta.push(Seg("  ".into(), Style::plain()));
+
+    if let Some(segs) = title_lines.first() {
+        if !segs.is_empty() {
+            seg_put(&mut l, title_x, segs, text_limit);
         }
-        meta.push(Seg(tag.clone(), Style::bold(style::ACCENT)));
     }
-    if !meta.is_empty() {
-        more.extend(wrap_capped(&meta, rest, rest, note_lines(rest)));
+    if let (Some(sx), Some(segs)) = (status_x, status_lines.first()) {
+        seg_put(&mut l, sx, segs, status_end);
     }
+    let model_at = |segs: &[Seg]| limit.saturating_sub(seg_width(segs));
+    if let Some(segs) = model_lines.first() {
+        seg_put(&mut l, model_at(segs), segs, limit);
+    }
+
+    // one note block, in the order of how much each part matters
+    let mut note: Vec<Seg> = Vec::new();
+    let mut add = |segs: &[Seg]| {
+        if segs.is_empty() {
+            return;
+        }
+        if note.last().is_some_and(|Seg(s, _)| !s.ends_with(' ')) {
+            note.push(Seg(" ".into(), Style::plain()));
+        }
+        note.extend(segs.iter().cloned());
+    };
+    if status_x.is_none() {
+        add(&row.status);
+    }
+    add(&row.status_note);
+    add(&row.chips);
+    if model_lines.is_empty() && !row.model.is_empty() && cols.model > 0 {
+        add(&[Seg(row.model.clone(), meta_style)]);
+    }
+    let note_x = cap_indent(indent + 2, head_x + 2, w);
+    let note_lines = if note.is_empty() {
+        Vec::new()
+    } else {
+        let width = limit.saturating_sub(note_x).max(1);
+        wrap_capped(&note, width, width, MAX_FOCUS_BODY_ROWS)
+    };
+
     let stem = child_stem(row, &rail);
-    let mut out = vec![l.render(bg, true)];
-    for segs in &more {
-        out.push(continuation_line(row, &rail, stem, &[(indent, segs, limit)], w, selected));
+    let mut out = vec![l.render(if selected { Some(style::SEL_BG) } else { None }, true)];
+    let empty: Vec<Seg> = Vec::new();
+    for i in 1..title_lines.len().max(status_lines.len()).max(model_lines.len()) {
+        let t = title_lines.get(i).unwrap_or(&empty);
+        let s = status_lines.get(i).unwrap_or(&empty);
+        let m = model_lines.get(i).unwrap_or(&empty);
+        let mut pieces = vec![(indent, t.as_slice(), limit)];
+        if let (Some(sx), false) = (status_x, s.is_empty()) {
+            pieces.push((sx, s.as_slice(), status_end));
+        }
+        if !m.is_empty() {
+            pieces.push((model_at(m), m.as_slice(), limit));
+        }
+        out.push(continuation_line(row, &rail, stem, &pieces, w, selected));
+    }
+    let width = limit.saturating_sub(note_x).max(1);
+    let under = row
+        .under
+        .iter()
+        .flat_map(|line| wrap_capped(std::slice::from_ref(line), width, width, MAX_FOCUS_BODY_ROWS));
+    for segs in note_lines.into_iter().chain(under) {
+        out.push(continuation_line(row, &rail, stem, &[(note_x, &segs, limit)], w, selected));
     }
     (out, fold_span)
 }
@@ -1116,24 +756,6 @@ fn find_selection<'a>(doc: &'a Doc, key: &str) -> Option<(&'a Task, Option<&'a A
     (found.len() == 1).then(|| found[0])
 }
 
-/// Preserve the reasoning-effort suffix when a producer supplied the
-/// recommended `model·effort` chip and an unusually narrow pane forces a
-/// truncation. `very-long-model·max` becoming `very…·max` is more useful than
-/// silently dropping the effort from the right edge.
-fn compact_model_chip(model: &str, width: usize) -> String {
-    let safe = style::terminal_safe(model);
-    if safe.width() <= width {
-        return safe;
-    }
-    if let Some((name, effort)) = safe.rsplit_once('·') {
-        let suffix = format!("·{effort}");
-        if suffix.width() + 2 <= width {
-            return format!("{}{}", trunc(name, width - suffix.width()), suffix);
-        }
-    }
-    trunc(&safe, width)
-}
-
 fn task_state<'a>(doc: &'a Doc, id: &str) -> &'a str {
     doc.tasks
         .as_deref()
@@ -1144,47 +766,121 @@ fn task_state<'a>(doc: &'a Doc, id: &str) -> &'a str {
         .unwrap_or("queued")
 }
 
-fn dependency_summary(doc: &Doc, task: &Task) -> Option<String> {
-    let ids = task.inputs.as_deref().unwrap_or(&task.deps);
-    if ids.is_empty() {
-        return None;
+/// `after A, B` and `unlocks C`: every link of a task, both ways.
+fn link_facts(doc: &Doc, task: &Task) -> Vec<String> {
+    let mut out = Vec::new();
+    let after = task.links();
+    if !after.is_empty() {
+        out.push(format!("after {}", after.join(", ")));
     }
-    let mut out = if task.kind.as_deref() == Some("gate") {
-        String::from("joins ")
-    } else {
-        String::from("waits ")
-    };
-    for (index, id) in ids.iter().enumerate() {
-        if index > 0 {
-            out.push_str(" · ");
-        }
-        out.push(style::chip_mark(task_state(doc, id)));
-        out.push(' ');
-        out.push_str(id);
+    let id = task.id.as_deref().unwrap_or("");
+    let unlocks: Vec<&str> = doc
+        .tasks
+        .as_deref()
+        .unwrap_or(&[])
+        .iter()
+        .filter(|t| !id.is_empty() && t.links().contains(&id))
+        .filter_map(|t| t.id.as_deref())
+        .collect();
+    if !unlocks.is_empty() {
+        out.push(format!("unlocks {}", unlocks.join(", ")));
     }
-    Some(out)
+    out
 }
 
-/// The one decision-relevant sentence in the compact inspector. This is a
-/// semantic projection, not "the first wrapped focus-card line": attention
-/// and failure reasons outrank provenance, while healthy work leads with
-/// progress and queued work names what it is waiting for.
+/// The sessions working on a task: what each is doing, its goal and where.
+fn member_facts(team: Option<&TeamView>, task_id: &str) -> Vec<String> {
+    let members = team.map(|t| t.members.as_slice()).unwrap_or(&[]);
+    let mut out = Vec::new();
+    for m in members.iter().filter(|m| m.on.iter().any(|t| t == task_id)) {
+        out.extend(member_lines(m));
+    }
+    out
+}
+
+fn member_lines(m: &MemberView) -> Vec<String> {
+    let mut out = vec![if m.work.is_empty() { m.role.clone() } else { format!("{}: {}", m.role, m.work) }];
+    out.extend(m.goal.as_ref().map(|goal| format!("goal {goal}")));
+    out.extend(m.place.clone());
+    out
+}
+
+/// What proves a finished task: the evidence in words, and how far it got.
+fn proof_facts(task: &Task, attempt: Option<&Attempt>) -> Vec<(String, Style)> {
+    let mut out = Vec::new();
+    if let Some(outcome) = attempt.and_then(|a| a.outcome.as_ref()) {
+        if task.state.as_deref() == Some("done") {
+            let word = outcome.evidence.as_deref().unwrap_or("asserted");
+            let (glyph, color) = style::evidence(word);
+            let mut text = format!("{glyph} {word}");
+            if let Some(receipt) = outcome.receipt.as_deref().filter(|value| !value.is_empty()) {
+                text.push_str(&format!(" · {receipt}"));
+            }
+            out.push((text, Style::fg(color)));
+        }
+    }
+    let delivery = task.delivery();
+    let proof: Vec<String> = [
+        delivery.merged.map(|p| format!("merged {p}")),
+        delivery.installed.map(|p| format!("installed {p}")),
+        delivery.needs.map(|n| format!("needs {n}")),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    if !proof.is_empty() {
+        out.push((proof.join(" · "), Style::fg(style::MUTED)));
+    }
+    out
+}
+
+/// When the attempt ran, and for how long.
+fn timing(attempt: Option<&Attempt>, now: Option<i64>) -> Option<String> {
+    let a = attempt?;
+    let clock = |t: &str| t.get(11..16).unwrap_or(t).to_string();
+    let start = a.started_at.as_deref()?;
+    let from = parse_min(start)?;
+    Some(match a.ended_at.as_deref().and_then(|end| Some((end, parse_min(end)?))) {
+        Some((end, to)) if to >= from => format!("{}–{} · {}m", clock(start), clock(end), to - from),
+        _ => match now {
+            Some(now) if now >= from => format!("since {} · {}m", clock(start), now - from),
+            _ => format!("since {}", clock(start)),
+        },
+    })
+}
+
+/// The reasons canceled tasks give, each once.
+fn canceled_reasons(tasks: &[&Task]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for task in tasks.iter().filter(|t| t.state.as_deref() == Some("canceled")) {
+        if let Some(note) = task.note.as_deref().filter(|n| !n.is_empty()) {
+            let line = format!("canceled: {note}");
+            if !out.contains(&line) {
+                out.push(line);
+            }
+        }
+    }
+    out
+}
+
+/// What is happening to a task right now that its row only names: why it is
+/// stuck or failed, or how far the work is.
 fn operational_summary(
     doc: &Doc,
     task: &Task,
     attempt: Option<&Attempt>,
     state: &str,
-) -> (String, Style) {
+) -> Option<(String, Style)> {
     if matches!(state, "blocked" | "needs_answer") {
         if let Some(unblock) = task.unblock.as_deref().filter(|value| !value.is_empty()) {
-            return (format!("needs {unblock}"), Style::bold(style::state_color(state)));
+            return Some((format!("needs {unblock}"), Style::bold(style::state_color(state))));
         }
         if let Some(reason) = attempt
             .and_then(|a| a.cause.as_ref())
             .and_then(|cause| cause.reason.as_deref())
             .filter(|value| !value.is_empty())
         {
-            return (reason.to_string(), Style::bold(style::state_color(state)));
+            return Some((reason.to_string(), Style::bold(style::state_color(state))));
         }
     }
 
@@ -1194,7 +890,7 @@ fn operational_summary(
             .and_then(|outcome| outcome.reason.as_deref())
             .filter(|value| !value.is_empty())
         {
-            return (reason.to_string(), Style::bold(style::state_color(state)));
+            return Some((reason.to_string(), Style::bold(style::state_color(state))));
         }
     }
 
@@ -1207,7 +903,7 @@ fn operational_summary(
             if let Some(note) = progress.note.as_deref().filter(|value| !value.is_empty()) {
                 text.push_str(&format!(" · {note}"));
             }
-            return (text, Style::fg(style::WORKING));
+            return Some((text, Style::fg(style::WORKING)));
         }
         if let Some(live) = attempt.and_then(|a| a.liveness.as_ref()) {
             let mut parts = Vec::new();
@@ -1224,483 +920,135 @@ fn operational_summary(
                 parts.push(format!("{} queued input", live.queued_input.unwrap_or(0)));
             }
             if !parts.is_empty() {
-                return (parts.join(" · "), Style::dim(style::WORKING));
+                return Some((parts.join(" · "), Style::dim(style::WORKING)));
             }
         }
     }
-
-    if state == "review" {
-        return ("awaiting review".into(), Style::fg(style::REVIEW));
-    }
-    if matches!(state, "queued" | "waiting" | "ready" | "unassigned") {
-        if let Some(summary) = dependency_summary(doc, task) {
-            return (summary, Style::dim(style::MUTED));
-        }
-        return ("ready · no unmet dependencies".into(), Style::fg(style::DONE));
-    }
-    if state == "done" {
-        if let Some(outcome) = attempt.and_then(|a| a.outcome.as_ref()) {
-            let (glyph, color) = style::evidence(outcome.evidence.as_deref().unwrap_or("asserted"));
-            let mut text = format!("{glyph} {}", outcome.evidence.as_deref().unwrap_or("asserted"));
-            if let Some(receipt) = outcome.receipt.as_deref().filter(|value| !value.is_empty()) {
-                text.push_str(&format!(" · {receipt}"));
-            }
-            return (text, Style::fg(color));
-        }
-    }
-    if state == "canceled" {
-        return ("canceled · retained as history".into(), Style::dim(style::MUTED));
-    }
-    if let Some(note) = task.note.as_deref().filter(|value| !value.is_empty()) {
-        return (note.to_string(), Style::fg(style::TEXT));
-    }
-    if let Some(criteria) = task.criteria.as_deref().filter(|value| !value.is_empty()) {
-        return (format!("criteria {criteria}"), Style::dim(style::DONE));
-    }
-    if let Some(summary) = dependency_summary(doc, task) {
-        return (summary, Style::dim(style::MUTED));
-    }
-    ("no additional context".into(), Style::dim(style::MUTED))
+    None
 }
 
-fn compact_border(width: usize, left: &str, right: &str, rail: &str, color: u8) -> Line {
-    let mut line = Line::new(width);
-    if width == 0 {
-        return line;
-    }
-    line.put(0, &rail.repeat(width), Style::fg(color));
-    line.put(0, left, Style::fg(color));
-    if width > 1 {
-        line.put(width - 1, right, Style::fg(color));
-    }
-    line
-}
+/// The browse dock's least height: a titled rule and one fact.
+pub(crate) const INSPECTOR_ROWS: usize = 2;
 
-/// Put identity and state in the panel's top rail. The state block is
-/// right-anchored; identity spends only the cells left of it. Both anchors
-/// are derived from width alone, so changing selections cannot move the
-/// panel boundary.
-fn compact_header_border(display: &str, state: &str, width: usize) -> String {
+/// Where the dock's text starts, past the rule's lead-in.
+const DOCK_INDENT: usize = 3;
+
+/// `── id · session · times ───`, then what the row does not show, each fact
+/// wrapped in full.
+fn render_dock(head: &[String], state: &str, facts: Vec<(String, Style)>, width: usize) -> Vec<String> {
     let color = style::state_color(state);
-    let mut line = compact_border(width, "╭", "╮", "─", color);
-    if width < 3 {
-        return line.render(None, true);
-    }
-
-    let inner_start = 1usize;
-    let inner_end = width - 1; // exclusive: the right corner owns this cell
-    let inner_width = inner_end - inner_start;
-    let glyph = style::state_glyph(state);
-    let full_status = format!(" {glyph} {} ", state.to_uppercase());
-    let glyph_status = format!(" {glyph} ");
-    let status = if full_status.width() + 4 <= inner_width {
-        full_status
-    } else if glyph_status.width() + 3 <= inner_width {
-        glyph_status
-    } else {
-        String::new()
-    };
-
-    // One rail cell remains between the status and the top-right corner.
-    let status_end = inner_end.saturating_sub(1);
-    let status_x = status_end.saturating_sub(status.width()).max(inner_start);
-    if !status.is_empty() {
-        line.put(status_x, &status, Style::bold(color));
-    }
-
-    // Match the selected G prototype: corner, rail, identity, then rail.
-    let name_x = (inner_start + 1).min(status_x);
-    let name_room = status_x.saturating_sub(name_x);
-    if name_room >= 3 {
-        let name = trunc(display, name_room.saturating_sub(2));
-        line.put(name_x, &format!(" {name} "), Style::bold(style::TEXT));
-    } else if status_x > inner_start {
-        line.put(
-            inner_start,
-            &trunc(display, status_x - inner_start),
-            Style::bold(style::TEXT),
-        );
-    }
-    line.render(None, true)
-}
-
-fn compact_body_row(text: &str, text_style: Style, border_color: u8, width: usize) -> String {
-    let mut line = Line::new(width);
-    if width == 0 {
-        return line.render(None, true);
-    }
-    line.put(0, "│", Style::fg(border_color));
-    if width > 1 {
-        line.put(width - 1, "│", Style::fg(border_color));
-    }
-    if width > 4 {
-        line.put(2, &trunc(text, width - 4), text_style);
-    }
-    line.render(None, true)
-}
-
-const COMPACT_MODEL_SLOT_WIDTH: usize = 24;
-const COMPACT_MIN_ACTOR_SLOT_WIDTH: usize = 6;
-const COMPACT_ELAPSED_DIGIT_BUDGET: usize = 9;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct CompactElapsed {
-    minutes: i64,
-    live: bool,
-}
-
-/// Content-independent footer geometry. At a given terminal width, actor,
-/// elapsed-time unit, model chip, and both corners always occupy the same
-/// columns no matter which graph row is selected.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct CompactFooterLayout {
-    actor_start: usize,
-    actor_end: usize,
-    elapsed_unit_x: Option<usize>,
-    model_start: usize,
-    model_end: usize,
-}
-
-impl CompactFooterLayout {
-    fn for_width(width: usize) -> Self {
-        let inner_start = usize::from(width > 0);
-        let inner_end = width.saturating_sub(1);
-        // Preserve one visible rail cell immediately before the bottom-right
-        // corner. Without it a model chip's trailing space makes `╯` look
-        // detached even though the row is geometrically complete.
-        let model_end = inner_end.saturating_sub(1).max(inner_start);
-        let usable_width = model_end.saturating_sub(inner_start);
-
-        // Keep a useful actor prefix at tiny widths, then grow the model
-        // column to its stable 24-cell width. Its left edge—not its content
-        // length—is the visual anchor.
-        let model_width = COMPACT_MODEL_SLOT_WIDTH.min(
-            usable_width.saturating_sub(COMPACT_MIN_ACTOR_SLOT_WIDTH),
-        );
-        let model_start = model_end.saturating_sub(model_width);
-
-        // The `m` is pinned to the middle column. Reserve a fixed digit lane
-        // to its left and room for a live ellipsis to its right. If that
-        // complete lane does not fit, omit elapsed time instead of shifting
-        // it or colliding with identity.
-        let candidate_unit_x = width / 2;
-        let elapsed_start = candidate_unit_x
-            .saturating_sub(COMPACT_ELAPSED_DIGIT_BUDGET + 1);
-        let elapsed_end = candidate_unit_x.saturating_add(3);
-        let elapsed_unit_x = (elapsed_start
-            >= inner_start.saturating_add(COMPACT_MIN_ACTOR_SLOT_WIDTH)
-            && elapsed_end <= model_start)
-            .then_some(candidate_unit_x);
-        let actor_end = elapsed_unit_x.map_or(model_start, |_| elapsed_start);
-
-        Self {
-            actor_start: inner_start,
-            actor_end,
-            elapsed_unit_x,
-            model_start,
-            model_end,
-        }
-    }
-}
-
-/// Bound pathological durations without moving the unit anchor or pretending
-/// that a clipped number is exact. Normal minute counts pass through intact.
-fn compact_elapsed_digits(minutes: i64, budget: usize) -> String {
-    let digits = minutes.max(0).to_string();
-    if digits.width() <= budget {
-        return digits;
-    }
-    match budget {
-        0 => String::new(),
-        1 => "…".into(),
-        n => format!(">{}", "9".repeat(n - 1)),
-    }
-}
-
-fn compact_metadata_border(
-    actor: &str,
-    elapsed: Option<CompactElapsed>,
-    model: &str,
-    border_color: u8,
-    width: usize,
-) -> String {
-    let mut line = compact_border(width, "╰", "╯", "─", border_color);
-    if width < 3 {
-        return line.render(None, true);
-    }
-    let layout = CompactFooterLayout::for_width(width);
-
-    let actor_slot_width = layout.actor_end.saturating_sub(layout.actor_start);
-    let safe_actor = style::terminal_safe(actor);
-    let decorated_actor = format!(" {safe_actor} ");
-    if !safe_actor.is_empty() && decorated_actor.width() < actor_slot_width {
-        line.put(
-            layout.actor_start + 1,
-            &decorated_actor,
-            Style::dim(style::MUTED),
-        );
-    } else if actor_slot_width > 0 {
-        line.put(
-            layout.actor_start,
-            &trunc(&safe_actor, actor_slot_width),
-            Style::dim(style::MUTED),
-        );
-    }
-
-    if let (Some(elapsed), Some(unit_x)) = (elapsed, layout.elapsed_unit_x) {
-        let digits = compact_elapsed_digits(elapsed.minutes, COMPACT_ELAPSED_DIGIT_BUDGET);
-        let suffix = if elapsed.live { "m… " } else { "m " };
-        let block = format!(" {digits}{suffix}");
-        let x = unit_x.saturating_sub(digits.width() + 1);
-        line.put(x, &block, Style::dim(style::MUTED));
-    }
-
-    let model_slot_width = layout.model_end.saturating_sub(layout.model_start);
-    if !model.is_empty() && model_slot_width > 0 {
-        let safe_model = style::terminal_safe(model);
-        let decorated_budget = model_slot_width.saturating_sub(4);
-        let decorated_chip = compact_model_chip(&safe_model, decorated_budget);
-        let decorated_model = format!(" [{decorated_chip}] ");
-        let model_block = if !decorated_chip.is_empty()
-            && decorated_model.width() <= model_slot_width
-            && safe_model.width() + 4 <= model_slot_width
-        {
-            decorated_model
+    let mut title = Vec::new();
+    for (i, part) in head.iter().enumerate() {
+        if i == 0 {
+            title.push(Seg(part.clone(), Style::bold(style::TEXT)));
         } else {
-            compact_model_chip(&safe_model, model_slot_width)
-        };
-        line.put(
-            layout.model_start,
-            &model_block,
-            Style::bold(style::MUTED),
-        );
-    }
-    line.render(None, true)
-}
-
-fn compact_identity<'a>(
-    task: &'a Task,
-    attempt: Option<&'a Attempt>,
-    now: Option<i64>,
-) -> (&'a str, Option<CompactElapsed>, &'a str) {
-    let actor = attempt
-        .and_then(|a| a.actor.as_deref())
-        .or(task.owner.as_deref())
-        .unwrap_or("");
-    let model = attempt.and_then(|a| a.model.as_deref()).unwrap_or("");
-    let elapsed = attempt.and_then(|a| {
-        let start = a.started_at.as_deref().and_then(parse_min)?;
-        match (a.ended_at.as_deref().and_then(parse_min), now) {
-            (Some(end), _) if end >= start => Some(CompactElapsed {
-                minutes: end - start,
-                live: false,
-            }),
-            (None, Some(current)) if current >= start => Some(CompactElapsed {
-                minutes: current - start,
-                live: true,
-            }),
-            _ => None,
+            title.push(Seg(" · ".into(), Style::dim(style::MUTED)));
+            title.push(Seg(part.clone(), Style::fg(style::MUTED)));
         }
-    });
-    (actor, elapsed, model)
-}
-
-struct CompactPanel<'a> {
-    display: &'a str,
-    title: &'a str,
-    state: &'a str,
-    summary: &'a str,
-    summary_style: Style,
-    actor: &'a str,
-    elapsed: Option<CompactElapsed>,
-    model: &'a str,
-}
-
-#[cfg_attr(not(test), allow(dead_code))]
-fn render_compact_panel(panel: CompactPanel<'_>, width: usize) -> Vec<String> {
-    render_compact_panel_lines(panel, width, 1)
-}
-
-/// Body lines the browse inspector gives its title and its summary each,
-/// from the frame width: one where a line is roomy, more in narrow panes
-/// so the text wraps instead of being cut. Content never changes it.
-pub(crate) fn inspector_field_lines(w: usize) -> usize {
-    match w {
-        64.. => 1,
-        40..=63 => 2,
-        _ => 3,
     }
-}
-
-/// Rows of the browse inspector at frame width `w`.
-pub(crate) fn compact_inspector_rows(w: usize) -> usize {
-    2 + 2 * inspector_field_lines(w)
-}
-
-/// The panel with `field_lines` body lines for the title and as many for
-/// the summary (`2 + 2 * field_lines` rows, whatever the text). Text wraps
-/// inside the frame; the last line of a field ends with `…` only when the
-/// field runs out of lines. A short title lends its spare lines to the
-/// summary.
-fn render_compact_panel_lines(panel: CompactPanel<'_>, width: usize, field_lines: usize) -> Vec<String> {
-    let border_color = style::state_color(panel.state);
-    let mut out = vec![compact_header_border(panel.display, panel.state, width)];
-    if field_lines <= 1 || width <= 6 {
-        out.push(compact_body_row(panel.title, Style::fg(style::TEXT), border_color, width));
-        out.push(compact_body_row(panel.summary, panel.summary_style, border_color, width));
-        for _ in 1..field_lines.max(1) {
-            out.push(compact_body_row("", Style::plain(), border_color, width));
-            out.push(compact_body_row("", Style::plain(), border_color, width));
+    let indent = DOCK_INDENT.min(width.saturating_sub(1));
+    let room = width.saturating_sub(indent).max(1);
+    let title = wrap_capped(&title, room, room, MAX_FOCUS_BODY_ROWS);
+    let mut out = Vec::new();
+    for (i, segs) in title.iter().enumerate() {
+        let mut line = Line::new(width);
+        if i == 0 && width > DOCK_INDENT {
+            line.put(0, "──", Style::fg(color));
         }
+        let end = seg_put(&mut line, indent, segs, width);
+        if i + 1 == title.len() && end + 1 < width {
+            line.put(end + 1, &"─".repeat(width - end - 1), Style::fg(color));
+        }
+        out.push(line.render(None, true));
+    }
+    let facts = if facts.is_empty() {
+        vec![("nothing more recorded".to_string(), Style::dim(style::MUTED))]
     } else {
-        let inner = width - 4;
-        let total = 2 * field_lines;
-        let title = wrap_segs(&[Seg(panel.title.to_string(), Style::fg(style::TEXT))], inner, inner);
-        let summary = wrap_segs(&[Seg(panel.summary.to_string(), panel.summary_style)], inner, inner);
-        let t = title.len().min(field_lines.max(total.saturating_sub(summary.len())).min(total - 1));
-        let s = summary.len().min(total - t);
-        let mut body: Vec<Vec<Seg>> = Vec::new();
-        let clip = |lines: &[Vec<Seg>], n: usize| -> Vec<Vec<Seg>> {
-            let mut kept = lines[..n.min(lines.len())].to_vec();
-            if lines.len() > n {
-                if let Some(last) = kept.pop() {
-                    kept.push(ellipsize(&last, inner));
-                }
-            }
-            kept
-        };
-        body.extend(clip(&title, t));
-        body.extend(clip(&summary, s));
-        for segs in &body {
+        facts
+    };
+    for (text, style) in facts {
+        for segs in wrap_capped(&[Seg(text, style)], room, room, MAX_FOCUS_BODY_ROWS) {
             let mut line = Line::new(width);
-            line.put(0, "│", Style::fg(border_color));
-            line.put(width - 1, "│", Style::fg(border_color));
-            seg_put(&mut line, 2, segs, width - 2);
+            seg_put(&mut line, indent, &segs, width);
             out.push(line.render(None, true));
         }
-        while out.len() < 1 + total {
-            out.push(compact_body_row("", Style::plain(), border_color, width));
-        }
     }
-    out.push(compact_metadata_border(
-        panel.actor,
-        panel.elapsed,
-        panel.model,
-        border_color,
-        width,
-    ));
     out
 }
 
-/// Exactly four rows at every selection and width. The fixed contract is
-/// what keeps cursor movement from changing the graph viewport's geometry.
-#[cfg_attr(not(test), allow(dead_code))]
-pub fn compact_inspector(
-    doc: &Doc,
-    key: Option<&str>,
-    width: usize,
-    _hints: Option<&crate::herdr::Hints>,
-    _messages: &[crate::message::Summary],
-) -> Vec<String> {
-    compact_inspector_lines(doc, key, width, 1)
+/// Rows the browse dock takes for `key` in a frame `w` wide.
+#[cfg(test)]
+pub(crate) fn inspector_rows(doc: &Doc, scene: Option<&Scene>, key: Option<&str>, w: usize) -> usize {
+    compact_inspector_lines(doc, scene, key, w.saturating_sub(1)).len()
 }
 
-/// [`compact_inspector`] with `field_lines` wrapped lines for the title and
-/// for the summary (see [`render_compact_panel_lines`]).
+/// The browse dock for the selected row (see [`render_dock`]): what the row
+/// itself lacks.
 pub(crate) fn compact_inspector_lines(
     doc: &Doc,
+    scene: Option<&Scene>,
     key: Option<&str>,
     width: usize,
-    field_lines: usize,
 ) -> Vec<String> {
-    let render_compact_panel = |panel: CompactPanel<'_>, width: usize| {
-        render_compact_panel_lines(panel, width, field_lines)
-    };
-    if width < 8 {
-        return render_compact_panel(
-            CompactPanel {
-                display: "…",
-                title: "",
-                state: "queued",
-                summary: "",
-                summary_style: Style::plain(),
-                actor: "",
-                elapsed: None,
-                model: "",
-            },
-            width,
-        );
-    }
+    let team = scene.and_then(|s| s.team.as_ref());
+    let muted = Style::fg(style::MUTED);
+    let text = Style::fg(style::TEXT);
     let Some(key) = key else {
-        return render_compact_panel(
-            CompactPanel {
-                display: "nothing selected",
-                title: "Select a task or project",
-                state: "queued",
-                summary: "j/k selects a row",
-                summary_style: Style::dim(style::MUTED),
-                actor: "",
-                elapsed: None,
-                model: "",
-            },
-            width,
-        );
+        return render_dock(&["nothing selected".into()], "queued", vec![("j/k selects a row".into(), muted)], width);
     };
 
     if let Some(id) = key.strip_prefix("project:") {
-        let project = doc.projects.iter().find(|project| project.id.as_deref() == Some(id));
-        if let Some(project) = project {
+        if let Some(project) = doc.projects.iter().find(|project| project.id.as_deref() == Some(id)) {
             let state = crate::model::selection_state(doc, key).unwrap_or_else(|| "queued".into());
-            return render_compact_panel(
-                CompactPanel {
-                    display: id,
-                    title: project.title.as_deref().unwrap_or("project"),
-                    state: &state,
-                    summary: project.note.as_deref().unwrap_or("project scope"),
-                    summary_style: Style::dim(style::MUTED),
-                    actor: project.owner.as_deref().unwrap_or("unassigned"),
-                    elapsed: None,
-                    model: "",
-                },
-                width,
-            );
+            let mut facts = Vec::new();
+            let explained = scene.is_some_and(|s| s.rows.iter().any(|r| r.key == key && r.explain.is_some()));
+            if !explained {
+                facts.extend(project.description_text().map(|d| (d.to_string(), text)));
+            }
+            facts.extend(project.note.as_deref().filter(|n| !n.is_empty()).map(|n| (n.to_string(), text)));
+            let tasks = crate::model::tasks_in(doc, id);
+            facts.extend(canceled_reasons(&tasks).into_iter().map(|l| (l, muted)));
+            for task in &tasks {
+                let who = member_facts(team, task.id.as_deref().unwrap_or(""));
+                facts.extend(who.into_iter().map(|l| (l, muted)));
+            }
+            let mut head = vec![project.title.clone().unwrap_or_else(|| id.to_string())];
+            head.extend(project.owner.clone().filter(|o| !o.is_empty()));
+            return render_dock(&head, &state, facts, width);
         }
     }
 
     let Some((task, attempt)) = find_selection(doc, key) else {
-        return render_compact_panel(
-            CompactPanel {
-                display: "selection unavailable",
-                title: "Selected row no longer exists",
-                state: "blocked",
-                summary: "reload or choose another row",
-                summary_style: Style::dim(style::MUTED),
-                actor: "",
-                elapsed: None,
-                model: "",
-            },
+        return render_dock(
+            &["selection unavailable".into()],
+            "blocked",
+            vec![("reload or choose another row".into(), muted)],
             width,
         );
     };
     let state = crate::model::selection_state(doc, key).unwrap_or_else(|| "invalid".into());
-    let display = attempt.and_then(|a| a.id.as_deref()).or(task.id.as_deref()).unwrap_or(key);
+    let task_id = task.id.as_deref().unwrap_or("");
+    let display = attempt.and_then(|a| a.id.as_deref()).unwrap_or(if task_id.is_empty() { key } else { task_id });
+    let mut head = vec![display.to_string()];
+    head.extend(
+        attempt.and_then(|a| a.actor.as_deref()).or(task.owner.as_deref()).filter(|s| !s.is_empty()).map(str::to_string),
+    );
+    head.extend(timing(attempt, doc.generated_at.as_deref().and_then(parse_min)));
 
-    let (summary, summary_style) = operational_summary(doc, task, attempt, &state);
-    let (actor, elapsed, model) =
-        compact_identity(task, attempt, doc.generated_at.as_deref().and_then(parse_min));
-    render_compact_panel(
-        CompactPanel {
-            display,
-            title: task.title.as_deref().unwrap_or("task"),
-            state: &state,
-            summary: &summary,
-            summary_style,
-            actor,
-            elapsed,
-            model,
-        },
-        width,
-    )
+    let mut facts: Vec<(String, Style)> = operational_summary(doc, task, attempt, &state).into_iter().collect();
+    facts.extend(task.note.as_deref().filter(|n| !n.is_empty()).map(|n| (n.to_string(), text)));
+    facts.extend(task.description_text().map(|d| (d.to_string(), muted)));
+    // the row drops the model where it has no room for it
+    if width + 1 < MODEL_COLUMN_FROM {
+        facts.extend(attempt.and_then(|a| a.model.as_deref()).map(|m| (format!("model {m}"), muted)));
+    }
+    facts.extend(member_facts(team, task_id).into_iter().map(|l| (l, muted)));
+    facts.extend(proof_facts(task, attempt));
+    facts.extend(link_facts(doc, task).into_iter().map(|l| (l, muted)));
+    facts.extend(
+        task.criteria.as_deref().filter(|c| !c.is_empty()).map(|c| (format!("criteria {c}"), muted)),
+    );
+    render_dock(&head, &state, facts, width)
 }
 
 pub fn focus_card(
@@ -1709,6 +1057,7 @@ pub fn focus_card(
     cw: usize,
     hints: Option<&crate::herdr::Hints>,
     messages: &[crate::message::Summary],
+    team: Option<&TeamView>,
 ) -> Vec<String> {
     // below ~8 cols no card grammar survives; claim the space, draw nothing
     if cw < 8 {
@@ -1730,8 +1079,9 @@ pub fn focus_card(
                 &format!("┌{label}{}┐", "─".repeat(cw.saturating_sub(2 + label.width()))),
                 Style::bold(col),
             )];
-            let body = [
+            let mut body: Vec<(String, Style)> = [
                 (project.title.as_deref(), Style::fg(style::TEXT)),
+                (project.description_text(), Style::fg(style::TEXT)),
                 (project.owner.as_deref(), Style::dim(style::MUTED)),
                 (project.note.as_deref(), Style::dim(style::MUTED)),
             ]
@@ -1741,6 +1091,13 @@ pub fn focus_card(
                     .map(|text| (text.to_string(), text_style))
             })
             .collect();
+            let tasks = crate::model::tasks_in(doc, id);
+            body.extend(canceled_reasons(&tasks).into_iter().map(|l| (l, Style::dim(style::MUTED))));
+            for task in &tasks {
+                let who = member_facts(team, task.id.as_deref().unwrap_or(""));
+                body.extend(who.into_iter().map(|l| (l, Style::dim(style::MUTED))));
+            }
+            body.extend(run_line(doc));
             lines.extend(focus_body_rows(body, cw, col));
             lines.push(paint(
                 &format!("└{}┘", "─".repeat(cw.saturating_sub(2))),
@@ -1760,6 +1117,12 @@ pub fn focus_card(
     body.push((task.title.clone().unwrap_or_default(), Style::fg(style::TEXT)));
     if let Some(project) = task.project.as_deref() {
         body.push((format!("project {project}"), Style::dim(style::MUTED)));
+    }
+    if let Some(note) = task.note.as_deref() {
+        body.push((format!("note {note}"), Style::fg(style::TEXT)));
+    }
+    if let Some(description) = task.description_text() {
+        body.push((description.to_string(), Style::dim(style::MUTED)));
     }
     if let Some(criteria) = task.criteria.as_deref() {
         body.push((format!("criteria {criteria}"), Style::fg(style::DONE)));
@@ -1897,21 +1260,11 @@ pub fn focus_card(
         }
         body.push((s, Style::fg(c)));
     }
-
-    // deps with live state
-    if !task.deps.is_empty() {
-        let tasks = doc.tasks.as_deref().unwrap_or(&[]);
-        let mut s = String::from("deps ");
-        for d in &task.deps {
-            let dst = tasks
-                .iter()
-                .find(|t| t.id.as_deref() == Some(d.as_str()))
-                .and_then(|t| t.state.as_deref())
-                .unwrap_or("?");
-            s.push_str(&format!("{d}{} ", style::chip_mark(dst)));
-        }
-        body.push((s, Style::dim(style::MUTED)));
-    }
+    // how far it got, who is on it, and what it hangs together with
+    body.extend(proof_facts(task, None));
+    let task_id = task.id.as_deref().unwrap_or("");
+    body.extend(member_facts(team, task_id).into_iter().map(|l| (l, Style::dim(style::MUTED))));
+    body.extend(link_facts(doc, task).into_iter().map(|l| (l, Style::dim(style::MUTED))));
 
     // declared futures (with rule provenance)
     if let Some(p) = &task.policy {
@@ -1982,10 +1335,12 @@ pub fn focus_card(
         ));
     }
 
+    body.extend(run_line(doc));
+
     // frame it
     let disp = attempt.and_then(|a| a.id.clone()).unwrap_or_else(|| tid.to_string());
     // The STATE word outlasts the attempt number and then the identity.
-    let state_up = state.to_uppercase();
+    let state_up = crate::model::state_word(&state).to_string();
     let mut labels = Vec::new();
     if let Some(n) = attempt.and_then(|a| a.n) {
         labels.push(format!("─ {disp} · attempt {n} · {state_up} "));
@@ -2021,6 +1376,12 @@ pub fn focus_card(
     lines
 }
 
+/// The run id is a detail: it ends every card.
+fn run_line(doc: &Doc) -> Option<(String, Style)> {
+    let id = doc.run.as_ref().and_then(|r| r.id.as_deref()).filter(|id| !id.is_empty())?;
+    Some((format!("run {id}"), Style::dim(style::MUTED)))
+}
+
 fn project_breadcrumb(doc: &Doc, project_id: Option<&str>) -> String {
     let Some(mut current) = project_id else { return "run root".into() };
     let mut path = Vec::new();
@@ -2039,39 +1400,32 @@ fn project_breadcrumb(doc: &Doc, project_id: Option<&str>) -> String {
     if path.is_empty() { "run root".into() } else { path.join(" / ") }
 }
 
-fn relation_row(label: &str, relations: &[(String, String)], width: usize) -> String {
+fn relation_rows(label: &str, relations: &[(String, String)], width: usize) -> Vec<String> {
     let mut line = Line::new(width);
     let content_x = if width >= 48 { 14 } else { 9.min(width.saturating_sub(1)) };
     line.put(1.min(width), label, Style::dim(style::MUTED));
     if relations.is_empty() {
         line.put(content_x, "· none", Style::dim(style::MUTED));
-        return line.render(None, true);
+        return vec![line.render(None, true)];
     }
 
+    let mut out = Vec::new();
     let mut x = content_x;
-    let mut shown = 0usize;
     for (id, state) in relations {
-        let chip = format!("{} {id}", style::state_glyph(state));
-        // Keep four cells for a truthful +N tail when more relationships do
-        // not fit. A clipped identifier is worse than an explicit count.
-        let reserve = if shown + 1 < relations.len() { 5 } else { 1 };
-        if x + chip.width() + reserve > width {
-            break;
-        }
-        if shown > 0 {
-            x = line.put(x, "  ", Style::plain());
+        let chip = style::text_width(&style::terminal_safe(id)) + 2;
+        if x > content_x {
+            if x + 2 + chip >= width {
+                out.push(std::mem::replace(&mut line, Line::new(width)).render(None, true));
+                x = content_x;
+            } else {
+                x = line.put(x, "  ", Style::plain());
+            }
         }
         x = line.put(x, &style::state_glyph(state).to_string(), Style::bold(style::state_color(state)));
-        x = line.put(x + 1, id, Style::fg(style::TEXT));
-        shown += 1;
+        x = line.put(x + 1, &trunc(id, width.saturating_sub(x + 2)), Style::fg(style::TEXT));
     }
-    let hidden = relations.len().saturating_sub(shown);
-    if hidden > 0 {
-        let more = format!("+{hidden}");
-        let more_x = x.max(width.saturating_sub(more.width() + 1));
-        line.put(more_x.min(width.saturating_sub(more.width())), &more, Style::bold(style::ACCENT));
-    }
-    line.render(None, true)
+    out.push(line.render(None, true));
+    out
 }
 
 fn lens_connector(count: usize, width: usize) -> String {
@@ -2105,24 +1459,22 @@ fn selected_lens_row(key: &str, title: &str, state: &str, glyph: char, width: us
 fn focus_lens(doc: &Doc, scene: &Scene, key: &str, width: usize) -> (Vec<String>, usize) {
     if let Some((task, attempt)) = find_selection(doc, key) {
         let tid = task.id.as_deref().unwrap_or(key);
-        let input_ids = task.inputs.as_deref().unwrap_or(&task.deps);
-        let inputs = input_ids
-            .iter()
-            .map(|id| (id.clone(), task_state(doc, id).to_string()))
+        let inputs = task
+            .links()
+            .into_iter()
+            .map(|id| (id.to_string(), task_state(doc, id).to_string()))
             .collect::<Vec<_>>();
         let outputs = doc
             .tasks
             .as_deref()
             .unwrap_or(&[])
             .iter()
-            .filter_map(|candidate| {
-                let deps = candidate.inputs.as_deref().unwrap_or(&candidate.deps);
-                deps.iter().any(|dependency| dependency == tid).then(|| {
-                    (
-                        candidate.id.clone().unwrap_or_else(|| "?".into()),
-                        candidate.state.clone().unwrap_or_else(|| "queued".into()),
-                    )
-                })
+            .filter(|candidate| candidate.links().contains(&tid))
+            .map(|candidate| {
+                (
+                    candidate.id.clone().unwrap_or_else(|| "?".into()),
+                    candidate.state.clone().unwrap_or_else(|| "queued".into()),
+                )
             })
             .collect::<Vec<_>>();
         let state = crate::model::selection_state(doc, key).unwrap_or_else(|| "queued".into());
@@ -2141,17 +1493,14 @@ fn focus_lens(doc: &Doc, scene: &Scene, key: &str, width: usize) -> (Vec<String>
             &trunc(&scope, width.saturating_sub(if width >= 48 { 15 } else { 10 })),
             Style::bold(style::TEXT),
         );
-        return (
-            vec![
-                scope_line.render(None, true),
-                relation_row("inputs", &inputs, width),
-                lens_connector(inputs.len(), width),
-                selected_lens_row(display, task.title.as_deref().unwrap_or(""), &state, glyph, width),
-                lens_connector(usize::from(!outputs.is_empty()), width),
-                relation_row("unlocks", &outputs, width),
-            ],
-            3,
-        );
+        let mut lens = vec![scope_line.render(None, true)];
+        lens.extend(relation_rows("inputs", &inputs, width));
+        lens.push(lens_connector(inputs.len(), width));
+        let selected = lens.len();
+        lens.push(selected_lens_row(display, task.title.as_deref().unwrap_or(""), &state, glyph, width));
+        lens.push(lens_connector(usize::from(!outputs.is_empty()), width));
+        lens.extend(relation_rows("unlocks", &outputs, width));
+        return (lens, selected);
     }
 
     // Projects use the same lens grammar: parent scope above, direct child
@@ -2204,23 +1553,20 @@ fn focus_lens(doc: &Doc, scene: &Scene, key: &str, width: usize) -> (Vec<String>
                 &trunc(&scope, width.saturating_sub(if width >= 48 { 15 } else { 10 })),
                 Style::bold(style::TEXT),
             );
-            return (
-                vec![
-                    scope_line.render(None, true),
-                    relation_row("parent", &inputs, width),
-                    lens_connector(inputs.len(), width),
-                    selected_lens_row(
-                        id,
-                        project.title.as_deref().unwrap_or("project"),
-                        &state,
-                        style::state_glyph(&state),
-                        width,
-                    ),
-                    lens_connector(usize::from(!outputs.is_empty()), width),
-                    relation_row("contains", &outputs, width),
-                ],
-                3,
-            );
+            let mut lens = vec![scope_line.render(None, true)];
+            lens.extend(relation_rows("parent", &inputs, width));
+            lens.push(lens_connector(inputs.len(), width));
+            let selected = lens.len();
+            lens.push(selected_lens_row(
+                id,
+                project.title.as_deref().unwrap_or("project"),
+                &state,
+                style::state_glyph(&state),
+                width,
+            ));
+            lens.push(lens_connector(usize::from(!outputs.is_empty()), width));
+            lens.extend(relation_rows("contains", &outputs, width));
+            return (lens, selected);
         }
     }
 
@@ -2240,8 +1586,11 @@ fn focus_lens(doc: &Doc, scene: &Scene, key: &str, width: usize) -> (Vec<String>
 // ── attention queue panel ───────────────────────────────────────────
 
 /// The attention queue and, per line, the queue item it belongs to. A
-/// label too long for its row wraps under itself (three lines at most).
-fn queue_panel_lines(scene: &Scene, qw: usize) -> (Vec<String>, Vec<Option<usize>>) {
+/// label too long for its row wraps under itself, in full, and who has it
+/// moves under the label when it does not fit beside the first line.
+/// `capped`, for a pane that cannot hold that, keeps a label to three lines
+/// and cuts the name to the room beside the first.
+fn queue_panel_lines(scene: &Scene, qw: usize, capped: bool) -> (Vec<String>, Vec<Option<usize>>) {
     let mut lines = Vec::new();
     let mut owners = Vec::new();
     let mut head = paint(" attention", Style::bold(style::ACCENT))
@@ -2263,28 +1612,52 @@ fn queue_panel_lines(scene: &Scene, qw: usize) -> (Vec<String>, Vec<Option<usize
         let col = style::state_color(&item.state);
         let mut x = l.put(2, &style::state_glyph(&item.state).to_string(), Style::bold(col));
         x = l.put(x, &format!(" {}", item.task_id), Style::bold(col));
-        let short = item.label.split_once(": ").map(|(_, t)| t).unwrap_or(&item.label);
+        let short = match item.label.split_once(": ") {
+            Some((kind, short)) if kind.eq_ignore_ascii_case(&item.kind) => short,
+            _ => item.label.as_str(),
+        };
         let room = qw.saturating_sub(x + 2 + 14);
-        let label_x = x + 1;
-        let rest = qw.saturating_sub(1 + label_x);
+        // under the label, or back at the mark when a long id leaves no room
+        let under = if qw.saturating_sub(x + 2) >= 4 { x + 1 } else { 4 };
+        let rest = qw.saturating_sub(1 + under);
+        let label = [Seg(short.to_string(), Style::fg(style::TEXT))];
         let mut more = Vec::new();
-        if short.width() <= room || room < 4 || rest < 4 {
-            l.put(label_x, &trunc(short, room), Style::fg(style::TEXT));
-        } else {
-            let wrapped = wrap_capped(&[Seg(short.to_string(), Style::fg(style::TEXT))], room, rest, 3);
-            if let Some(first) = wrapped.first() {
-                seg_put(&mut l, label_x, first, label_x + room);
+        // where the text of the first line stops
+        let mut end = x;
+        if short.width() <= room {
+            end = l.put(x + 1, short, Style::fg(style::TEXT));
+        } else if room >= 4 {
+            let max = if capped { 3 } else { 0 };
+            let mut wrapped = wrap_capped(&label, room, rest, max).into_iter();
+            if let Some(first) = wrapped.next() {
+                end = seg_put(&mut l, x + 1, &first, x + 1 + room);
             }
-            more.extend(wrapped.into_iter().skip(1));
+            more.extend(wrapped);
+        } else if capped {
+            end = l.put(x + 1, &trunc(short, room), Style::fg(style::TEXT));
+        } else {
+            more = wrap_segs(&label, rest, rest);
         }
         let right = format!("{} {}m", item.who, item.minutes);
         let rx = qw.saturating_sub(right.width() + 1);
-        l.put(rx, &right, Style::dim(style::MUTED));
+        if rx > end {
+            l.put(rx, &right, Style::dim(style::MUTED));
+        } else if !capped {
+            more.extend(wrap_segs(&[Seg(right, Style::dim(style::MUTED))], rest, rest));
+        } else {
+            // no line more than the label takes
+            let age = format!(" {}m", item.minutes);
+            let space = qw.saturating_sub(end + 2);
+            if space > age.width() + 1 {
+                let cut = trunc(&item.who, space - age.width()) + &age;
+                l.put(qw - 1 - cut.width(), &cut, Style::dim(style::MUTED));
+            }
+        }
         lines.push(l.render(None, true));
         owners.push(Some(i));
         for segs in &more {
             let mut c = Line::new(qw);
-            seg_put(&mut c, label_x, segs, qw.saturating_sub(1));
+            seg_put(&mut c, under, segs, qw.saturating_sub(1));
             lines.push(c.render(None, true));
             owners.push(Some(i));
         }
@@ -2298,320 +1671,125 @@ fn queue_panel_lines(scene: &Scene, qw: usize) -> (Vec<String>, Vec<Option<usize
 
 // ── team section ────────────────────────────────────────────────────
 
-/// What the team section draws at a given height.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum TeamForm {
-    /// Every member in record order: active ones on up to three rows
-    /// (head, goal, folder · branch), the others on one.
-    Full,
-    /// Active members in full; the inactive ones folded into one row.
-    Collapsed,
-    /// The head row of the first `n` active members, then one row naming
-    /// everyone not shown.
-    Heads(usize),
-    /// The heading alone, with its counts.
-    Header,
-    Hidden,
-}
+/// Where the team block's lines start, past the "team" label.
+const TEAM_INDENT: usize = 7;
 
-/// The team's height ladder: inactive members collapse first, then active
-/// members keep only their head row, then only the heading is left.
-pub(crate) fn team_plan(members: &[MemberView], budget: usize) -> TeamForm {
-    let active: Vec<&MemberView> = members.iter().filter(|m| m.active).collect();
-    let idle = members.len() - active.len();
-    if members.is_empty() || budget == 0 {
-        return TeamForm::Hidden;
-    }
-    if 1 + members.iter().map(MemberView::rows).sum::<usize>() <= budget {
-        return TeamForm::Full;
-    }
-    if idle > 0 && 1 + active.iter().map(|m| m.rows()).sum::<usize>() + 1 <= budget {
-        return TeamForm::Collapsed;
-    }
-    if 1 + active.len() + usize::from(idle > 0) <= budget {
-        return TeamForm::Heads(active.len());
-    }
-    if budget >= 3 && !active.is_empty() {
-        return TeamForm::Heads(budget - 2);
-    }
-    TeamForm::Header
-}
-
-fn team_state_style(state: &str) -> Style {
-    match state {
-        "working" => Style::bold(style::WORKING),
-        "blocked" => Style::bold(style::BLOCKED),
-        "done" => Style::fg(style::DONE),
-        "unknown" => Style::fg(style::REVIEW),
-        _ => Style::dim(style::MUTED),
-    }
-}
-
-fn team_heading_segs(team: &TeamView) -> Vec<Seg> {
-    let n = team.members.len();
-    let active = team.members.iter().filter(|m| m.active).count();
+/// `✻ Writer on K1`, with what is wrong about it. A member the record gives
+/// no task says what it is doing instead.
+fn team_entry(m: &MemberView) -> Vec<Seg> {
+    let (mark, color) = match m.state {
+        "working" | "blocked" => (style::state_glyph(m.state), style::state_color(m.state)),
+        // busy by the record only
+        _ => ('○', style::MUTED),
+    };
     let mut segs = vec![
-        Seg("team".into(), Style::bold(style::ACCENT)),
-        Seg(format!("  {n} session{}", if n == 1 { "" } else { "s" }), Style::dim(style::MUTED)),
+        Seg(format!("{mark} "), Style::bold(color)),
+        Seg(m.role.clone(), Style::fg(style::TEXT)),
     ];
-    if active > 0 {
-        segs.push(Seg(format!(" · {active} active"), Style::dim(style::MUTED)));
+    if !m.on.is_empty() {
+        segs.push(Seg(format!(" on {}", m.on.join(", ")), Style::fg(style::TEXT)));
+    } else if !m.work.is_empty() {
+        segs.push(Seg(format!(": {}", m.work), Style::fg(style::MUTED)));
     }
+    if m.state == "blocked" {
+        segs.push(Seg(" · blocked".into(), Style::bold(style::BLOCKED)));
+    }
+    if let Some(flag) = m.flag {
+        segs.push(Seg(format!(" {flag}"), Style::bold(style::REVIEW)));
+    }
+    segs
+}
+
+/// What follows the first entry: the record-only note and the alerts.
+fn team_tail(team: &TeamView) -> Vec<Seg> {
+    let mut segs = Vec::new();
     if team.record_only {
-        segs.push(Seg(" · team from record only".into(), Style::dim(style::REVIEW)));
+        segs.push(Seg("team from record only".into(), Style::dim(style::REVIEW)));
     }
     if let Some(alerts) = &team.alerts {
         let failing = alerts.contains("failed") || alerts.contains("no orchestrator");
         let tone = if failing { Style::fg(style::BLOCKED) } else { Style::dim(style::MUTED) };
-        segs.push(Seg(format!(" · {alerts}"), tone));
+        segs.push(Seg(alerts.replacen("alerts on · ", "alerts on, ", 1), tone));
     }
     segs
 }
 
-fn team_heading(team: &TeamView, w: usize) -> String {
-    let limit = w.saturating_sub(1);
-    let mut l = Line::new(w);
-    seg_put(&mut l, 1, &team_heading_segs(team), limit);
-    l.render(None, false)
-}
-
-/// `role  agent  STATE  work flag`. The flag keeps its cells: the work text
-/// is cut first. Nothing is written into the terminal's final cell.
-fn team_head(m: &MemberView, w: usize) -> String {
-    let limit = w.saturating_sub(1);
-    let mut l = Line::new(w);
-    // The flag and the STATE word outrank the agent name and then the role.
-    let flag_w = m.flag.map_or(0, |f| f.width() + 2);
-    let mut lead = team_head_lead(m);
-    if m.flag.is_some() && 1 + seg_width(&lead) + flag_w > limit {
-        let state = m.state.to_uppercase();
-        // the role keeps a recognizable prefix; past that the flag's words
-        // are shortened, never its ⚠
-        let room = limit
-            .saturating_sub(1 + flag_w + 2 + state.width())
-            .max(m.role.width().min(6));
-        lead = vec![
-            Seg(trunc(&m.role, room.max(1)), Style::bold(style::TEXT)),
-            Seg("  ".into(), Style::plain()),
-            Seg(state, team_state_style(m.state)),
-        ];
-    }
-    let mut x = seg_put(&mut l, 1, &lead, limit);
-    let reserve = m.flag.map_or(0, |f| f.width() + 1);
-    let room = limit.saturating_sub(x + 2 + reserve);
-    let mut gap = 2;
-    if !m.work.is_empty() && room >= 2 {
-        let work_style = if m.active { Style::fg(style::TEXT) } else { Style::dim(style::MUTED) };
-        x = l.put(x + 2, &trunc(&m.work, room), work_style);
-        gap = 1;
-    }
-    if let Some(flag) = m.flag {
-        seg_put(&mut l, x + gap, &[Seg(flag.into(), Style::bold(style::REVIEW))], limit);
-    }
-    l.render(None, false)
-}
-
-/// `role  agent  STATE`: the part of the head row before the work text.
-fn team_head_lead(m: &MemberView) -> Vec<Seg> {
-    let mut segs = vec![Seg(m.role.clone(), Style::bold(style::TEXT))];
-    if !m.agent.is_empty() {
-        segs.push(Seg("  ".into(), Style::plain()));
-        segs.push(Seg(m.agent.clone(), Style::dim(style::MUTED)));
-    }
-    segs.push(Seg("  ".into(), Style::plain()));
-    segs.push(Seg(m.state.to_uppercase(), team_state_style(m.state)));
-    segs
-}
-
-/// Lines one team field (head, goal, place, heading) may wrap to.
-const TEAM_FIELD_LINES: usize = 4;
-
-/// The head row wrapped: the work text continues under itself (or under
-/// the role in a narrow pane) and the ⚠ flag follows it. When the field
-/// runs out of lines the one-line form, which always keeps the flag,
-/// is used instead.
-fn team_head_wrapped(m: &MemberView, w: usize) -> Vec<String> {
-    let lead = team_head_lead(m);
-    let mut segs = lead.clone();
-    let work_x = 1 + seg_width(&lead) + 2;
-    let mut gap = "  ";
-    if !m.work.is_empty() {
-        let work_style = if m.active { Style::fg(style::TEXT) } else { Style::dim(style::MUTED) };
-        segs.push(Seg("  ".into(), Style::plain()));
-        segs.push(Seg(m.work.clone(), work_style));
-        gap = " ";
-    }
-    if let Some(flag) = m.flag {
-        segs.push(Seg(gap.into(), Style::plain()));
-        segs.push(Seg(flag.into(), Style::bold(style::REVIEW)));
-    }
-    let limit = w.saturating_sub(1);
-    let indent = cap_indent(work_x, 3, w);
-    let lines = wrap_segs(&segs, limit.saturating_sub(1), limit.saturating_sub(indent));
-    if limit < 8 || lines.len() > TEAM_FIELD_LINES {
-        return vec![team_head(m, w)];
-    }
-    draw_wrapped(&lines, 1, indent, w, limit)
-}
-
-fn team_detail(label: Option<&str>, text: &str, w: usize) -> String {
-    let limit = w.saturating_sub(1);
-    let mut l = Line::new(w);
-    seg_put(&mut l, 5, &team_detail_segs(label, text), limit);
-    l.render(None, false)
-}
-
-fn team_detail_segs(label: Option<&str>, text: &str) -> Vec<Seg> {
-    let mut segs = Vec::new();
-    if let Some(label) = label {
-        segs.push(Seg(label.into(), Style::dim(style::MUTED)));
-    }
-    segs.push(Seg(text.into(), Style::dim(style::MUTED)));
-    segs
-}
-
-/// `Goal: …` or `folder · branch`, wrapped under its own text.
-fn team_detail_wrapped(label: Option<&str>, text: &str, w: usize) -> Vec<String> {
-    let indent = 5 + label.map_or(0, |l| l.width());
-    text_block(&team_detail_segs(label, text), 5, indent, w, TEAM_FIELD_LINES)
-}
-
-/// A member with every field wrapped instead of cut.
-fn team_member_wrapped(m: &MemberView, w: usize) -> Vec<String> {
-    let mut out = team_head_wrapped(m, w);
-    if m.active {
-        if let Some(goal) = &m.goal {
-            out.extend(team_detail_wrapped(Some("Goal: "), goal, w));
+/// `first` and the tail on one run of text, `·` between the parts.
+fn with_tail(mut first: Vec<Seg>, tail: Vec<Seg>) -> Vec<Seg> {
+    for seg in tail {
+        if !first.is_empty() {
+            first.push(Seg(" · ".into(), Style::dim(style::MUTED)));
         }
-        if let Some(place) = &m.place {
-            out.extend(team_detail_wrapped(None, place, w));
+        first.push(seg);
+    }
+    first
+}
+
+/// Items one under another at the team indent, each wrapped in full, the
+/// first beside the "team" label.
+fn team_block(items: &[Vec<Seg>], w: usize) -> Vec<String> {
+    let limit = w.saturating_sub(1);
+    let indent = cap_indent(TEAM_INDENT, 1, w);
+    let room = limit.saturating_sub(indent).max(1);
+    let mut out = Vec::new();
+    for item in items {
+        for segs in wrap_capped(item, room, room, MAX_FOCUS_BODY_ROWS) {
+            let mut l = Line::new(w);
+            if out.is_empty() {
+                seg_put(&mut l, 1, &[Seg("team".into(), Style::bold(style::ACCENT))], limit);
+            }
+            seg_put(&mut l, indent, &segs, limit);
+            out.push(l.render(None, false));
         }
     }
     out
 }
 
-fn team_rest(hidden: &[&MemberView], word: &str, w: usize) -> String {
-    let limit = w.saturating_sub(1);
-    let mut l = Line::new(w);
-    let roles = hidden.iter().map(|m| m.role.as_str()).collect::<Vec<_>>().join(", ");
-    seg_put(
-        &mut l,
-        1,
-        &[Seg(format!("+{} {word}: {roles}", hidden.len()), Style::dim(style::MUTED))],
-        limit,
-    );
-    l.render(None, false)
-}
-
-/// The team section, at most `budget` rows. Wrapped forms come first:
-/// every member wrapped → active members wrapped and the inactive ones on
-/// one line each → active members wrapped and the inactive ones folded
-/// into one row. When none fits, the one-line ladder of [`team_plan`]
-/// takes over (its rows cut long text with `…`).
-pub(crate) fn team_section(team: &TeamView, w: usize, budget: usize) -> Vec<String> {
+/// The team in at most `budget` rows: one entry per active member, then who
+/// is idle. At the least detail, or when that does not fit, counts instead
+/// (a lone worker is still named).
+pub(crate) fn team_section(team: &TeamView, w: usize, budget: usize, less: bool) -> Vec<String> {
     if team.members.is_empty() || budget == 0 {
         return Vec::new();
     }
     let active: Vec<&MemberView> = team.members.iter().filter(|m| m.active).collect();
-    let idle: Vec<&MemberView> = team.members.iter().filter(|m| !m.active).collect();
-    let heading = text_block(&team_heading_segs(team), 1, 7, w, TEAM_FIELD_LINES);
-    if w >= 12 {
-        let wrapped: Vec<Vec<String>> = team.members.iter().map(|m| team_member_wrapped(m, w)).collect();
-        let mut candidates: Vec<Vec<String>> = Vec::new();
-        let mut all = heading.clone();
-        all.extend(wrapped.iter().flatten().cloned());
-        candidates.push(all);
+    let idle: Vec<&str> =
+        team.members.iter().filter(|m| !m.active).map(|m| m.role.as_str()).collect();
+    let muted = |text: String| Seg(text, Style::dim(style::MUTED));
+    if !less {
+        let mut items: Vec<Vec<Seg>> = active.iter().map(|m| team_entry(m)).collect();
+        let tail = team_tail(team);
+        match items.first_mut() {
+            Some(first) => *first = with_tail(std::mem::take(first), tail),
+            None if !tail.is_empty() => items.push(with_tail(Vec::new(), tail)),
+            None => {}
+        }
         if !idle.is_empty() {
-            let mut one_idle = heading.clone();
-            let mut folded = heading.clone();
-            for (m, lines) in team.members.iter().zip(&wrapped) {
-                if m.active {
-                    one_idle.extend(lines.iter().cloned());
-                    folded.extend(lines.iter().cloned());
-                } else {
-                    one_idle.push(team_head(m, w));
-                }
-            }
-            folded.push(team_rest(&idle, "idle", w));
-            candidates.push(one_idle);
-            candidates.push(folded);
+            items.push(vec![muted(format!("idle: {}", idle.join(", ")))]);
         }
-        if let Some(fit) = candidates.into_iter().find(|c| c.len() <= budget) {
-            return fit;
+        let full = team_block(&items, w);
+        if full.len() <= budget {
+            return full;
         }
     }
-    // The one-line ladder decides who is shown; then, within the budget,
-    // fields are wrapped back in order of importance: the heading, active
-    // members' head rows (their flags), their goal and place, then the
-    // inactive members.
-    let form = team_plan(&team.members, budget);
-    if form == TeamForm::Hidden {
-        return Vec::new();
-    }
-    // (one-line form, wrapped form, priority) in drawing order
-    let mut parts: Vec<(Vec<String>, Vec<String>, u8)> =
-        vec![(vec![team_heading(team, w)], heading, 0)];
-    let member_parts = |m: &MemberView, parts: &mut Vec<(Vec<String>, Vec<String>, u8)>| {
-        parts.push((vec![team_head(m, w)], team_head_wrapped(m, w), if m.active { 1 } else { 3 }));
-        if m.active {
-            if let Some(goal) = &m.goal {
-                parts.push((
-                    vec![team_detail(Some("Goal: "), goal, w)],
-                    team_detail_wrapped(Some("Goal: "), goal, w),
-                    2,
-                ));
+    let mut head = match active.as_slice() {
+        [] => Vec::new(),
+        [only] => team_entry(only),
+        many => {
+            let flagged = many.iter().filter(|m| m.flag.is_some()).count();
+            let mut segs = vec![Seg(format!("{} working", many.len()), Style::fg(style::TEXT))];
+            if flagged > 0 {
+                segs.push(Seg(format!(" · ⚠ {flagged} to check"), Style::bold(style::REVIEW)));
             }
-            if let Some(place) = &m.place {
-                parts.push((vec![team_detail(None, place, w)], team_detail_wrapped(None, place, w), 2));
-            }
+            segs
         }
     };
-    match form {
-        TeamForm::Full => {
-            for m in &team.members {
-                member_parts(m, &mut parts);
-            }
-        }
-        TeamForm::Collapsed => {
-            for m in &active {
-                member_parts(m, &mut parts);
-            }
-            let rest = vec![team_rest(&idle, "idle", w)];
-            parts.push((rest.clone(), rest, 9));
-        }
-        TeamForm::Heads(shown) => {
-            for m in active.iter().take(shown) {
-                parts.push((vec![team_head(m, w)], team_head_wrapped(m, w), 1));
-            }
-            let hidden: Vec<&MemberView> = team
-                .members
-                .iter()
-                .filter(|m| !active.iter().take(shown).any(|a| std::ptr::eq(*a, *m)))
-                .collect();
-            if !hidden.is_empty() {
-                let word = if shown == active.len() { "idle" } else { "more" };
-                let rest = vec![team_rest(&hidden, word, w)];
-                parts.push((rest.clone(), rest, 9));
-            }
-        }
-        TeamForm::Header | TeamForm::Hidden => {}
+    if !idle.is_empty() {
+        head = with_tail(head, vec![muted(format!("{} idle", idle.len()))]);
     }
-    let mut total: usize = parts.iter().map(|(one, _, _)| one.len()).sum();
-    let mut wrapped = vec![false; parts.len()];
-    for prio in [0u8, 1, 2, 3] {
-        for (i, (one, full, p)) in parts.iter().enumerate() {
-            let grow = full.len().saturating_sub(one.len());
-            if *p == prio && total + grow <= budget {
-                wrapped[i] = true;
-                total += grow;
-            }
-        }
-    }
-    parts
-        .into_iter()
-        .zip(wrapped)
-        .flat_map(|((one, full, _), wrap)| if wrap { full } else { one })
-        .collect()
+    let mut brief = team_block(&[with_tail(head, team_tail(team))], w);
+    brief.truncate(budget);
+    brief
 }
 
 // ── frame composition ───────────────────────────────────────────────
@@ -2661,6 +1839,12 @@ pub enum HitTarget {
     Message,
     /// Expand the compact inspector into focus-plus-context detail mode.
     Details,
+    /// The toolbar's buttons: every phase open or closed, and one detail
+    /// level down or up.
+    OpenAll,
+    CloseAll,
+    Less,
+    More,
 }
 
 #[derive(Clone)]
@@ -2687,6 +1871,9 @@ pub struct Frame {
     /// the top of the graph region. The interactive view pins these rows
     /// while the graph rows under them scroll; 0 when no band is drawn.
     pub header_end: usize,
+    /// The line of the toolbar above the first row (none in focus mode).
+    /// The interactive view keeps it on screen when the header scrolls away.
+    pub toolbar: Option<usize>,
     /// End of the independently scrollable graph region. Selection
     /// details live after this boundary so the interactive view can dock
     /// them instead of pretending the whole screen is one long document.
@@ -2698,215 +1885,39 @@ pub struct Frame {
     /// End of the cockpit's team section, which docks between the graph
     /// and the detail dock (`graph_end` when there is none).
     pub team_end: usize,
+    /// End of the sidecar's right column (queue and team); 0 where there is
+    /// none.
+    pub column_end: usize,
+    /// Lines carrying an animated mark: while one is on screen, the view
+    /// redraws at the animation's pace.
+    pub animated: Vec<usize>,
     /// Clickable regions of this frame (mouse support).
     pub hits: Vec<Hit>,
 }
 
-/// What the summary band's phase part draws at a given height.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum PhaseRows {
-    /// One line per phase: `N. STATE  title — description`.
-    Lines,
-    /// All phases on one line: `phases 1 COMPLETE · 2 CURRENT · …`.
-    Compact,
-    Hidden,
-}
-
-/// The band's height ladder: how many purpose lines and which phase form
-/// fit in `budget` rows. Descriptive text goes first, then the band, and
-/// the graph keeps its rows: all purpose lines + phase lines → one purpose
-/// line + phase lines → phase lines → one purpose line + compact phases →
-/// compact phases → nothing. (Phase descriptions sit inline, so they cost
-/// columns, not rows; the width ladder in `phase_line` drops them first.)
-pub(crate) fn band_plan(purpose: usize, phases: usize, budget: usize) -> (usize, PhaseRows) {
-    let lines = if phases > 0 { PhaseRows::Lines } else { PhaseRows::Hidden };
-    let mut options = vec![(purpose, lines), (purpose.min(1), lines), (0, lines)];
-    if phases > 0 {
-        options.push((purpose.min(1), PhaseRows::Compact));
-        options.push((0, PhaseRows::Compact));
-    }
-    options
-        .into_iter()
-        .find(|&(p, form)| {
-            let rows = match form {
-                PhaseRows::Lines => phases,
-                PhaseRows::Compact => 1,
-                PhaseRows::Hidden => 0,
-            };
-            p + rows <= budget
-        })
-        .unwrap_or((0, PhaseRows::Hidden))
-}
-
-fn phase_color(p: &PhaseSummary) -> u8 {
-    match p.state {
-        PhaseState::Complete => style::DONE,
-        PhaseState::Retired | PhaseState::Empty => style::MUTED,
-        PhaseState::Waiting => style::QUEUED,
-        // An alarm inside the phase keeps its own colour (a blocked phase
-        // reads red); otherwise CURRENT is the working hue.
-        PhaseState::Current if p.hot => style::state_color(p.signal),
-        PhaseState::Current => style::WORKING,
-    }
-}
-
-fn phase_label_style(p: &PhaseSummary) -> Style {
-    if p.state == PhaseState::Current {
-        Style::bold(phase_color(p))
-    } else {
-        Style::dim(phase_color(p))
-    }
-}
-
-/// One phase on one row. Width ladder: number, state and title first; a
-/// WAITING phase then names its prerequisites (`after 1, 2`); the
-/// description comes last and is dropped when fewer than a few cells remain.
-/// Nothing is written into the terminal's final cell.
-fn phase_line(p: &PhaseSummary, number_w: usize, w: usize) -> String {
-    let limit = w.saturating_sub(1);
-    let mut l = Line::new(w);
-    let head = [
-        Seg(format!("{:>number_w$}. ", p.number), Style::dim(style::MUTED)),
-        Seg(format!("{:<8}  ", p.state.label()), phase_label_style(p)),
-        Seg(p.title.clone(), Style::fg(style::TEXT)),
-    ];
-    let mut x = seg_put(&mut l, 1, &head, limit);
-    if p.state == PhaseState::Waiting && !p.after.is_empty() {
-        let after = p.after.iter().map(usize::to_string).collect::<Vec<_>>().join(", ");
-        x = seg_put(&mut l, x, &[Seg(format!(" · after {after}"), Style::dim(style::ACCENT))], limit);
-    }
-    if let Some(d) = &p.description {
-        if x + 3 + 4 <= limit {
-            seg_put(
-                &mut l,
-                x,
-                &[Seg(" — ".into(), Style::dim(style::MUTED)), Seg(d.clone(), Style::dim(style::MUTED))],
-                limit,
-            );
-        }
-    }
-    l.render(None, false)
-}
-
-/// Every phase on one row, for panes too short for one line per phase.
-fn phase_compact(phases: &[PhaseSummary], w: usize) -> String {
-    let limit = w.saturating_sub(1);
-    let mut l = Line::new(w);
-    let mut segs = vec![Seg("phases ".into(), Style::dim(style::MUTED))];
-    for (i, p) in phases.iter().enumerate() {
-        if i > 0 {
-            segs.push(Seg(" · ".into(), Style::dim(style::MUTED)));
-        }
-        segs.push(Seg(format!("{} {}", p.number, p.state.label()), phase_label_style(p)));
-    }
-    seg_put(&mut l, 1, &segs, limit);
-    l.render(None, false)
-}
-
-/// Rows the summary band draws for `scene` at width `w` within
-/// `scene.band_rows`.
+/// Rows the purpose draws for `scene` at width `w` within `scene.band_rows`.
 pub(crate) fn band_height(scene: &Scene, w: usize) -> usize {
     summary_band(scene, w).len()
 }
 
-/// A phase with every word: the line wraps under the phase title.
-fn phase_segs(p: &PhaseSummary, number_w: usize) -> Vec<Seg> {
-    let mut segs = vec![
-        Seg(format!("{:>number_w$}. ", p.number), Style::dim(style::MUTED)),
-        Seg(format!("{:<8}  ", p.state.label()), phase_label_style(p)),
-        Seg(p.title.clone(), Style::fg(style::TEXT)),
-    ];
-    if p.state == PhaseState::Waiting && !p.after.is_empty() {
-        let after = p.after.iter().map(usize::to_string).collect::<Vec<_>>().join(", ");
-        segs.push(Seg(format!(" · after {after}"), Style::dim(style::ACCENT)));
-    }
-    if let Some(d) = &p.description {
-        segs.push(Seg(" — ".into(), Style::dim(style::MUTED)));
-        segs.push(Seg(d.clone(), Style::dim(style::MUTED)));
-    }
-    segs
-}
-
-/// Lines one band item may wrap to before it ends with `…`.
-const BAND_ITEM_LINES: usize = 6;
-
-/// The summary band under the run title: `run.purpose` and the phases,
-/// bounded by `scene.band_rows`. Empty for records without the
-/// descriptive fields, so their frames are unchanged.
-///
-/// Height ladder: everything wrapped → the CURRENT phases wrapped and the
-/// others on one line → the first purpose line wrapped with them → it with
-/// every phase on one line; then the one-line ladder of [`band_plan`]. A
-/// line is cut with `…` only on the rungs that keep it to one row.
+/// `run.purpose` under the title and the figures, reflowed and whole. Empty
+/// without one, at the least detail, and when `scene.band_rows` is zero
+/// (hidden, or a prompt is open). Any other budget never shortens it: it only
+/// decides whether the header is pinned.
 fn summary_band(scene: &Scene, w: usize) -> Vec<String> {
-    let budget = scene.band_rows.unwrap_or(usize::MAX);
-    let limit = w.saturating_sub(1);
-    let number_w = scene.phase_summary.len().to_string().len();
-    let one_purpose = |text: &String| {
-        let mut l = Line::new(w);
-        l.put(1, &trunc(text, limit.saturating_sub(1)), Style::fg(style::TEXT));
-        l.render(None, false)
-    };
-    if limit >= 8 {
-        let purpose_full: Vec<Vec<String>> = scene
-            .purpose
-            .iter()
-            .map(|text| text_block(&[Seg(text.clone(), Style::fg(style::TEXT))], 1, 1, w, BAND_ITEM_LINES))
-            .collect();
-        let title_x = 1 + number_w + 2 + 10;
-        let phase_full: Vec<Vec<String>> = scene
-            .phase_summary
-            .iter()
-            .map(|p| text_block(&phase_segs(p, number_w), 1, title_x, w, BAND_ITEM_LINES))
-            .collect();
-        let phase_one: Vec<String> =
-            scene.phase_summary.iter().map(|p| phase_line(p, number_w, w)).collect();
-        let current_full = || -> Vec<String> {
-            scene
-                .phase_summary
-                .iter()
-                .enumerate()
-                .flat_map(|(i, p)| {
-                    if p.state == PhaseState::Current {
-                        phase_full[i].clone()
-                    } else {
-                        vec![phase_one[i].clone()]
-                    }
-                })
-                .collect()
-        };
-        let all_full: Vec<String> = phase_full.iter().flatten().cloned().collect();
-        let purpose_all: Vec<String> = purpose_full.iter().flatten().cloned().collect();
-        let purpose_first: Vec<String> = purpose_full.first().cloned().unwrap_or_default();
-        let candidates = [
-            (purpose_all.clone(), all_full),
-            (purpose_all, current_full()),
-            (purpose_first.clone(), current_full()),
-            (purpose_first, phase_one),
-        ];
-        for (purpose, phases) in candidates {
-            if purpose.len() + phases.len() <= budget {
-                let mut out = purpose;
-                out.extend(phases);
-                return out;
-            }
-        }
+    if scene.band_rows == Some(0) || scene.detail == Detail::Less {
+        return Vec::new();
     }
-    let (purpose_n, form) = band_plan(scene.purpose.len(), scene.phase_summary.len(), budget);
-    let mut out: Vec<String> = scene.purpose.iter().take(purpose_n).map(one_purpose).collect();
-    match form {
-        PhaseRows::Lines => {
-            out.extend(scene.phase_summary.iter().map(|p| phase_line(p, number_w, w)));
-        }
-        PhaseRows::Compact => out.push(phase_compact(&scene.phase_summary, w)),
-        PhaseRows::Hidden => {}
-    }
-    out
+    scene
+        .purpose
+        .iter()
+        .flat_map(|text| text_block(&[Seg(text.clone(), Style::fg(style::TEXT))], 1, 1, w, MAX_FOCUS_BODY_ROWS))
+        .collect()
 }
 
 /// The run header's two parts: the title (with the zoom breadcrumb) and
 /// the meta line (with the data age).
-fn header_segs(scene: &Scene, stale_min: Option<i64>) -> (Vec<Seg>, Vec<Seg>) {
+fn title_segs(scene: &Scene) -> Vec<Seg> {
     let mut title = vec![Seg(scene.run_title.clone(), Style::bold(style::TEXT))];
     if let Some(z) = &scene.zoom {
         // the breadcrumb keeps a zoomed view from passing as the whole
@@ -2918,44 +1929,127 @@ fn header_segs(scene: &Scene, stale_min: Option<i64>) -> (Vec<Seg>, Vec<Seg>) {
             title.push(Seg(format!("+{} need eyes outside", z.outside), Style::bold(style::BLOCKED)));
         }
     }
-    let mut meta = Vec::new();
-    if !scene.run_meta.is_empty() {
-        meta.push(Seg(scene.run_meta.clone(), Style::dim(style::MUTED)));
-    }
-    if let Some(s) = stale_min {
-        if s >= 3 {
-            if !meta.is_empty() {
-                meta.push(Seg("   ".into(), Style::plain()));
-            }
-            meta.push(Seg(format!("⚠ data {s}m old"), Style::bold(style::REVIEW)));
-        }
-    }
-    (title, meta)
+    title
 }
 
-/// Lines the run title, the run meta and the banner may each wrap to.
-const HEADER_LINES: usize = 3;
-const BANNER_LINES: usize = 5;
+/// The header's figures: the clock, the counts, and how old the data is.
+fn metric_figures(scene: &Scene, stale_min: Option<i64>) -> Vec<Seg> {
+    let mut figures: Vec<Seg> = scene
+        .run_meta
+        .iter()
+        .chain(&scene.run_counts)
+        .map(|s| {
+            let style = if s.ends_with(" blocked") {
+                Style::bold(style::BLOCKED)
+            } else {
+                Style::dim(style::MUTED)
+            };
+            Seg(s.clone(), style)
+        })
+        .collect();
+    if let Some(s) = stale_min.filter(|&s| s >= 3) {
+        figures.push(Seg(format!("⚠ data {s}m old"), Style::bold(style::REVIEW)));
+    }
+    figures
+}
 
-/// The run header: on one line when it fits (exactly as before); else the
-/// title wraps on its own lines and the meta (counts such as `blk` and
-/// `rework`) on its own, each with its own cap.
-pub(crate) fn header_lines(scene: &Scene, stale_min: Option<i64>, w: usize) -> Vec<String> {
-    let (title, meta) = header_segs(scene, stale_min);
-    let mut all = title.clone();
-    if !meta.is_empty() {
-        all.push(Seg("   ".into(), Style::plain()));
-        all.extend(meta.iter().cloned());
-    }
-    let width = w.saturating_sub(2);
-    if width < 8 || wrap_segs(&all, width, width).len() == 1 {
-        return text_block(&all, 1, 1, w, HEADER_LINES);
-    }
-    let mut out = text_block(&title, 1, 1, w, HEADER_LINES);
-    if !meta.is_empty() {
-        out.extend(text_block(&meta, 1, 1, w, HEADER_LINES));
+/// Whole figures on one row, `·` between them.
+fn join_figures(figures: &[Seg]) -> Vec<Seg> {
+    let mut out = Vec::new();
+    for (i, figure) in figures.iter().enumerate() {
+        if i > 0 {
+            out.push(Seg(" · ".into(), Style::dim(style::MUTED)));
+        }
+        out.push(figure.clone());
     }
     out
+}
+
+/// Figures packed onto as few rows as fit: a row breaks only at a `·`,
+/// never inside a figure (unless one is wider than the whole row).
+fn figure_rows(figures: &[Seg], width: usize) -> Vec<Vec<Seg>> {
+    let mut rows: Vec<Vec<Seg>> = Vec::new();
+    for figure in figures {
+        let fits = rows
+            .last()
+            .is_some_and(|row| seg_width(&join_figures(row)) + 3 + seg_width(std::slice::from_ref(figure)) <= width);
+        match rows.last_mut() {
+            Some(row) if fits => row.push(figure.clone()),
+            _ => rows.push(vec![figure.clone()]),
+        }
+    }
+    rows.iter().map(|row| join_figures(row)).collect()
+}
+
+/// Safety ceiling for the run title and each metrics row.
+const HEADER_LINES: usize = MAX_FOCUS_BODY_ROWS;
+const BANNER_LINES: usize = 5;
+
+/// The run header: the title on its own lines, then the figures packed onto
+/// as few rows as fit.
+pub(crate) fn header_lines(scene: &Scene, stale_min: Option<i64>, w: usize) -> Vec<String> {
+    let width = w.saturating_sub(2);
+    let mut out = text_block(&title_segs(scene), 1, 1, w, HEADER_LINES);
+    for row in figure_rows(&metric_figures(scene, stale_min), width) {
+        out.extend(text_block(&row, 1, 1, w, HEADER_LINES));
+    }
+    out
+}
+
+/// A toolbar button: the columns it answers to and what a click does.
+type Button = (usize, usize, HitTarget);
+
+/// The row above the first phase: `▾▾` opens and `▸▸` closes every phase, at
+/// the column of their arrows, and the detail level with its two buttons at
+/// the right. Labels go before anything else does on a narrow pane. Each
+/// button takes a column either side of its text.
+fn toolbar_line(w: usize, phases: bool, detail: Detail) -> (String, Vec<Button>) {
+    let limit = w.saturating_sub(1);
+    let level = match detail {
+        Detail::Less => "less",
+        Detail::Normal => "normal",
+        Detail::More => "more",
+    };
+    let (open, close) = (("▾▾", " open all"), ("▸▸", " close all"));
+    let ends = |labels: bool| {
+        let width = |(icon, label): (&str, &str)| icon.width() + if labels { label.width() } else { 0 };
+        if phases {
+            1 + width(open) + 2 + width(close)
+        } else {
+            0
+        }
+    };
+    let forms = [format!("detail {level} "), format!("{level} "), String::new()];
+    let buttons = "[−] [+]".width();
+    let fits = |labels: bool, word: &str| ends(labels) + 2 + word.width() + buttons <= limit;
+    let (labels, word) = [(true, 0), (true, 1), (false, 0), (false, 1)]
+        .into_iter()
+        .find(|&(labels, form)| fits(labels, &forms[form]))
+        .map_or((false, &forms[2]), |(labels, form)| (labels, &forms[form]));
+
+    let muted = Style::dim(style::MUTED);
+    let mut l = Line::new(w);
+    let mut hits = Vec::new();
+    if phases {
+        let mut x = 1;
+        for ((icon, label), target) in [(open, HitTarget::OpenAll), (close, HitTarget::CloseAll)] {
+            let mut end = l.put(x, icon, Style::bold(style::TEXT));
+            if labels {
+                end = l.put(end, label, muted);
+            }
+            hits.push((x - 1, end + 1, target));
+            x = end + 2;
+        }
+    }
+    let plus = limit.saturating_sub(3);
+    let minus = plus.saturating_sub(4);
+    l.put(minus.saturating_sub(word.width()), word, muted);
+    let button = |on: bool| if on { Style::bold(style::TEXT) } else { muted };
+    l.put(minus, "[−]", button(detail != Detail::Less));
+    l.put(plus, "[+]", button(detail != Detail::More));
+    hits.push((minus.saturating_sub(1), plus, HitTarget::Less));
+    hits.push((plus, plus + 4, HitTarget::More));
+    (l.render(None, false), hits)
 }
 
 pub(crate) fn banner_lines(banner: &str, w: usize) -> Vec<String> {
@@ -2978,9 +2072,10 @@ pub fn compose(input: &FrameInput, w: usize) -> Frame {
 
 pub fn compose_with_inspector(input: &FrameInput, w: usize, inspector: InspectorMode) -> Frame {
     let scene = input.scene;
-    let sel_row = input
-        .selected
-        .and_then(|s| scene.rows.iter().position(|r| r.key == s));
+    let sel_row = input.selected.and_then(|s| {
+        let rows = &scene.rows;
+        rows.iter().position(|r| r.key == s).or_else(|| rows.iter().position(|r| r.alias.as_deref() == Some(s)))
+    });
     let mut sel_line: Option<usize> = None;
     let mut sel_end: Option<usize> = None;
     let mut row_starts: Vec<usize> = Vec::new();
@@ -2996,16 +2091,33 @@ pub fn compose_with_inspector(input: &FrameInput, w: usize, inspector: Inspector
     }
     // summary band: purpose + phases, before the graph's first row so
     // hits and the selection line stay relative to the rows below
-    let band = summary_band(scene, w);
+    let mut band = summary_band(scene, w);
+    let fits = band.len() <= scene.band_rows.unwrap_or(usize::MAX);
+    // Focus mode cannot scroll back to a tall band and needs its rows for
+    // the lens and the detail: there it is drawn whole or not at all.
+    if inspector == InspectorMode::Focus && !fits {
+        band.clear();
+    }
     let banded = !band.is_empty();
     out.extend(band);
     out.push(String::new()); // spacer
-    // Only a drawn band pins the header: runs without one (or with it
-    // hidden) scroll their title away as before.
-    let header_end = if banded { out.len() } else { 0 };
+    let mut hits: Vec<Hit> = Vec::new();
+    // focus mode shows no phases to open and has no rows to spare
+    let toolbar = (inspector != InspectorMode::Focus).then(|| {
+        let at = out.len();
+        let phases = !input.doc.projects.is_empty();
+        let (line, buttons) = toolbar_line(w, phases, scene.detail);
+        hits.extend(buttons.into_iter().map(|(x0, x1, target)| Hit { line: at, x0, x1, target }));
+        out.push(line);
+        at
+    });
+    // Only a band within its budget pins the header: a taller one, like a
+    // run without a band, scrolls with the graph.
+    let header_end = if banded && fits { out.len() } else { 0 };
 
     let sel = input.selected;
-    let mut hits: Vec<Hit> = Vec::new();
+    let mut animated: Vec<usize> = Vec::new();
+    let mut column_end = 0;
     if inspector == InspectorMode::Focus {
         let base = out.len();
         let (lens, selected) = focus_lens(input.doc, scene, sel.unwrap_or(""), w);
@@ -3018,24 +2130,34 @@ pub fn compose_with_inspector(input: &FrameInput, w: usize, inspector: Inspector
         // docked across the full frame after the graph in both layouts.
         let right_w = sidecar_width(scene, w);
         let left_w = w - right_w - 2;
-        let (mut right, queue_owner) = queue_panel_lines(scene, right_w);
         // The team panel stacks under the queue and scrolls with it.
-        if let Some(team) = &scene.team {
-            let lines = team_section(team, right_w, scene.team_rows.unwrap_or(usize::MAX));
-            if !lines.is_empty() {
-                right.push(String::new());
-                right.extend(lines);
+        let column = |capped: bool| {
+            let (mut right, owners) = queue_panel_lines(scene, right_w, capped);
+            if let Some(team) = &scene.team {
+                let rows = scene.team_rows.unwrap_or(usize::MAX);
+                let lines = team_section(team, right_w, rows, scene.detail == Detail::Less);
+                if !lines.is_empty() {
+                    right.push(String::new());
+                    right.extend(lines);
+                }
             }
-        }
+            (right, owners)
+        };
         let base = out.len();
+        let (mut right, mut queue_owner) = column(false);
+        if scene.column_rows.is_some_and(|rows| base + right.len() > rows) {
+            (right, queue_owner) = column(true);
+        }
+        column_end = base + right.len();
         let mut left: Vec<String> = Vec::new();
+        let cols = trace_columns(&scene.rows, left_w);
         for (i, r) in scene.rows.iter().enumerate() {
-            let (lines, fold_span) = if left_w >= 96 {
-                full_row(r, left_w, sel == Some(r.key.as_str()))
-            } else {
-                compact_row(r, left_w, sel == Some(r.key.as_str()))
-            };
+            let moving = scene.anim.filter(|_| r.animates()).map(|step| r.at_step(step));
+            let (lines, fold_span) = trace_row(moving.as_ref().unwrap_or(r), left_w, sel == Some(r.key.as_str()), cols);
             let start = base + left.len();
+            if moving.is_some() {
+                animated.push(start);
+            }
             row_starts.push(start);
             row_end = start + lines.len();
             if sel_row == Some(i) {
@@ -3077,15 +2199,15 @@ pub fn compose_with_inspector(input: &FrameInput, w: usize, inspector: Inspector
             out.push(format!("{l}  {r}"));
         }
     } else {
-        // cockpit: full-width trace; below ~96 cols the full column layout
-        // self-destructs, so rows go compact (and stack when they must)
+        // cockpit: full-width trace
+        let cols = trace_columns(&scene.rows, w);
         for (i, r) in scene.rows.iter().enumerate() {
-            let (lines, fold_span) = if w >= 96 {
-                full_row(r, w, sel == Some(r.key.as_str()))
-            } else {
-                compact_row(r, w, sel == Some(r.key.as_str()))
-            };
+            let moving = scene.anim.filter(|_| r.animates()).map(|step| r.at_step(step));
+            let (lines, fold_span) = trace_row(moving.as_ref().unwrap_or(r), w, sel == Some(r.key.as_str()), cols);
             let start = out.len();
+            if moving.is_some() {
+                animated.push(start);
+            }
             row_starts.push(start);
             row_end = start + lines.len();
             if sel_row == Some(i) {
@@ -3115,19 +2237,18 @@ pub fn compose_with_inspector(input: &FrameInput, w: usize, inspector: Inspector
     // dock. Focus mode gives the screen to the selected item instead.
     if inspector != InspectorMode::Focus && w < FOLD_WIDTH {
         if let Some(team) = &scene.team {
-            out.extend(team_section(team, w, scene.team_rows.unwrap_or(usize::MAX)));
+            let lines = team_section(team, w, scene.team_rows.unwrap_or(usize::MAX), scene.detail == Detail::Less);
+            if !lines.is_empty() {
+                out.push(String::new());
+                out.extend(lines);
+            }
         }
     }
     let team_end = out.len();
     let card_w = w.saturating_sub(1);
     if inspector == InspectorMode::Compact {
         let detail_start = out.len();
-        out.extend(compact_inspector_lines(
-            input.doc,
-            sel,
-            card_w,
-            inspector_field_lines(w),
-        ));
+        out.extend(compact_inspector_lines(input.doc, Some(scene), sel, card_w));
         for line in detail_start..out.len() {
             hits.push(Hit { line, x0: 0, x1: card_w, target: HitTarget::Details });
         }
@@ -3138,7 +2259,7 @@ pub fn compose_with_inspector(input: &FrameInput, w: usize, inspector: Inspector
         // Never write the card into the terminal's final auto-wrap cell.
         // Ghostty and Herdr both correctly treat that cell as a wrap trigger,
         // which made the right border disappear at otherwise valid widths.
-        let card = focus_card(input.doc, k, card_w, input.herdr, input.messages);
+        let card = focus_card(input.doc, k, card_w, input.herdr, input.messages, scene.team.as_ref());
         let card_start = out.len();
         if let Some(i) = card.iter().position(|line| line.contains("[m] message")) {
             hits.push(Hit {
@@ -3155,10 +2276,11 @@ pub fn compose_with_inspector(input: &FrameInput, w: usize, inspector: Inspector
     }
     let detail_end = out.len();
 
-    // The compact inspector's metadata row is already a bottom border. Do
-    // not stack a second horizontal rule directly beneath it; full/focus
-    // cards retain the traditional footer separator.
-    if inspector != InspectorMode::Compact {
+    // The footer is its own section: a blank line in browse mode, the
+    // traditional rule under the full and focus cards.
+    if inspector == InspectorMode::Compact {
+        out.push(String::new());
+    } else {
         out.push(paint(&format!(" {}", "─".repeat(w.saturating_sub(2))), Style::dim(style::RULE)));
     }
     if let Some(p) = &input.prompt {
@@ -3199,7 +2321,7 @@ pub fn compose_with_inspector(input: &FrameInput, w: usize, inspector: Inspector
         },
         w,
     ));
-    Frame { lines: out, sel_line, sel_end, row_starts, row_end, header_end, graph_end, team_end, detail_end, hits }
+    Frame { lines: out, sel_line, sel_end, row_starts, row_end, header_end, toolbar, graph_end, team_end, detail_end, column_end, animated, hits }
 }
 
 /// What the key footer shows besides the key legend.
@@ -3214,8 +2336,8 @@ pub(crate) struct Footer<'a> {
 
 /// The key footer: one line while the legend, `⟳ watching`, the flash
 /// and the Herdr indicator fit on it (the full legend, else the shorter
-/// one), otherwise the shorter legend wrapped onto more lines. Nothing in
-/// it is cut. The view budgets its rows from this same function.
+/// one), otherwise a legend sized to the pane wrapped onto more lines.
+/// Nothing in it is cut. The view budgets its rows from this same function.
 pub(crate) fn footer_lines(f: &Footer<'_>, w: usize) -> Vec<String> {
     let herdr = f.herdr.map(|on| {
         if on {
@@ -3224,24 +2346,32 @@ pub(crate) fn footer_lines(f: &Footer<'_>, w: usize) -> Vec<String> {
             ("⟂ herdr off", Style::dim(style::MUTED))
         }
     });
-    // curated, not complete — `?` holds the full list
-    let (full, mid) = if f.focus {
-        (
+    // curated, not complete — `?` holds the full list. Every key has a label;
+    // a narrower pane gets fewer keys, never bare ones.
+    let [full, short, least] = if f.focus {
+        [
             "j/k scroll · ctrl-u/d page · d/esc close · enter focus · m message · ? help · q quit",
-            "j/k scroll · d/esc close · enter · m message · ? · q",
-        )
+            "j/k scroll · d/esc close · enter focus · m message · ? help · q quit",
+            "j/k scroll · d/esc close · ? help · q quit",
+        ]
     } else {
-        (
-            "j/k move · ←/→ fold/zoom · d details · tab queue · enter focus · m message · f open · ? help · q quit",
-            "j/k · ←/→ · d details · tab · enter · m message · f · ? · q",
-        )
+        [
+            "j/k move · ←/→ fold/open · e/c open/close all · -/+ detail · enter focus · d details · m message · ? help · q quit",
+            "j/k move · ←/→ fold · e/c open/close · -/+ detail · enter focus · d details · ? help · q quit",
+            "j/k move · d details · ? help · q quit",
+        ]
     };
-    for keys in [full, mid] {
+    for keys in [full, short] {
         if let Some(line) = footer_one_line(f, keys, herdr, w) {
             return vec![line];
         }
     }
-    footer_wrapped(f, mid, herdr, w)
+    let wrapped = match w {
+        80.. => full,
+        40.. => short,
+        _ => least,
+    };
+    footer_wrapped(f, wrapped, herdr, w)
 }
 
 /// The footer on one line, or `None` when something on it would be cut.
@@ -3368,12 +2498,14 @@ fn footer_wrapped(f: &Footer<'_>, keys: &str, herdr: Option<(&str, Style)>, w: u
     out.iter().map(|l| l.render(None, false)).collect()
 }
 
-pub fn help_lines() -> Vec<String> {
+pub fn help_lines(w: usize) -> Vec<String> {
     let rows = [
         ("j / k", "move the cursor through the trace"),
         ("→ / l", "zoom the trace to the selected branch (a folded row opens first)"),
         ("← / h", "fold the branch · on a folded or leaf row, jump to its parent"),
         ("z", "fold every settled branch — the trace shows what still needs you · again unfolds"),
+        ("e / c", "open every phase · close every phase (▾▾ and ▸▸ above the first phase)"),
+        ("- / +", "less or more detail: less, normal, more (= too · [−] [+] on that row)"),
         ("g / G", "top · bottom of the trace"),
         ("ctrl-d / ctrl-u", "half a screen down · up"),
         ("d", "open selection details with a causal neighborhood lens · d/esc closes"),
@@ -3385,26 +2517,46 @@ pub fn help_lines() -> Vec<String> {
         ("/", "find a row by id, title, or agent · n/N cycle the matches"),
         ("y", "copy the selected row id to the clipboard"),
         ("r", "reload the run file now"),
-        ("p", "hide or show the run purpose and phase band under the title (also in details)"),
-        ("t", "hide or show the team (role, agent, live state, work, goal, branch)"),
-        ("mouse", "click selects · click inspector opens details · wheel moves/scrolls detail"),
+        ("p", "hide or show the run purpose and the phase notes (also in details)"),
+        ("t", "hide or show the team (who works on what, who is idle)"),
+        (
+            "mouse",
+            "click selects · double-click opens or closes: a phase its tasks, a task its details \
+             · one click on an arrow, ▾▾, ▸▸, [−] or [+] · wheel moves or scrolls details",
+        ),
         ("drag", "select text · copied to the clipboard when you let go"),
         ("?", "toggle this help"),
         ("q / esc", "quit (esc backs out of help, details, and zoom first)"),
     ];
+    // the descriptions stand beside their keys; a narrow pane puts them under
+    let at = if w >= 48 { 22 } else { 5 };
+    let limit = w.saturating_sub(1);
+    let width = limit.saturating_sub(at).max(1);
+    let muted = Style::dim(style::MUTED);
     let mut out = vec![paint(" keys", Style::bold(style::ACCENT))];
     for (k, v) in rows {
-        out.push(format!("   {}  {}", paint(&format!("{k:15}"), Style::fg(style::TEXT)), paint(v, Style::dim(style::MUTED))));
+        let mut text = wrap_segs(&[Seg(v.to_string(), muted)], width, width).into_iter();
+        let mut head = Line::new(w);
+        seg_put(&mut head, 3, &[Seg(k.to_string(), Style::fg(style::TEXT))], limit);
+        if at > 5 {
+            if let Some(first) = text.next() {
+                seg_put(&mut head, at, &first, limit);
+            }
+        }
+        out.push(head.render(None, false));
+        for segs in text {
+            let mut l = Line::new(w);
+            seg_put(&mut l, at, &segs, limit);
+            out.push(l.render(None, false));
+        }
     }
     out.push(String::new());
-    out.push(paint(
-        " grammar: ● done ◎ working/join ◈ review/question ■ blocked ○ queued ✗ failed × canceled ↩ re-entry ⟲ loop-stub » forward-ref",
-        Style::dim(style::MUTED),
-    ));
-    out.push(paint(
-        " evidence: ◆ verified ◇ reported ≈ heuristic ! asserted — dotted rows are futures, not facts",
-        Style::dim(style::MUTED),
-    ));
+    for legend in [
+        "marks: ● finished ✻ working ○ not finished ■ blocked ✗ failed × canceled ↩ re-entry ⟲ loop-stub",
+        "evidence (in details): ◆ verified ◇ reported ≈ heuristic ! asserted · dotted rows are futures",
+    ] {
+        out.extend(text_block(&[Seg(legend.to_string(), muted)], 1, 1, w, 0));
+    }
     out
 }
 
@@ -3445,7 +2597,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn project_state_nodes_connect_to_all_content_rails() {
+    fn a_nested_group_branches_off_its_parent_and_feeds_its_own_rail() {
         let doc: Doc = serde_json::from_value(serde_json::json!({
             "dagr": 2,
             "run": {"id": "project-rails"},
@@ -3469,7 +2621,7 @@ pub(crate) mod tests {
         let scene = model::build(&doc, None, None, None, &model::ViewOpts::default());
         let plain = |key: &str, width: usize| {
             let row = scene.rows.iter().find(|row| row.key == key).unwrap();
-            crate::select::plain(&compact_row(row, width, false).0[0])
+            crate::select::plain(&drawn(&scene, &row.key, width, false)[0])
         };
 
         for width in [20, 78] {
@@ -3478,34 +2630,34 @@ pub(crate) mod tests {
             let child = plain("project:CHILD", width);
             let child_task = plain("CHILD-TASK", width);
             let gate = plain("ROOT-GATE", width);
-            assert!(root.contains("▾ ○ ROOT"), "width={width}: {root:?}");
-            assert!(child.contains("▾ ○ CHILD"), "width={width}: {child:?}");
+            assert!(root.starts_with(" ▾ Root"), "width={width}: {root:?}");
+            assert!(child.starts_with(" ├ ▾ Child"), "width={width}: {child:?}");
 
             let column = |line: &str, mark: char| {
                 line.chars().position(|c| c == mark).unwrap()
             };
             assert_eq!(
-                column(&root, '○'),
+                column(&root, '▾'),
                 column(&root_task, '├'),
                 "width={width}: a later milestone must keep the root rail open"
             );
             assert_eq!(
-                column(&root, '○'),
-                column(&child, '▾'),
-                "width={width}: a child project's fold control stays on the parent rail"
+                column(&root, '▾'),
+                column(&child, '├'),
+                "width={width}: a child group branches off the parent rail"
             );
             assert_eq!(
-                column(&root, '○'),
+                column(&root, '▾'),
                 column(&child_task, '│'),
                 "width={width}: the parent continuation survives the nested project"
             );
             assert_eq!(
-                column(&child, '○'),
+                column(&child, '▾'),
                 column(&child_task, '╰'),
-                "width={width}: nested scope node must feed its task rail"
+                "width={width}: the nested arrow feeds its task rail"
             );
             assert_eq!(
-                column(&root, '○'),
+                column(&root, '▾'),
                 column(&gate, '╰'),
                 "width={width}: the final milestone closes the root rail"
             );
@@ -3563,9 +2715,9 @@ pub(crate) mod tests {
         }))
         .unwrap();
         let scene = model::build(&doc, None, None, None, &model::ViewOpts::default());
-        for (key, signal) in [("U", "unassigned"), ("Q", "needs answer")] {
+        for (key, signal) in [("U", "unclaimed"), ("Q", "waits you")] {
             let row = scene.rows.iter().find(|row| row.key == key).unwrap();
-            let rendered = full_row(row, 99, false).0.join("
+            let rendered = drawn(&scene, &row.key, 99, false).join("
 ");
             assert!(rendered.contains(signal), "{signal:?} was truncated: {rendered:?}");
         }
@@ -3584,9 +2736,9 @@ pub(crate) mod tests {
             }]
         }))
         .unwrap();
-        let card = focus_card(&doc, "R", 48, None, &[]).join("\n");
-        assert!(card.contains("R · READY"), "{card}");
-        assert!(!card.contains("attempt 1 · FAILED"), "{card}");
+        let card = focus_card(&doc, "R", 48, None, &[], None).join("\n");
+        assert!(card.contains("R · unclaimed"), "{card}");
+        assert!(!card.contains("attempt 1 · failed"), "{card}");
     }
 
     #[test]
@@ -3608,11 +2760,11 @@ pub(crate) mod tests {
         }))
         .unwrap();
 
-        for (key, signal) in [("R", "READY"), ("W", "WAITING"), ("Q", "NEEDS_ANSWER")] {
-            let card = focus_card(&doc, key, 48, None, &[]).join("\n");
+        for (key, signal) in [("R", "unclaimed"), ("W", "waiting"), ("Q", "waits you")] {
+            let card = focus_card(&doc, key, 48, None, &[], None).join("\n");
             assert!(card.contains(signal), "{key}: {card}");
         }
-        let project = focus_card(&doc, "project:P", 48, None, &[]).join("\n");
+        let project = focus_card(&doc, "project:P", 48, None, &[], None).join("\n");
         assert!(project.contains("project P") && project.contains("Core"), "{project}");
         assert!(!project.contains("[m] message"), "projects are not task action targets: {project}");
     }
@@ -3774,7 +2926,7 @@ pub(crate) mod tests {
             assert_eq!((message_hit.x0, message_hit.x1), (0, w - 1));
         }
 
-        let project = focus_card(&doc, "project:P", 19, None, &[])
+        let project = focus_card(&doc, "project:P", 19, None, &[], None)
             .iter()
             .map(|line| crate::select::plain(line))
             .collect::<Vec<_>>()
@@ -3815,81 +2967,110 @@ pub(crate) mod tests {
         .unwrap()
     }
 
-    #[test]
-    fn compact_inspector_is_a_fixed_panel_and_reserves_model_effort_without_collision() {
-        let doc = inspector_doc();
-        let escaped = compact_model_chip("sol\x1b·max", 11);
-        assert!(escaped.width() <= 11);
-        assert!(escaped.ends_with("·max"));
-        for width in [72usize, 20] {
-            let rendered = compact_inspector(&doc, Some("BUILD·a1"), width, None, &[]);
-            let lines = rendered
-                .iter()
-                .map(|line| crate::select::plain(line))
-                .collect::<Vec<_>>();
-            assert_eq!(lines.len(), 4);
-            assert!(lines[0].starts_with('╭') && lines[0].ends_with('╮'));
-            assert!(lines[1].starts_with('│') && lines[1].ends_with('│'));
-            assert!(lines[2].starts_with('│') && lines[2].ends_with('│'));
-            assert!(lines[3].starts_with('╰') && lines[3].ends_with('╯'));
-            let working_color = format!("\x1b[38;5;{}m", style::WORKING);
-            assert!(rendered[0].contains(&format!("{working_color}╭")));
-            assert!(rendered[0].contains(&format!("{working_color}─╮")));
-            assert!(rendered[3].contains(&format!("{working_color}╰")));
-            let final_border = &rendered[3]
-                [rendered[3].rfind(&working_color).expect("final border color")
-                    + working_color.len()..];
-            assert!(
-                final_border.starts_with('─') && final_border.contains("╯\x1b[0m"),
-                "width={width}: {final_border:?}"
-            );
-            assert!(
-                lines[0].contains(if width >= 32 { "BUILD" } else { "BU" }),
-                "identity belongs in the top rail: {:?}",
-                lines[0]
-            );
-            assert!(!lines[0].contains("build the API"), "task content stays below the rail");
-            assert!(lines[1].contains("build the API"));
-            if width >= 32 {
-                assert!(lines[0].contains("WORKING"));
-            } else {
-                assert!(
-                    lines[0].contains('◎'),
-                    "the state glyph survives narrow mode"
-                );
-            }
-            assert!(lines[2].contains("progress 3/7"));
-            if width >= 32 {
-                assert!(lines[2].contains("handlers"));
-            }
-            assert!(
-                lines[3].contains(if width >= 32 { "api-dev" } else { "api-" }),
-                "width={width}: actor identity missing: {:?}",
-                lines[3]
-            );
-            assert!(
-                lines[3].contains("sol5.6·max"),
-                "width={width}: model+effort must survive intact: {:?}",
-                lines[3]
-            );
-            if width >= 32 {
-                assert!(lines[3].contains("[sol5.6·max]"));
-            }
-            assert!(
-                lines[3].find("api-").unwrap() < lines[3].find("sol5.6·max").unwrap(),
-                "width={width}: independently anchored fields collided: {:?}",
-                lines[3]
-            );
-            assert!(lines.iter().all(|line| line.width() == width));
-        }
+    /// The dock of `key` as the browse view draws it: head and facts.
+    fn dock_of(doc: &Doc, key: &str, w: usize) -> (String, Vec<String>) {
+        let opened = std::collections::HashSet::new();
+        let opts = model::ViewOpts { opened: Some(&opened), ..Default::default() };
+        let mut scene = model::build(doc, Some(key), None, None, &opts);
+        scene.team = team::view(doc, &Live::default());
+        let mut lines = plain_lines(&compact_inspector_lines(doc, Some(&scene), Some(key), w - 1));
+        let head = lines.remove(0);
+        assert!(head.ends_with('─') && head.width() == w - 1, "w={w}: {head:?}");
+        let head = head.trim_start_matches(['─', ' ']).trim_end_matches(['─', ' ']).to_string();
+        (head, lines.iter().map(|l| l.trim().to_string()).collect())
+    }
 
-        let scene = model::build(
-            &doc,
-            Some("BUILD·a1"),
-            None,
-            None,
-            &model::ViewOpts::default(),
-        );
+    #[test]
+    fn the_browse_dock_shows_what_the_row_lacks() {
+        let doc: Doc = serde_json::from_value(run_like_doc()).unwrap();
+        // a folded phase has its explanation here, an open one under its title
+        let (head, facts) = dock_of(&doc, "project:survey", 87);
+        assert_eq!(head, "1 Survey");
+        assert!(facts.join(" ").starts_with("Cooks tell us which dishes"), "{facts:?}");
+        let (_, facts) = dock_of(&doc, "project:beta", 87);
+        assert!(!facts.join(" ").contains("A few home cooks search"), "{facts:?}");
+
+        let (head, facts) = dock_of(&doc, "P1·a1", 87);
+        assert_eq!(head, "P1·a1 · demo-lead · 14:00–14:30 · 30m");
+        assert_eq!(facts, ["◆ verified"], "no state, title or model the row already has");
+        assert_eq!(dock_of(&doc, "P1·a1", 68).1, ["model opus5.5", "◆ verified"], "too narrow for the column");
+
+        let (_, facts) = dock_of(&doc, "P3·a1", 87);
+        assert_eq!(facts, ["R1 review notes applied (abc1234)", "◆ verified", "after P2", "unlocks P4, R1, P5"]);
+
+        let (_, facts) = dock_of(&doc, "W1·a1", 87);
+        let text = facts.join("\n");
+        for want in [
+            "Writer B: Scaling the original recipe into cups",
+            "goal Cups for every recipe",
+            "F:/work/demo/recipes-beta · claude/demo-beta",
+            "unlocks Q1",
+        ] {
+            assert!(text.contains(want), "{want:?}: {text}");
+        }
+        assert_eq!(dock_of(&doc, "B1", 87).1[0], "needs owner decides whether guests may search too");
+        let (_, facts) = dock_of(&doc, "project:sync", 87);
+        assert!(facts.iter().any(|f| f == "canceled: Superseded by the smaller beta plan"), "{facts:?}");
+    }
+
+    #[test]
+    fn the_details_keep_the_proof_and_every_link_in_every_state() {
+        let doc = model::tests::words_doc();
+        for (key, wants) in [
+            ("MERGED·a1", &["◆ verified", "merged PR #1"][..]),
+            ("LIVE·a1", &["◆ verified", "merged PR #1 · installed 0.4.4"][..]),
+            ("APPROVE·a1", &["◆ verified", "merged PR #1 · needs approval"][..]),
+            ("WAITS", &["after OPEN, PLAIN, K"][..]),
+            ("PLAIN·a1", &["unlocks WAITS"][..]),
+        ] {
+            let (_, facts) = dock_of(&doc, key, 99);
+            for want in wants {
+                assert!(facts.iter().any(|f| f == want), "{key}: {want:?} not in {facts:?}");
+            }
+            let card = focus_card(&doc, key, 90, None, &[], None).iter().map(|l| crate::select::plain(l)).collect::<Vec<_>>().join("\n");
+            for want in wants {
+                assert!(card.contains(want), "{key}: {want:?} not in the card:\n{card}");
+            }
+            assert!(card.contains("run words"), "the run id is a detail:\n{card}");
+        }
+    }
+
+    #[test]
+    fn the_lens_names_every_neighbour_however_narrow() {
+        let doc = model::tests::words_doc();
+        let scene = model::build(&doc, Some("WAITS"), None, None, &model::ViewOpts::default());
+        for w in [24usize, 40, 90] {
+            let (lens, selected) = focus_lens(&doc, &scene, "WAITS", w);
+            let lines = plain_lines(&lens);
+            let text = lines.join("\n");
+            for id in ["OPEN", "PLAIN", "K"] {
+                assert!(lines[..selected].iter().any(|l| l.split_whitespace().any(|word| word == id)), "w={w} {id}:\n{text}");
+            }
+            assert!(!text.contains('+') && lines[selected].contains("WAITS"), "w={w}:\n{text}");
+        }
+    }
+
+    #[test]
+    fn the_browse_dock_wraps_and_never_cuts() {
+        let doc = inspector_doc();
+        for width in 0usize..=100 {
+            let rendered = compact_inspector_lines(&doc, None, Some("BUILD·a1"), width);
+            let lines = rendered.iter().map(|l| crate::select::plain(l)).collect::<Vec<_>>();
+            assert!(lines.len() >= INSPECTOR_ROWS, "width={width}");
+            assert!(lines.iter().all(|l| l.width() == width && !l.contains('\x1b')), "width={width}: {lines:?}");
+            assert!(!lines.iter().any(|l| l.contains('…')), "width={width}: {lines:?}");
+            if width >= 12 {
+                let dense: String = lines.join("").chars().filter(|c| !c.is_whitespace() && *c != '─').collect();
+                for want in ["BUILD", "api-dev", "since10:00·30m", "progress3/7", "handlers", "afterPLAN", "unlocksTEST,SHIP"] {
+                    assert!(dense.contains(want), "width={width}: {want:?} missing: {lines:#?}");
+                }
+            }
+        }
+        // the rule carries the state's colour
+        let first = &compact_inspector_lines(&doc, None, Some("BUILD·a1"), 72)[0];
+        assert!(first.contains(&format!("\x1b[38;5;{}m──", style::WORKING)), "{first:?}");
+        // the whole dock is a drill-down target
+        let scene = model::build(&doc, Some("BUILD·a1"), None, None, &model::ViewOpts::default());
         let frame = compose_with_inspector(
             &FrameInput {
                 doc: &doc,
@@ -3907,112 +3088,20 @@ pub(crate) mod tests {
             72,
             InspectorMode::Compact,
         );
-        assert_eq!(frame.detail_end - frame.graph_end, 4);
-        assert_eq!(
-            frame
-                .hits
-                .iter()
-                .filter(|hit| matches!(hit.target, HitTarget::Details))
-                .count(),
-            4,
-            "the whole compact inspector is a drill-down target"
-        );
+        let rows = frame.detail_end - frame.team_end;
+        assert_eq!(rows, inspector_rows(&doc, Some(&scene), Some("BUILD·a1"), 72));
+        assert_eq!(frame.hits.iter().filter(|h| matches!(h.target, HitTarget::Details)).count(), rows);
+    }
+
+    /// One row of `scene` as the trace draws it at `w`.
+    fn drawn(scene: &model::Scene, key: &str, w: usize, selected: bool) -> Vec<String> {
+        let row = scene.rows.iter().find(|r| r.key == key).unwrap_or_else(|| panic!("no row {key}"));
+        trace_row(row, w, selected, trace_columns(&scene.rows, w)).0
     }
 
     fn column_of(text: &str, needle: &str) -> usize {
         let byte = text.find(needle).unwrap_or_else(|| panic!("missing {needle:?} in {text:?}"));
         text[..byte].width()
-    }
-
-    #[test]
-    fn compact_footer_pins_time_unit_model_slot_and_right_corner() {
-        let width = 78;
-        let short = crate::select::plain(&compact_metadata_border(
-            "dev",
-            Some(CompactElapsed { minutes: 10, live: false }),
-            "o3·max",
-            style::WORKING,
-            width,
-        ));
-        let long = crate::select::plain(&compact_metadata_border(
-            "a-much-longer-actor-name",
-            Some(CompactElapsed { minutes: 1000, live: false }),
-            "claude-fable-5·xhigh",
-            style::WORKING,
-            width,
-        ));
-        let live = crate::select::plain(&compact_metadata_border(
-            "someone-else",
-            Some(CompactElapsed { minutes: 1000, live: true }),
-            "gpt-5.6-sol·max",
-            style::WORKING,
-            width,
-        ));
-        let layout = CompactFooterLayout::for_width(width);
-        assert_eq!(column_of(&short, "10m") + 2, layout.elapsed_unit_x.unwrap());
-        assert_eq!(column_of(&long, "1000m") + 4, layout.elapsed_unit_x.unwrap());
-        assert_eq!(column_of(&live, "1000m") + 4, layout.elapsed_unit_x.unwrap());
-        assert_eq!(column_of(&short, "10m"), column_of(&long, "1000m") + 2);
-
-        // The opening bracket is one cell into the fixed model lane because
-        // the chip carries a leading breathing space. Content length only
-        // consumes rail to the right; it cannot move the component itself.
-        let model_x = layout.model_start + 1;
-        assert_eq!(column_of(&short, "[o3·max]"), model_x);
-        assert_eq!(column_of(&long, "[claude-fable-5·xhigh]"), model_x);
-        assert_eq!(column_of(&live, "[gpt-5.6-sol·max]"), model_x);
-
-        for footer in [&short, &long, &live] {
-            assert_eq!(footer.width(), width);
-            assert!(footer.starts_with('╰'));
-            assert!(footer.ends_with("─╯"), "the corner must stay connected: {footer}");
-            assert_eq!(column_of(footer, "╯"), width - 1);
-        }
-    }
-
-    #[test]
-    fn compact_panel_geometry_survives_every_width_state_and_untrusted_label() {
-        for state in [
-            "done",
-            "working",
-            "waiting",
-            "blocked",
-            "review",
-            "failed",
-            "canceled",
-            "needs_answer",
-        ] {
-            for width in 0usize..=160 {
-                let lines = render_compact_panel(
-                    CompactPanel {
-                        display: "wide界-name\x1b[31m",
-                        title: "title with a wide 界 glyph and\nnewline",
-                        state,
-                        summary: "summary\twith terminal-active text",
-                        summary_style: Style::fg(style::TEXT),
-                        actor: "operator界",
-                        elapsed: Some(CompactElapsed { minutes: i64::MAX, live: true }),
-                        model: "claude-fable-5·xhigh",
-                    },
-                    width,
-                );
-                assert_eq!(lines.len(), 4);
-                let plain = lines.iter().map(|line| crate::select::plain(line)).collect::<Vec<_>>();
-                assert!(plain.iter().all(|line| line.width() == width), "state={state} width={width}: {plain:?}");
-                assert!(plain.iter().all(|line| !line.contains('\x1b')));
-                if width >= 2 {
-                    assert!(plain[0].starts_with('╭') && plain[0].ends_with('╮'));
-                    assert!(plain[1].starts_with('│') && plain[1].ends_with('│'));
-                    assert!(plain[2].starts_with('│') && plain[2].ends_with('│'));
-                    assert!(plain[3].starts_with('╰') && plain[3].ends_with('╯'));
-                }
-                if width >= 60 {
-                    assert_eq!(column_of(&plain[3], "m"), width / 2);
-                    assert_eq!(column_of(&plain[3], "[claude-fable-5·xhigh]"), width - 25);
-                    assert!(plain[3].ends_with("─╯"));
-                }
-            }
-        }
     }
 
     #[test]
@@ -4081,7 +3170,7 @@ pub(crate) mod tests {
         folded.insert(target.clone());
         for w in [150usize, 72] {
             let scene =
-                model::build(&doc, None, None, None, &model::ViewOpts { zoom: None, folded: Some(&folded) });
+                model::build(&doc, None, None, None, &model::ViewOpts { zoom: None, folded: Some(&folded), ..Default::default() });
             let f = compose(
                 &FrameInput {
                     doc: &doc,
@@ -4166,104 +3255,46 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn band_draws_purpose_lines_and_one_line_per_phase_under_the_title() {
+    fn the_purpose_follows_the_figures_as_one_reflowed_paragraph() {
         let one = plain_lines(&band_lines(&band_doc(Some("Ship saved searches.")), 120, None));
-        assert!(one[0].contains("Band run"));
-        assert_eq!(one[1], " Ship saved searches.");
-        assert_eq!(
-            one[2],
-            " 1. CURRENT   Phase 1: API — We store saved searches and serve them to the app."
-        );
-        assert_eq!(
-            one[3],
-            " 2. WAITING   Phase 2: UI · after 1 — We show saved searches in the sidebar."
-        );
-        assert_eq!(one[4], " 3. RETIRED   Phase 3: old plan");
-        assert_eq!(one[5], "", "the spacer still separates the band from the graph");
-
+        assert_eq!(one[..4], [" Band run", " 1 working", " Ship saved searches.", ""]);
         let two = plain_lines(&band_lines(
             &band_doc(Some("Ship saved searches.\r\nAPI first, then the UI.")),
             120,
             None,
         ));
-        assert_eq!(two[1], " Ship saved searches.");
-        assert_eq!(two[2], " API first, then the UI.", "CRLF splits without a stray \\r");
-        assert!(two[3].starts_with(" 1. CURRENT"));
-        assert!(two.iter().all(|l| !l.contains("\\r")));
-
+        assert_eq!(two[2], " Ship saved searches. API first, then the UI.", "CRLF joins without a stray \\r");
         let hostile = plain_lines(&band_lines(&band_doc(Some("a\u{1b}[31mb")), 120, None));
-        assert_eq!(hostile[1], " a\\x1b[31mb", "purpose is escaped like titles");
+        assert_eq!(hostile[2], " a\\x1b[31mb", "purpose is escaped like titles");
     }
 
     #[test]
-    fn band_wraps_to_width_and_never_writes_the_last_cell() {
+    fn the_purpose_wraps_to_width_and_is_never_cut() {
         let doc = band_doc(Some(&"long purpose words ".repeat(20)));
         for w in [20usize, 28, 40, 72, 96] {
             let lines = plain_lines(&band_lines(&doc, w, None));
-            let spacer = lines.iter().position(|l| l.is_empty()).expect("spacer");
-            for (i, line) in lines[1..spacer].iter().enumerate() {
-                assert!(
-                    line.width() <= w - 1,
-                    "w={w} band line {i} overruns: {line:?} ({} cells)",
-                    line.width()
-                );
+            let end = lines.iter().position(String::is_empty).expect("spacer");
+            let purpose = &lines[2..end];
+            assert!(purpose.len() > 1, "w={w}: {purpose:#?}");
+            for line in purpose {
+                assert!(line.width() <= w - 1 && !line.contains('…'), "w={w}: {line:?}");
+                assert!([" long", " purpose", " words"].iter().any(|s| line.starts_with(s)), "w={w}: {line:?}");
             }
-            let phase = lines.iter().position(|l| l.starts_with(" 1. CURRENT")).expect("phase 1");
-            let purpose = &lines[1..phase];
-            // the purpose wraps; only a purpose longer than its six lines
-            // ends with …
-            assert!(purpose.len() > 1 && purpose.len() <= BAND_ITEM_LINES, "w={w}: {purpose:#?}");
-            let cut = purpose.last().unwrap().ends_with('…');
-            assert_eq!(cut, w < 72, "w={w}: {purpose:#?}");
-            assert!(purpose.iter().all(|l| l.starts_with(" long") || l.starts_with(" purpose") || l.starts_with(" words")));
         }
-        // the description wraps under the phase title instead of going
-        let narrow = plain_lines(&band_lines(&doc, 28, None));
-        let at = narrow.iter().position(|l| l.starts_with(" 1. CURRENT   Phase 1")).unwrap();
-        assert!(narrow[at + 1].starts_with(&format!("{}— We", " ".repeat(14))) || narrow[at].contains('—'), "{narrow:#?}");
-        assert!(narrow[at..].iter().any(|l| l.contains("the app.")), "{narrow:#?}");
     }
 
     #[test]
-    fn band_height_ladder_drops_descriptive_text_then_the_band() {
-        use PhaseRows::*;
-        assert_eq!(band_plan(2, 3, usize::MAX), (2, Lines));
-        assert_eq!(band_plan(2, 3, 5), (2, Lines));
-        assert_eq!(band_plan(2, 3, 4), (1, Lines));
-        assert_eq!(band_plan(2, 3, 3), (0, Lines));
-        assert_eq!(band_plan(2, 3, 2), (1, Compact));
-        assert_eq!(band_plan(2, 3, 1), (0, Compact));
-        assert_eq!(band_plan(2, 3, 0), (0, Hidden));
-        assert_eq!(band_plan(2, 0, 1), (1, Hidden), "purpose alone, no phases");
-        assert_eq!(band_plan(0, 0, 9), (0, Hidden));
-
+    fn a_row_budget_never_shortens_the_purpose_and_zero_hides_it() {
         let doc = band_doc(Some("Why.\nHow."));
-        let compact = plain_lines(&band_lines(&doc, 120, Some(2)));
-        assert_eq!(compact[1], " Why.");
-        assert_eq!(compact[2], " phases 1 CURRENT · 2 WAITING · 3 RETIRED");
-        assert_eq!(compact[3], "");
+        let full = plain_lines(&band_lines(&doc, 120, None));
+        for budget in [1, 2, 4, 40] {
+            assert_eq!(plain_lines(&band_lines(&doc, 120, Some(budget))), full, "budget={budget}");
+        }
         let none = plain_lines(&band_lines(&doc, 120, Some(0)));
-        assert_eq!(none[1], "", "a zero budget draws no band at all");
-    }
-
-    #[test]
-    fn records_without_purpose_or_descriptions_render_exactly_as_before() {
-        // projects but no descriptive fields: the band must not appear
-        let mut doc = band_doc(None);
-        for p in &mut doc.projects {
-            p.description = None;
-        }
-        for w in [40usize, 72, 120, 160] {
-            let unbounded = band_lines(&doc, w, None);
-            let no_band = band_lines(&doc, w, Some(0));
-            assert_eq!(unbounded, no_band, "w={w}");
-            assert_eq!(crate::select::plain(&unbounded[1]).trim_end(), "", "w={w}: spacer follows the title");
-        }
-        let sample = sample();
-        assert_eq!(band_lines(&sample, 120, None), band_lines(&sample, 120, Some(0)));
-        // positive control: one description opts the same record in
-        doc.projects[0].description = Some(serde_json::json!("Now described."));
-        assert_ne!(band_lines(&doc, 120, None), band_lines(&doc, 120, Some(0)));
+        assert_eq!(none[2], "", "a zero budget draws no purpose");
+        // without a purpose there is nothing to budget
+        let plain = band_doc(None);
+        assert_eq!(band_lines(&plain, 120, None), band_lines(&plain, 120, Some(0)));
     }
 
     // ── team section ────────────────────────────────────────────────
@@ -4307,83 +3338,51 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn team_shows_full_blocks_for_active_members_and_one_line_for_idle() {
+    fn the_team_is_who_works_on_what_then_who_is_idle() {
         let doc = team_doc();
-        let mut live = team_live(&[("w1:p1", "working"), ("w1:p2", "working")]);
-        live.branches.insert("F:/cwd/w1:p1".into(), Some("main".into()));
+        let live = team_live(&[("w1:p1", "working"), ("w1:p2", "working")]);
         let f = team_frame(&doc, &live, 81, InspectorMode::Compact, None);
         assert_eq!(
             team_plain(&f),
-            vec![
-                " team  3 sessions · 2 active",
-                " Lead  pl-lead  WORKING  Coordinating",
-                "     Goal: Ship the change.",
-                "     F:/cwd/w1:p1 · main",
-                " Writer  pl-writer  WORKING  Implementing the change",
-                "     Goal: Build the change.",
-                "     F:/work/writer · claude/writer",
-                " Verifier  IDLE  Check the change end to end.",
-            ]
+            vec!["", " team  ✻ Lead: Coordinating", "       ✻ Writer on build", "       idle: Verifier"]
         );
-        let writer = &f.lines[f.graph_end + 4];
-        assert!(writer.contains("\x1b[1m\x1b[38;5;81mWORKING"), "WORKING in the working hue: {writer:?}");
-        let verifier = &f.lines[f.graph_end + 7];
-        assert!(verifier.contains("\x1b[2m\x1b[38;5;245mIDLE"), "IDLE muted: {verifier:?}");
+        // goal, folder and branch are details, not the list
+        let text = team_plain(&f).join("\n");
+        assert!(!text.contains("Goal") && !text.contains("claude/writer"), "{text}");
 
         // Without Herdr the record alone decides: the writer's attempt is
         // working, the others are idle.
-        let f = team_frame(&doc, &Live::default(), 81, InspectorMode::Compact, None);
-        let plain = team_plain(&f);
-        assert_eq!(plain[0], " team  3 sessions · 1 active");
-        assert_eq!(plain[1], " Lead  pl-lead  IDLE  Coordinating");
-        assert_eq!(plain[2], " Writer  pl-writer  WORKING  Implementing the change");
-        assert_eq!(plain[3], "     Goal: Build the change.");
-        assert!(plain.iter().all(|l| !l.contains('⚠')));
+        let record = team_plain(&team_frame(&doc, &Live::default(), 81, InspectorMode::Compact, None));
+        assert_eq!(record, ["", " team  ✻ Writer on build", "       idle: Lead, Verifier"]);
 
         let blocked = team_frame(&doc, &team_live(&[("w1:p1", "blocked")]), 81, InspectorMode::Compact, None);
-        assert!(blocked.lines[blocked.graph_end + 1].contains("\x1b[1m\x1b[38;5;203mBLOCKED"));
+        assert_eq!(team_plain(&blocked)[1], " team  ■ Lead: Coordinating · blocked");
+        assert!(blocked.lines[blocked.graph_end + 1].contains("\x1b[1m\x1b[38;5;203m■"));
 
-        // Two failed reads: the heading says the team is from the record.
+        // Two failed reads: the first line says the team is from the record.
         let failed = Live { record_only: true, ..Live::default() };
         let f = team_frame(&doc, &failed, 81, InspectorMode::Compact, None);
-        assert_eq!(team_plain(&f)[0], " team  3 sessions · 1 active · team from record only");
+        assert_eq!(team_plain(&f)[1], " team  ✻ Writer on build · team from record only");
     }
 
     #[test]
-    fn team_heading_carries_the_alert_status_only_when_alerts_are_on() {
+    fn the_first_team_line_carries_the_alert_status_only_when_alerts_are_on() {
         let doc = team_doc();
-        let live = team_live(&[("w1:p1", "working"), ("w1:p2", "working")]);
-        let plain_of = |alerts: Option<&str>| {
-            let mut scene = model::build(&doc, None, None, None, &model::ViewOpts::default());
-            scene.team = team::view(&doc, &live);
-            scene.team.as_mut().unwrap().alerts = alerts.map(str::to_string);
-            let f = compose_with_inspector(
-                &FrameInput {
-                    doc: &doc,
-                    scene: &scene,
-                    selected: None,
-                    banner: None,
-                    flash: None,
-                    stale_min: None,
-                    watching: false,
-                    herdr: None,
-                    herdr_link: None,
-                    prompt: None,
-                    messages: &[],
-                },
-                120,
-                InspectorMode::Compact,
-            );
-            plain_lines(&f.lines)
-        };
-        // Off: the frame is exactly the Phase 3 frame.
-        let off = plain_of(None);
-        assert_eq!(off, plain_text(&team_frame(&doc, &live, 120, InspectorMode::Compact, None)));
-        let on = plain_of(Some("alerts on · 2 sent · last 22:10 stopped f7274e"));
-        let heading = on.iter().find(|l| l.contains("team  3 sessions")).unwrap();
-        assert!(heading.ends_with("2 active · alerts on · 2 sent · last 22:10 stopped f7274e"), "{heading:?}");
-        let note = plain_of(Some("alerts: no orchestrator"));
-        assert!(note.iter().any(|l| l.ends_with("· alerts: no orchestrator")));
+        let mut view = team::view(&doc, &team_live(&[("w1:p2", "working")])).unwrap();
+        let first = |view: &TeamView| plain_lines(&team_section(view, 120, 9, false))[0].clone();
+        assert_eq!(first(&view), " team  ✻ Writer on build");
+        view.alerts = Some("alerts on · 2 sent · last 22:10 stopped f7274e".into());
+        assert_eq!(first(&view), " team  ✻ Writer on build · alerts on, 2 sent · last 22:10 stopped f7274e");
+        view.alerts = Some("alerts: no orchestrator".into());
+        assert_eq!(first(&view), " team  ✻ Writer on build · alerts: no orchestrator");
+        // with nobody working the status still shows
+        for member in &mut view.members {
+            member.active = false;
+        }
+        assert_eq!(
+            plain_lines(&team_section(&view, 120, 9, false)),
+            [" team  alerts: no orchestrator", "       idle: Lead, Writer, Verifier"]
+        );
     }
 
     fn plain_text(frame: &Frame) -> Vec<String> {
@@ -4391,35 +3390,26 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn team_flags_mismatches_and_keeps_the_flag_when_the_work_is_cut() {
+    fn team_flags_mismatches_and_keeps_the_flag_whole() {
         let doc = team_doc();
         let live = team_live(&[("w1:p1", "idle"), ("w1:p2", "idle")]);
         let plain = team_plain(&team_frame(&doc, &live, 81, InspectorMode::Compact, None));
-        assert!(plain.contains(&" Writer  pl-writer  IDLE  Implementing the change ⚠ record says working".to_string()), "{plain:#?}");
-        assert!(plain.contains(&" Lead  pl-lead  IDLE  Coordinating".to_string()), "{plain:#?}");
-
-        // narrower panes wrap the work text; the flag follows it whole
-        let plain = team_plain(&team_frame(&doc, &live, 60, InspectorMode::Compact, None));
-        assert!(plain.contains(&" Writer  pl-writer  IDLE  Implementing the change ⚠ record".to_string()), "{plain:#?}");
-        assert!(plain.contains(&"                          says working".to_string()), "{plain:#?}");
-        let plain = team_plain(&team_frame(&doc, &live, 50, InspectorMode::Compact, None));
-        assert!(plain.contains(&" Writer  pl-writer  IDLE  Implementing the change".to_string()), "{plain:#?}");
-        assert!(plain.contains(&"   ⚠ record says working".to_string()), "{plain:#?}");
-        // a budget too small for the wrapped head keeps the flag on one line
-        let view = team::view(&doc, &live).unwrap();
-        let heads = plain_lines(&team_section(&view, 50, 3));
-        assert!(heads.iter().any(|l| l.contains("Writer") && l.ends_with("IDLE  ⚠ record says working")), "{heads:#?}");
-        // too narrow for the whole flag on one row: role, STATE and ⚠ stay
-        let tiny = plain_lines(&team_section(&view, 30, 3));
-        assert!(tiny.iter().any(|l| l.contains("Writer  IDLE  ⚠ record")), "{tiny:#?}");
+        assert_eq!(plain[1], " team  ○ Writer on build ⚠ record says working");
+        for w in [20usize, 30, 40] {
+            let view = team::view(&doc, &live).unwrap();
+            for less in [false, true] {
+                let text = flowing(&plain_lines(&team_section(&view, w, 9, less)));
+                assert!(text.contains("⚠ record says working"), "w={w} less={less}: {text}");
+            }
+        }
 
         let mut raw = team::tests::team_doc();
         raw["team"][2]["pane"] = serde_json::json!("w1:p3");
         let doc: Doc = serde_json::from_value(raw).unwrap();
         let live = team_live(&[("w1:p1", "working"), ("w1:p3", "working")]);
         let plain = team_plain(&team_frame(&doc, &live, 81, InspectorMode::Compact, None));
-        assert!(plain.contains(&" Verifier  WORKING  ⚠ not in record".to_string()), "{plain:#?}");
-        assert!(plain.contains(&" Lead  pl-lead  WORKING  Coordinating".to_string()), "the lead coordinates: {plain:#?}");
+        assert!(plain.contains(&"       ✻ Verifier ⚠ not in record".to_string()), "{plain:#?}");
+        assert!(plain.contains(&" team  ✻ Lead: Coordinating".to_string()), "the lead coordinates: {plain:#?}");
     }
 
     #[test]
@@ -4433,7 +3423,7 @@ pub(crate) mod tests {
         let live = team_live(&[("w1:p1", "idle"), ("w1:p2", "working")]);
         let view = team::view(&doc, &live).unwrap();
         for w in 0..20 {
-            for line in team_section(&view, w, usize::MAX) {
+            for line in team_section(&view, w, usize::MAX, false) {
                 let cells = crate::select::plain(&line).trim_end().width();
                 assert!(cells < w.max(1), "w={w}: team line writes the last cell ({cells}): {line:?}");
             }
@@ -4453,8 +3443,7 @@ pub(crate) mod tests {
             }
         }
         let wide = plain_lines(&team_frame(&doc, &live, 50, InspectorMode::Compact, None).lines);
-        let writer = wide.iter().find(|l| l.starts_with(" Writer")).unwrap();
-        assert!(writer.ends_with('…'), "{writer:?}");
+        assert!(wide.iter().all(|l| !l.contains('…')), "{wide:#?}");
     }
 
     fn member(role: &str, active: bool) -> MemberView {
@@ -4463,7 +3452,8 @@ pub(crate) mod tests {
             agent: String::new(),
             state: if active { "working" } else { "idle" },
             active,
-            work: "w".into(),
+            work: String::new(),
+            on: active.then(|| format!("{role}1")).into_iter().collect(),
             flag: None,
             goal: active.then(|| "g".to_string()),
             place: active.then(|| "f · b".to_string()),
@@ -4471,39 +3461,117 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn team_height_ladder_collapses_inactive_members_first() {
-        use TeamForm::*;
+    fn a_team_that_does_not_fit_becomes_counts() {
         let members = vec![member("A", true), member("C", false), member("B", true), member("D", false)];
-        let plan = |budget| team_plan(&members, budget);
-        assert_eq!(plan(usize::MAX), Full);
-        assert_eq!(plan(9), Full, "heading + 3 + 1 + 3 + 1");
-        assert_eq!(plan(8), Collapsed);
-        for budget in 4..=7 {
-            assert_eq!(plan(budget), Heads(2), "budget {budget}");
-        }
-        assert_eq!(plan(3), Heads(1));
-        assert_eq!(plan(2), Header);
-        assert_eq!(plan(1), Header);
-        assert_eq!(plan(0), Hidden);
-        assert_eq!(team_plan(&[], 9), Hidden);
-        assert_eq!(team_plan(&[member("C", false), member("D", false)], 2), Collapsed);
-        assert_eq!(team_plan(&[member("C", false), member("D", false)], 1), Header);
-        assert_eq!(team_plan(&[member("C", false), member("D", false)], 3), Full);
-
         let view = TeamView { members, record_only: false, alerts: None };
-        let at = |budget| plain_lines(&team_section(&view, 60, budget));
-        assert_eq!(at(9).len(), 9);
-        assert_eq!(
-            at(8),
-            vec![
-                " team  4 sessions · 2 active", " A  WORKING  w", "     Goal: g", "     f · b",
-                " B  WORKING  w", "     Goal: g", "     f · b", " +2 idle: C, D",
-            ]
-        );
-        assert_eq!(at(5), vec![" team  4 sessions · 2 active", " A  WORKING  w", " B  WORKING  w", " +2 idle: C, D"]);
-        assert_eq!(at(3), vec![" team  4 sessions · 2 active", " A  WORKING  w", " +3 more: C, B, D"]);
-        assert_eq!(at(2), vec![" team  4 sessions · 2 active"]);
-        assert!(at(0).is_empty());
+        let at = |budget, less| plain_lines(&team_section(&view, 60, budget, less));
+        let full = [" team  ✻ A on A1", "       ✻ B on B1", "       idle: C, D"];
+        let counts = [" team  2 working · 2 idle"];
+        assert_eq!(at(9, false), full);
+        assert_eq!(at(3, false), full);
+        assert_eq!(at(2, false), counts);
+        assert_eq!(at(9, true), counts);
+        assert!(at(0, false).is_empty());
+        // one worker is named even in the short form
+        let lone = TeamView { members: vec![member("A", true), member("C", false)], ..view };
+        assert_eq!(plain_lines(&team_section(&lone, 60, 1, false)), [" team  ✻ A on A1 · 1 idle"]);
+    }
+
+    #[test]
+    fn the_attention_queue_wraps_in_full_and_nothing_draws_over_it() {
+        let short = "Open the beta to cooks and their families next week";
+        let long = [short; 5].join(" ");
+        // the id, the title and who unblocks it, short and long
+        for id in ["B1", "B1-plum-jam-for-the-whole-street"] {
+            for title in ["Pick plums", short, &long] {
+                for unblock in ["Ada", "owner decides whether guests may search too", &"quince ".repeat(20)] {
+                    let unblock = unblock.trim();
+                    let doc: Doc = serde_json::from_value(serde_json::json!({"dagr": 3, "run": {"id": "jam"},
+                        "tasks": [{"id": id, "title": title, "kind": "impl", "state": "blocked",
+                            "unblock": unblock, "deps": []}]}))
+                    .unwrap();
+                    for w in [FOLD_WIDTH, 150, 160, 200, 240] {
+                        let frame = team_frame(&doc, &Live::default(), w, InspectorMode::Compact, None);
+                        let right: Vec<String> = frame.lines[..frame.graph_end]
+                            .iter()
+                            .map(|l| crate::select::slice(&crate::select::plain(l), w - QUEUE_W, w))
+                            .collect();
+                        let queue = right.iter().position(|l| l.starts_with(" attention")).expect("queue");
+                        let text = flowing(&right[queue..]);
+                        let at = format!("w={w} id={id}: {:#?}", &right[queue..]);
+                        // every word whole and once: nothing lost, glued or cut
+                        let mut drawn: Vec<&str> = text.split_whitespace().collect();
+                        let expected = format!("attention 1 need eyes ■ {id} {title} → {unblock} 0m");
+                        let mut wanted: Vec<&str> = expected.split_whitespace().collect();
+                        // and the label and the name each read in order
+                        for part in [title, unblock] {
+                            let words: Vec<&str> = part.split_whitespace().collect();
+                            let read: Vec<&str> = drawn.iter().copied().filter(|t| words.contains(t)).collect();
+                            assert_eq!(read, words, "{at}");
+                        }
+                        drawn.sort_unstable();
+                        wanted.sort_unstable();
+                        assert_eq!(drawn, wanted, "{at}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// The queue's lines of a sidecar frame whose right column may reach
+    /// `rows` frame lines, and where that column ends.
+    fn queue_at(doc: &Doc, w: usize, rows: Option<usize>) -> (Vec<String>, usize) {
+        let mut scene = model::build(doc, None, None, None, &model::ViewOpts::default());
+        scene.column_rows = rows;
+        let input = FrameInput { doc, scene: &scene, selected: None, banner: None, flash: None, stale_min: None,
+            watching: false, herdr: None, herdr_link: None, prompt: None, messages: &[] };
+        let frame = compose_with_inspector(&input, w, InspectorMode::Compact);
+        let right: Vec<String> = frame.lines[..frame.column_end]
+            .iter()
+            .map(|l| crate::select::slice(&crate::select::plain(l), w - QUEUE_W, w).trim_end().to_string())
+            .collect();
+        let queue = right.iter().position(|l| l.starts_with(" attention")).expect("queue");
+        (right[queue..].to_vec(), frame.column_end)
+    }
+
+    #[test]
+    fn a_queue_too_tall_for_the_pane_caps_its_entries_and_still_draws_over_nothing() {
+        let title = "Open the beta to cooks and their families next week ".repeat(5);
+        let long = "owner decides whether guests may search too";
+        let run = |id: &str, title: &str, unblock: &str| -> Doc {
+            serde_json::from_value(serde_json::json!({"dagr": 3, "run": {"id": "jam"},
+                "tasks": [{"id": id, "title": title.trim(), "kind": "impl", "state": "blocked",
+                    "unblock": unblock, "deps": []}]}))
+            .unwrap()
+        };
+        for id in ["B1", "B1-plum-jam-for-the-whole-street"] {
+            for title in ["Pick plums", "Open the beta to cooks and their families next week", &title] {
+                for w in [FOLD_WIDTH, 160, 240] {
+                    let doc = run(id, title, long);
+                    let (full, end) = queue_at(&doc, w, None);
+                    // a column that fits is drawn in full
+                    assert_eq!(queue_at(&doc, w, Some(end)).0, full, "w={w}");
+                    let (capped, capped_end) = queue_at(&doc, w, Some(end - 1));
+                    let at = format!("w={w} id={id}: {capped:#?}");
+                    assert!(capped_end < end, "{at}");
+                    // three lines at most, and none added for a long name
+                    let (short, _) = queue_at(&run(id, title, "Ada"), w, Some(0));
+                    assert_eq!(capped.len(), short.len(), "{at}");
+                    assert!(capped.len() <= 1 + 3, "{at}");
+                    assert_eq!(capped[2..], short[2..], "{at}");
+                    // the label is whole beside the name: the name is cut
+                    // to the room that is left, never drawn over the label
+                    let label = short[1].split('→').next().unwrap().trim_end();
+                    let Some(rest) = capped[1].strip_prefix(label) else { panic!("{at}") };
+                    if !rest.is_empty() {
+                        assert!(rest.starts_with(' '), "{at}");
+                        let name = rest.trim().strip_suffix(" 0m").unwrap_or_else(|| panic!("{at}"));
+                        let whole = format!("→ {long}");
+                        assert!(name == whole || whole.starts_with(name.trim_end_matches('…')), "{at}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -4521,11 +3589,11 @@ pub(crate) mod tests {
         // with a team, the right column grows with the pane: a third of it
         assert_eq!(sidecar_width(&model::build(&doc, None, None, None, &model::ViewOpts::default()), w), QUEUE_W);
         let attention = right.iter().position(|l| l.starts_with(" attention")).expect("queue heading");
-        let heading = right.iter().position(|l| l == " team  3 sessions · 2 active").expect("team heading");
+        let heading = right.iter().position(|l| l == " team  ✻ Lead: Coordinating").expect("team heading");
         assert!(heading > attention + 1, "{right:#?}");
         assert_eq!(right[heading - 1], "", "a blank row separates the queue and the team");
-        assert_eq!(right[heading + 1], " Lead  pl-lead  WORKING  Coordinating");
-        assert_eq!(right[heading + 2], "     Goal: Ship the change.");
+        assert_eq!(right[heading + 1], "       ✻ Writer on build");
+        assert_eq!(right[heading + 2], "       idle: Verifier");
 
         // The team adds rows and no click targets.
         let mut bare = doc;
@@ -4535,7 +3603,7 @@ pub(crate) mod tests {
         // Focus mode gives the screen to the selected item.
         let focus = team_frame(&team_doc(), &live, 120, InspectorMode::Focus, None);
         assert_eq!(focus.team_end, focus.graph_end);
-        assert!(plain_lines(&focus.lines).iter().all(|l| !l.contains("team  3 sessions")));
+        assert!(plain_lines(&focus.lines).iter().all(|l| !l.starts_with(" team  ")));
     }
 
     #[test]
@@ -4576,7 +3644,7 @@ pub(crate) mod tests {
         // the team section
         let mut expected = bare(81, InspectorMode::Full);
         let section = drawn.lines[drawn.graph_end..drawn.team_end].to_vec();
-        assert_eq!(section.len(), 8, "heading, Lead (3 rows), Writer (3 rows), Verifier");
+        assert_eq!(section.len(), 4, "blank, Lead, Writer, who is idle");
         expected.splice(drawn.graph_end..drawn.graph_end, section);
         assert_eq!(drawn.lines, expected);
         let sample = sample();
@@ -4592,30 +3660,18 @@ pub(crate) mod tests {
         .unwrap();
         let doc: Doc = serde_json::from_str(&raw).unwrap();
         let record = team_frame(&doc, &Live::default(), 72, InspectorMode::Full, None);
-        assert_eq!(
-            team_plain(&record),
-            vec![
-                " team  3 sessions",
-                " Lead  lead-1  IDLE  Dispatching the API writer",
-                " Writer  api-writer  IDLE  Reading the brief",
-                " Reviewer  reviewer  IDLE  Waiting for A1",
-            ]
-        );
+        assert_eq!(team_plain(&record), ["", " team  idle: Lead, Writer, Reviewer"]);
         // Herdr says both panes are working; A1 is still queued, so the
         // writer is not in the record, while the lead is the orchestrator.
         let live = team_live(&[("w2:p1", "working"), ("w2:p2", "working")]);
         let f = team_frame(&doc, &live, 72, InspectorMode::Full, None);
         assert_eq!(
             team_plain(&f),
-            vec![
-                " team  3 sessions · 2 active",
-                " Lead  lead-1  WORKING  Dispatching the API writer",
-                "     Goal: Coordinate the run and keep this record current.",
-                "     /work/app · main",
-                " Writer  api-writer  WORKING  Reading the brief ⚠ not in record",
-                "     Goal: Build the saved-search store.",
-                "     /work/app-a1 · feat/saved-search-store",
-                " Reviewer  reviewer  IDLE  Waiting for A1",
+            [
+                "",
+                " team  ✻ Lead: Dispatching the API writer",
+                "       ✻ Writer: Reading the brief ⚠ not in record",
+                "       idle: Reviewer",
             ]
         );
     }
@@ -4775,41 +3831,35 @@ pub(crate) mod tests {
             };
             // wide glyphs wrap without spaces: compare them without spacing
             let dense: String = all.chars().filter(|c| !c.is_whitespace()).collect();
-            assert!(dense.contains("数据迁移计划和验证步骤说明🚀launch"), "w={w}: {dump}");
+            // (its row's status sits at the end of the first title line)
+            assert!(dense.replace("waitsA1", "").contains("数据迁移计划和验证步骤说明🚀launch"), "w={w}: {dump}");
             for want in [
                 "Saved searches for the whole app, shipped in three phases",
                 "the file is locked by another process",
                 "We add saved searches so people can come back to a query without typing it again.",
-                "1. CURRENT",
+                "Phase 1: API",
                 "with paging.",
                 "We show saved searches in the sidebar and let people rename them.",
                 "store saved searches in the database with an owner column",
-                "waits on the schema review from the database owner",
                 "sidebar list with rename and delete actions for every saved search",
             ] {
-                // full-width rows wrap each column in its own lane, so a
-                // title's words read in order with other columns between
-                let found = if w >= 96 {
-                    let mut rest = all.as_str();
-                    want.split(' ').all(|word| match rest.find(word) {
-                        Some(at) => {
-                            rest = &rest[at + word.len()..];
-                            true
-                        }
-                        None => false,
-                    })
-                } else {
-                    all.contains(want)
-                };
+                // a title shares its first line with the right columns, so
+                // its words read in order with the columns between
+                let mut rest = all.as_str();
+                let found = want.split(' ').all(|word| match rest.find(word) {
+                    Some(at) => {
+                        rest = &rest[at + word.len()..];
+                        true
+                    }
+                    None => false,
+                });
                 assert!(found, "w={w}: missing {want:?}\n{dump}");
             }
             for want in [
-                "Lead pl-lead WORKING Coordinating the API writer and the sidebar writer",
-                "Goal: Ship saved searches behind one gate without breaking the search page.",
-                "Writer api-writer IDLE Writing the migration for the saved searches table ⚠ record says working",
-                "F:/source/petrofahed/app-worktrees/api-writer · claude/saved-searches-api",
-                "Helper helper-1 WORKING Reading the search page code ⚠ not in record",
-                "Verifier",
+                "✻ Lead: Coordinating the API writer and the sidebar writer",
+                "Writer on A1 ⚠ record says working",
+                "✻ Helper: Reading the search page code ⚠ not in record",
+                "idle: Verifier",
             ] {
                 // a path wider than the column is broken inside: compare
                 // without spacing
@@ -4825,24 +3875,21 @@ pub(crate) mod tests {
         let frame = wrap_frame(&doc, 37, InspectorMode::Full, None);
         let plain = plain_text(&frame);
         let dump = plain.join("\n");
-        // a phase continues under its title column (1 + "1. " + 10)
-        let at = plain.iter().position(|l| l.starts_with(" 1. CURRENT")).expect(&dump);
-        assert!(plain[at + 1].starts_with(&" ".repeat(14)), "{dump}");
-        assert!(!plain[at + 1][14..].starts_with(' '), "{dump}");
-        // the stacked A1 row: title, the ⇠ note, then state · agent · model,
-        // each continuation under the title's first column
+        // a phase's explanation hangs inside its rail, at the task id column
+        let at = plain.iter().position(|l| l.contains("We store saved")).expect(&dump);
+        for line in &plain[at..at + 2] {
+            assert!(line.starts_with(" │   ") && !line[" │   ".len()..].starts_with(' '), "{dump}");
+        }
+        // the wrapped A1 row: the state on its first line, the title hanging
+        // under itself
         let head = plain.iter().position(|l| l.contains("A1 store")).expect(&dump);
         let col = column_of(&plain[head], "store");
-        let block: Vec<&String> = plain[head + 1..].iter().take_while(|l| l.width() > col && !l.contains(" A2")).collect();
-        assert!(block.iter().any(|l| l.contains('⇠') && column_of(l, "⇠") == col), "{dump}");
-        let meta = block.iter().find(|l| l.contains("api-writer")).expect(&dump);
-        assert_eq!(column_of(meta, "api-writer").min(column_of(meta, "working")), col, "{dump}");
-        assert!(meta.contains("working") || block.iter().any(|l| l.contains("working")), "{dump}");
-        assert!(flowing(&plain).contains("claude-opus-4.5·high"), "{dump}");
-        // the selected stacked row is one block for the viewport and clicks
+        assert!(plain[head].contains("working"), "{dump}");
+        assert_eq!(column_of(&plain[head + 1], plain[head + 1].trim_start_matches([' ', '│'])), col, "{dump}");
+        // the selected wrapped row is one block for the viewport and clicks
         let frame = wrap_frame(&doc, 37, InspectorMode::Compact, Some("A1·a1"));
         let (first, end) = (frame.sel_line.unwrap(), frame.sel_end.unwrap());
-        assert!(end - first >= 3, "A1 stacks: {first}..{end}");
+        assert!(end - first >= 3, "A1 wraps: {first}..{end}");
         for line in first..end {
             assert!(frame.hits.iter().any(|h| h.line == line && matches!(&h.target, HitTarget::Row(k) if k == "A1·a1")));
             assert!(frame.lines[line].contains(&format!("\x1b[48;5;{}m", style::SEL_BG)), "selection ink on every line");
@@ -4856,16 +3903,10 @@ pub(crate) mod tests {
         let team = team::view(&doc, &live).unwrap();
         for w in [37usize, 58, 81] {
             for budget in 0..30 {
-                let lines = plain_lines(&team_section(&team, w, budget));
+                let lines = plain_lines(&team_section(&team, w, budget, false));
                 assert!(lines.len() <= budget, "w={w} budget={budget}: {lines:#?}");
                 for line in &lines {
                     assert!(line.width() < w, "w={w}: {line:?}");
-                }
-                // whenever the Writer's head is drawn, its STATE and its whole
-                // flag are too (the agent name yields first)
-                if lines.iter().any(|l| l.starts_with(" Writer")) {
-                    let text = flowing(&lines);
-                    assert!(text.contains("IDLE") && text.contains("⚠ record says working"), "w={w} budget={budget}: {lines:#?}");
                 }
             }
             let mut scene = model::build(&doc, None, None, None, &model::ViewOpts::default());
@@ -4873,31 +3914,9 @@ pub(crate) mod tests {
             for budget in 0..=full + 1 {
                 scene.band_rows = Some(budget);
                 let band = plain_lines(&summary_band(&scene, w));
-                assert!(band.len() <= budget, "w={w} budget={budget}: {band:#?}");
+                assert_eq!(band.len(), if budget == 0 { 0 } else { full }, "w={w} budget={budget}: {band:#?}");
                 assert_eq!(band.len(), band_height(&scene, w));
-                if budget >= full {
-                    assert!(!band.iter().any(|l| l.contains('…')), "w={w} budget={budget}: {band:#?}");
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn the_browse_inspector_wraps_inside_a_height_set_by_width() {
-        let doc = wrap_doc();
-        for (w, rows) in [(37usize, 8usize), (58, 6), (81, 4), (160, 4)] {
-            assert_eq!(compact_inspector_rows(w), rows);
-            for key in ["A1·a1", "A2", "U1"] {
-                let frame = wrap_frame(&doc, w, InspectorMode::Compact, Some(key));
-                assert_eq!(frame.detail_end - frame.team_end, rows, "w={w} key={key}");
-                for line in &plain_text(&frame)[frame.team_end..frame.detail_end] {
-                    assert_eq!(line.width(), w - 1, "w={w}: {line:?}");
-                }
-            }
-            if w < 64 {
-                let frame = wrap_frame(&doc, w, InspectorMode::Compact, Some("U1"));
-                let text = flowing(&plain_text(&frame)[frame.team_end..frame.detail_end]);
-                assert!(text.contains("sidebar list with rename and delete actions for every saved search"), "w={w}: {text}");
+                assert!(!band.iter().any(|l| l.contains('…')), "w={w} budget={budget}: {band:#?}");
             }
         }
     }
@@ -4925,6 +3944,7 @@ pub(crate) mod tests {
 
     #[test]
     fn notes_and_criteria_wrap_in_full_in_narrow_panes() {
+        let more = model::ViewOpts { detail: model::Detail::More, ..Default::default() };
         let doc = f12_doc();
         let task = &doc.tasks.as_ref().unwrap()[1];
         let note = task.note.clone().unwrap();
@@ -4932,7 +3952,7 @@ pub(crate) mod tests {
         let dense = |t: &str| t.chars().filter(|c| !c.is_whitespace()).collect::<String>();
         for w in [37usize, 55] {
             for mode in [InspectorMode::Full, InspectorMode::Compact] {
-                let scene = model::build(&doc, Some("F12OWNER·a1"), None, None, &model::ViewOpts::default());
+                let scene = model::build(&doc, Some("F12OWNER·a1"), None, None, &more);
                 let frame = compose_with_inspector(
                     &FrameInput {
                         doc: &doc,
@@ -4957,17 +3977,22 @@ pub(crate) mod tests {
                 if mode == InspectorMode::Full {
                     // the detail card keeps its STATE word and cuts nothing
                     assert!(!plain.iter().any(|l| l.contains('…')), "w={w}: cut in the card");
-                    assert!(plain.iter().any(|l| l.contains("F12OWNER·a1") && l.contains("WORKING")), "w={w}: card label");
+                    assert!(plain.iter().any(|l| l.contains("F12OWNER·a1") && l.contains("working")), "w={w}: card label");
                     assert!(plain.iter().any(|l| l.contains("[m] message orchestrator")), "w={w}: action");
                 }
                 let text = dense(&flowing(graph));
-                assert!(text.contains(&dense(&format!("⇠ {note}"))), "w={w}: note\n{dump}");
-                assert!(text.contains(&dense(&format!("✓ {criteria}"))), "w={w}: criteria\n{dump}");
-                // the criteria start their own block, in the note's column
-                let note_at = graph.iter().position(|l| l.contains("⇠ waits")).expect(&dump);
-                let col = column_of(&graph[note_at], "⇠");
-                let crit = graph.iter().position(|l| l.contains("✓ checks")).expect(&dump);
-                assert_eq!(column_of(&graph[crit], "✓"), col, "w={w}\n{dump}");
+                assert!(text.contains(&dense(&note)), "w={w}: note\n{dump}");
+                // the note starts under "after F11" and keeps its column
+                let after = graph.iter().position(|l| l.contains("after F11")).expect(&dump);
+                let col = column_of(&graph[after], "after");
+                for line in &graph[after + 1..] {
+                    let text = line.trim_start_matches([' ', '│']);
+                    assert_eq!(column_of(line, text), col, "w={w}: {line:?}\n{dump}");
+                }
+                if mode == InspectorMode::Full {
+                    let card = dense(&flowing(&plain[frame.graph_end..]).replace('│', " "));
+                    assert!(card.contains(&dense(&criteria)), "w={w}: criteria\n{dump}");
+                }
                 for line in graph {
                     assert!(line.width() <= w, "w={w}: {line:?}");
                 }
@@ -4976,60 +4001,29 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn the_join_strip_counts_states_in_its_middle_density() {
-        let text = |segs: &[Seg]| segs.iter().map(|Seg(s, _)| s.as_str()).collect::<String>();
-        let seven = GateJoin { states: vec!["queued".to_string(); 7] };
-        let [full, counted, total] = join_candidates(&seven);
-        assert_eq!(text(&full), "○○○○○○○→");
-        assert_eq!(text(&counted), "○7→");
-        assert_eq!(text(&total), "7→1 ");
-        let mixed = GateJoin {
-            states: ["queued", "done", "blocked", "done", "mystery"].iter().map(|s| s.to_string()).collect(),
-        };
-        assert_eq!(text(&join_candidates(&mixed)[1]), "●2 ■1 ○1 ·1→", "known states in a fixed order, then unknown");
-        // the counted strip is the one row_head picks when the full strip
-        // does not fit but the counts do
-        let scene = model::build(&doc_with_join(), None, None, None, &model::ViewOpts::default());
-        let gate = scene.rows.iter().find(|r| r.join.is_some()).expect("gate row");
-        let head = 3 + gate.name.width().min(4);
-        let mut line = Line::new(40);
-        let room_for_counts = seg_width(&join_candidates(gate.join.as_ref().unwrap())[1]) + head;
-        row_head(&mut line, gate, 0, room_for_counts, false, 4);
-        let drawn = crate::select::plain(&line.render(None, false));
-        assert!(drawn.starts_with("○7→"), "{drawn:?}");
-    }
-
-    fn doc_with_join() -> Doc {
-        let mut tasks: Vec<serde_json::Value> = (1..=7)
-            .map(|i| serde_json::json!({"id": format!("L{i}"), "title": "lane", "kind": "impl",
-                                        "state": "queued", "deps": [], "attempts": []}))
-            .collect();
-        tasks.push(serde_json::json!({"id": "G", "title": "join", "kind": "gate", "state": "queued",
-                                      "deps": (1..=7).map(|i| format!("L{i}")).collect::<Vec<_>>(),
-                                      "attempts": []}));
-        serde_json::from_value(serde_json::json!({"dagr": 3, "run": {"id": "join"}, "tasks": tasks})).unwrap()
-    }
-
-    #[test]
     fn the_run_meta_wraps_apart_from_a_long_title() {
         let doc = wrap_doc();
         let mut scene = model::build(&doc, None, None, None, &model::ViewOpts::default());
         scene.run_title = "ProjectLoop sample run 87: dashboard phase 4 with owner filters and saved views".into();
-        scene.run_meta = "pl-sample-87 · started 10:36 · now +76m · wip 0 · blk 0 · rework 0%".into();
+        let figures = |s: &str| s.split(" · ").map(str::to_string).collect::<Vec<_>>();
+        scene.run_meta = figures("pl-sample-87 · started 10:36 · now +76m");
+        scene.run_counts = figures("wip 0 · blk 0 · rework 0%");
         for w in [37usize, 58] {
             let lines = plain_lines(&header_lines(&scene, Some(5), w));
             let dump = lines.join("\n");
             assert!(!lines.iter().any(|l| l.contains('…')), "w={w}:\n{dump}");
             let text = flowing(&lines);
-            for want in [scene.run_title.as_str(), scene.run_meta.as_str(), "⚠ data 5m old"] {
+            let figures: Vec<&str> = scene.run_meta.iter().chain(&scene.run_counts).map(String::as_str).collect();
+            for want in figures.into_iter().chain([scene.run_title.as_str(), "⚠ data 5m old"]) {
                 assert!(text.contains(want), "w={w}: missing {want:?}\n{dump}");
             }
             assert!(lines.iter().all(|l| l.width() < w), "w={w}:\n{dump}");
         }
-        // a header that fits stays one line, as before
+        // the figures never share the title's line
         scene.run_title = "Short".into();
-        scene.run_meta = "run · blk 0".into();
-        assert_eq!(plain_lines(&header_lines(&scene, None, 37)), vec![" Short   run · blk 0"]);
+        scene.run_meta = figures("run");
+        scene.run_counts = figures("blk 0");
+        assert_eq!(plain_lines(&header_lines(&scene, None, 37)), vec![" Short", " run · blk 0"]);
     }
 
     const FAMILY: &str = "👨\u{200D}👩\u{200D}👧";
@@ -5111,7 +4105,7 @@ pub(crate) mod tests {
 
     #[test]
     fn the_footer_wraps_instead_of_cutting() {
-        let mid = ["j/k", "←/→", "d details", "tab", "enter", "m message", "f", "?", "q"];
+        let always = ["j/k move", "d details", "? help", "q quit"];
         let flash = "copied T07 to the clipboard: run the reviewer once the build is green";
         for focus in [false, true] {
             for herdr in [None, Some(false), Some(true)] {
@@ -5128,7 +4122,7 @@ pub(crate) mod tests {
                         let text = lines.join(" ");
                         assert!(text.contains("⟳ watching"), "w={w}:\n{dump}");
                         if !focus {
-                            for item in mid {
+                            for item in always {
                                 assert!(text.contains(item), "w={w}: missing {item}\n{dump}");
                             }
                         }
@@ -5174,26 +4168,71 @@ pub(crate) mod tests {
         // wide: the full legend on one line, the indicator at the right
         let wide = footer_plain(&browse(true, None, Some(true)), 160);
         assert_eq!(wide.len(), 1);
-        assert!(wide[0].starts_with(" j/k move · ←/→ fold/zoom") && wide[0].ends_with("⟂ herdr"));
+        assert!(
+            wide[0].starts_with(" j/k move · ←/→ fold/open · e/c open/close all · -/+ detail · enter focus")
+                && wide[0].ends_with("⟂ herdr"),
+            "{wide:?}"
+        );
         // the shorter legend while that fits (the snapshots' 100 columns)
         let hundred = footer_plain(&browse(false, None, None), 100);
-        assert_eq!(hundred, vec![" j/k · ←/→ · d details · tab · enter · m message · f · ? · q"]);
-        // the live footer of the owner's 87-column pane
-        let live = footer_plain(&browse(true, None, Some(false)), 87);
-        assert_eq!(live.len(), 1, "{live:?}");
-        assert!(live[0].contains("⟳ watching") && live[0].ends_with("⟂ herdr off"));
-        // narrow panes wrap the shorter legend, entries whole
-        let narrow = footer_plain(&browse(true, None, Some(false)), 37);
         assert_eq!(
-            narrow,
-            vec![
-                " j/k · ←/→ · d details · tab · enter",
-                " m message · f · ? · q  ⟳ watching",
-                "                         ⟂ herdr off",
-            ]
+            hundred,
+            vec![" j/k move · ←/→ fold · e/c open/close · -/+ detail · enter focus · d details · ? help · q quit"]
         );
-        let mid = footer_plain(&browse(true, None, Some(false)), 55);
+        // the live footer of an 87-column pane keeps the message key
+        let live = footer_plain(&browse(true, None, Some(false)), 87);
+        assert_eq!(live.len(), 2, "{live:?}");
+        assert!(live.join(" ").contains("m message") && live[1].ends_with("⟂ herdr off"), "{live:?}");
+        // narrow panes wrap a shorter legend still, entries whole
+        let narrow = footer_plain(&browse(true, None, Some(false)), 37).join("\n");
+        for item in ["j/k move", "d details", "? help", "q quit"] {
+            assert!(narrow.contains(item), "{narrow}");
+        }
+        let mid = footer_plain(&browse(true, None, Some(false)), 68);
         assert_eq!(mid.len(), 2, "{mid:?}");
+    }
+
+    #[test]
+    fn every_key_in_the_footer_has_its_label() {
+        for focus in [false, true] {
+            for w in 20..=200usize {
+                let f = Footer { focus, watching: false, flash: None, herdr: None };
+                for line in footer_plain(&f, w) {
+                    for entry in line.trim().split(" · ") {
+                        let (_, label) = entry.split_once(' ').unwrap_or_else(|| panic!("w={w}: {entry:?} alone"));
+                        assert!(!label.is_empty(), "w={w}: {entry:?}");
+                    }
+                }
+            }
+        }
+        let at_68 = footer_plain(&Footer { focus: false, watching: false, flash: None, herdr: None }, 68).join(" ");
+        for key in ["j/k ", "←/→ ", "e/c ", "-/+ ", "enter ", "d ", "? ", "q "] {
+            assert!(at_68.contains(key), "{key:?}: {at_68}");
+        }
+    }
+
+    #[test]
+    fn the_help_wraps_and_is_never_cut() {
+        let words = |lines: &[String]| lines.join(" ").split_whitespace().collect::<Vec<_>>().join(" ");
+        let wide = words(&plain_lines(&help_lines(200)));
+        for w in [24usize, 40, 68, 87, 160] {
+            let lines = plain_lines(&help_lines(w));
+            for l in &lines {
+                assert!(l.width() < w, "w={w}: {l:?}");
+            }
+            assert_eq!(words(&lines), wide, "w={w}");
+        }
+    }
+
+    #[test]
+    fn the_help_names_the_toolbar_and_only_the_marks_drawn() {
+        let text = plain_lines(&help_lines(160)).join("\n");
+        for want in ["e / c", "- / +", "▾▾", "▸▸", "[−] [+]", "double-click", "● finished", "✻ working"] {
+            assert!(text.contains(want), "{want:?}:\n{text}");
+        }
+        for gone in ["◎", "◈", "»", "click inspector"] {
+            assert!(!text.contains(gone), "{gone:?}:\n{text}");
+        }
     }
 
     #[test]
@@ -5205,5 +4244,726 @@ pub(crate) mod tests {
                 let _ = wrap_frame(&doc, w, mode, None);
             }
         }
+    }
+
+    /// An invented recipe-box run: five phases, a gate, notes at
+    /// several depths, a canceled phase, working and blocked pieces, a team.
+    pub(crate) fn run_like_doc() -> serde_json::Value {
+        let attempt = |id: &str, actor: &str, model: &str, state: &str, evidence: &str| {
+            let mut a = serde_json::json!({"id": format!("{id}\u{b7}a1"), "n": 1, "actor": actor, "model": model,
+                "state": state, "started_at": "2026-01-05T14:00:00Z"});
+            if state == "done" {
+                a["ended_at"] = serde_json::json!("2026-01-05T14:30:00Z");
+                a["outcome"] = serde_json::json!({"evidence": evidence});
+            }
+            serde_json::json!([a])
+        };
+        let task = |id: &str, title: &str, project: &str, state: &str, deps: &[&str]| {
+            serde_json::json!({"id": id, "title": title, "kind": "impl", "project": project,
+                "state": state, "deps": deps, "attempts": [], "owner": "demo-lead"})
+        };
+        let done = |id: &str, title: &str, project: &str, deps: &[&str], actor: &str, model: &str, note: &str| {
+            let mut t = task(id, title, project, "done", deps);
+            t["attempts"] = attempt(id, actor, model, "done", "verified");
+            if !note.is_empty() {
+                t["note"] = serde_json::json!(note);
+            }
+            t
+        };
+        let mut gate = done("P5", "Try twenty everyday searches on a real, small phone", "check", &["P3", "R1"],
+            "demo-lead", "opus5.5", "Nineteen of twenty found; leftovers still need a better word list");
+        gate["kind"] = serde_json::json!("gate");
+        let mut working = task("W1", "Scale the original recipe into cups", "beta", "working", &[]);
+        working["attempts"] = attempt("W1", "demo-writer-b", "sonnet5.5", "working", "");
+        let mut lead = task("W2", "Coordinate the beta kitchen", "beta", "working", &[]);
+        lead["attempts"] = attempt("W2", "demo-lead", "opus5.5", "working", "");
+        let mut blocked = task("B1", "Open the beta to cooks", "beta", "blocked", &[]);
+        blocked["unblock"] = serde_json::json!("owner decides whether guests may search too");
+        let mut canceled = task("T1", "Share pantry records", "sync", "canceled", &[]);
+        canceled["note"] = serde_json::json!("Superseded by the smaller beta plan");
+        serde_json::json!({
+            "dagr": 3,
+            "generated_at": "2026-01-06T12:35:00Z",
+            "run": {"id": "recipes-run-v3", "started_at": "2026-01-05T13:25:00Z",
+                    "title": "Recipe box release 5: add search over recipes and shopping lists",
+                    "purpose": "Add search so cooks can find a dish by its name or by an ingredient on hand,\nwith both screens reading one search index, and nothing else changes for them today."},
+            "projects": [
+                {"id": "survey", "title": "1 Survey", "description": "Cooks tell us which dishes they could not find last week, and we keep that list for later."},
+                {"id": "index", "title": "2 Index", "description": "Every recipe gets a list of its ingredients, so that a search for leeks also finds the soup."},
+                {"id": "check", "title": "3 Verify", "description": "Two cooks try twenty everyday searches by hand and write down each dish that is missed."},
+                {"id": "sync", "title": "4 Pantry Sync", "description": "The search page marks the dishes that can be cooked from what is already in the pantry."},
+                {"id": "beta", "title": "5 Beta kitchen", "description": "A few home cooks search from their own kitchens for one week and tell us what they missed."}
+            ],
+            "tasks": [
+                done("P1", "Collect the searches that cooks could not finish", "survey", &[], "demo-lead", "opus5.5", ""),
+                done("P2", "Port the query parser to understand plurals", "index", &[], "demo-writer-a", "sonnet5.5", ""),
+                done("P3", "Search results on the home screen", "index", &["P2"], "demo-writer-a", "sonnet5.5", "R1 review notes applied (abc1234)"),
+                done("P4", "Keep the ingredient index on the phone", "index", &["P3"], "demo-writer-b", "opus5.5",
+                    "Rebuilding the index takes two seconds on an old phone; photo search is left for later"),
+                done("R1", "Recook P2 + P3", "check", &["P3"], "demo-reviewer", "sonnet5.5", "Two plural rules were wrong, both fixed"),
+                gate,
+                canceled,
+                task("T2", "Search reads the shared pantry", "sync", "canceled", &["T1"]),
+                lead,
+                working,
+                task("Q1", "Review the photo layout", "beta", "queued", &["W1"]),
+                blocked,
+            ],
+            "team": [
+                {"role": "Lead", "agent": "demo-lead", "pane": "w1:p1", "doing": "Planning the beta week while the sample recipes are being typed in",
+                 "goal": "Beta kitchen: ten cooks for one week, every missed search written down",
+                 "worktree": "F:/work/demo/recipes-index", "branch": "claude/demo-index"},
+                {"role": "Writer A", "agent": "demo-writer-a", "pane": "w1:p2", "doing": "Done; waiting for sample recipes"},
+                {"role": "Writer B", "agent": "demo-writer-b", "pane": "w1:p3", "doing": "Scaling the original recipe into cups before the beta starts",
+                 "goal": "Cups for every recipe", "worktree": "F:/work/demo/recipes-beta", "branch": "claude/demo-beta"},
+                {"role": "Reviewer", "agent": "demo-reviewer", "pane": "w1:p4", "doing": "Passed; idle"},
+                {"role": "Auditor", "agent": "demo-auditor", "pane": "w1:p5", "doing": "Passed; idle"}
+            ]
+        })
+    }
+
+    #[test]
+    fn every_team_line_hangs_at_one_indent() {
+        let doc = wrap_doc();
+        let live = team_live(&[("w1:p1", "working"), ("w1:p2", "working"), ("w1:p3", "working")]);
+        let team = team::view(&doc, &live).unwrap();
+        for w in [37usize, 68, 87] {
+            let lines = plain_lines(&team_section(&team, w, usize::MAX, false));
+            assert!(lines[0].starts_with(" team  "), "w={w}: {lines:#?}");
+            for line in &lines[1..] {
+                assert_eq!(line.len() - line.trim_start().len(), 7, "w={w}: {line:?}\n{lines:#?}");
+            }
+        }
+    }
+
+    // ── working animation ───────────────────────────────────────────
+
+    /// `doc` composed at `w` on animation step `anim`.
+    fn animated(doc: &Doc, w: usize, anim: Option<usize>, folded: &[&str]) -> (Frame, model::Scene) {
+        let folded: std::collections::HashSet<String> = folded.iter().map(|k| k.to_string()).collect();
+        let opts = model::ViewOpts { zoom: None, folded: Some(&folded), ..Default::default() };
+        let mut scene = model::build(doc, None, None, None, &opts);
+        scene.anim = anim;
+        let f = compose_with_inspector(
+            &FrameInput {
+                doc,
+                scene: &scene,
+                selected: None,
+                banner: None,
+                flash: None,
+                stale_min: None,
+                watching: false,
+                herdr: None,
+                herdr_link: None,
+                prompt: None,
+                messages: &[],
+            },
+            w,
+            InspectorMode::Compact,
+        );
+        (f, scene)
+    }
+
+    fn row_line<'a>(f: &'a Frame, scene: &model::Scene, key: &str) -> &'a str {
+        let i = scene.rows.iter().position(|r| r.key == key).unwrap_or_else(|| panic!("no row {key}"));
+        &f.lines[f.row_starts[i]]
+    }
+
+    #[test]
+    fn only_the_working_tasks_mark_cycles_and_in_the_working_blue() {
+        let doc: Doc = serde_json::from_value(run_like_doc()).unwrap();
+        let (still, scene) = animated(&doc, 87, None, &[]);
+        assert!(crate::select::plain(row_line(&still, &scene, "W1·a1")).contains("✻ W1"), "one fixed frame");
+        assert!(still.animated.is_empty());
+        for step in 0..16 {
+            let (f, scene) = animated(&doc, 87, Some(step), &[]);
+            let glyph = model::SPINNER[step % model::SPINNER.len()];
+            assert_eq!(unicode_width::UnicodeWidthChar::width(glyph), Some(1));
+            for key in ["W1·a1", "W2·a1"] {
+                let line = row_line(&f, &scene, key);
+                assert!(line.contains(&format!("\x1b[1m\x1b[38;5;{}m{glyph}", style::WORKING)), "step {step}: {line:?}");
+            }
+            for row in scene.rows.iter().filter(|r| !r.project && r.state != "working") {
+                assert_eq!(row_line(&f, &scene, &row.key), row_line(&still, &scene, &row.key), "step {step}: {}", row.key);
+            }
+        }
+    }
+
+    #[test]
+    fn every_group_holding_working_work_blinks_its_arrow_and_nothing_else() {
+        let blue = |arrow: char| format!("\x1b[1m\x1b[38;5;{}m{arrow} ", style::WORKING);
+        let grey = |arrow: char| format!("\x1b[1m\x1b[38;5;{}m{arrow} ", style::MUTED);
+        // APP > API > BUILD (working): both levels, open and folded
+        let doc = inspector_doc();
+        for (folded, keys, arrow) in [
+            (vec![], vec!["project:APP", "project:API"], '▾'),
+            (vec!["project:API"], vec!["project:API"], '▸'),
+            (vec!["project:APP"], vec!["project:APP"], '▸'),
+        ] {
+            let (still, scene) = animated(&doc, 87, None, &folded);
+            for key in &keys {
+                assert!(row_line(&still, &scene, key).contains(&grey(arrow)), "{key}");
+                let (on, scene) = animated(&doc, 87, Some(0), &folded);
+                let (off, _) = animated(&doc, 87, Some(3), &folded);
+                assert!(row_line(&on, &scene, key).contains(&blue(arrow)), "{key} {folded:?}");
+                assert!(row_line(&off, &scene, key).contains(&grey(arrow)), "{key} {folded:?}");
+                assert_eq!(
+                    crate::select::plain(row_line(&on, &scene, key)),
+                    crate::select::plain(row_line(&still, &scene, key)),
+                    "no dot, and the arrow never disappears"
+                );
+            }
+        }
+        // a group without working work never moves
+        let doc: Doc = serde_json::from_value(run_like_doc()).unwrap();
+        let (still, scene) = animated(&doc, 87, None, &[]);
+        let (on, _) = animated(&doc, 87, Some(0), &[]);
+        assert_eq!(row_line(&on, &scene, "project:index"), row_line(&still, &scene, "project:index"));
+        assert_ne!(row_line(&on, &scene, "project:beta"), row_line(&still, &scene, "project:beta"));
+    }
+
+    // ── group headers ───────────────────────────────────────────────
+
+    #[test]
+    fn a_group_header_is_its_arrow_and_name_with_no_state_dot() {
+        let doc: Doc = serde_json::from_value(run_like_doc()).unwrap();
+        let folded: std::collections::HashSet<String> = ["project:index".to_string()].into();
+        for zoomed in [false, true] {
+            let opts = model::ViewOpts { zoom: None, folded: zoomed.then_some(&folded), ..Default::default() };
+            let scene = model::build(&doc, None, None, None, &opts);
+            for w in [24usize, 68, 87, 160] {
+                for row in scene.rows.iter().filter(|r| r.project) {
+                    let lines = plain_lines(&drawn(&scene, &row.key, w, false));
+                    let arrow = if row.fold.is_some() { "▸" } else { "▾" };
+                    assert!(lines[0].starts_with(&format!(" {arrow} {}", &row.title[..4])), "w={w}: {lines:#?}");
+                }
+            }
+        }
+        let opts = model::ViewOpts { zoom: None, folded: Some(&folded), ..Default::default() };
+        let scene = model::build(&doc, None, None, None, &opts);
+        let shut = plain_lines(&drawn(&scene, "project:index", 87, false));
+        assert_eq!(shut, [phase_line('▸', "2 Index", "3 done", 87)]);
+        assert!(shut[0].ends_with("3 done"), "{shut:#?}");
+    }
+
+    #[test]
+    fn a_groups_tree_hangs_from_its_arrows_column() {
+        let doc: Doc = serde_json::from_value(run_like_doc()).unwrap();
+        let (f, scene) = frame(&doc, 87);
+        let plain = plain_lines(&f.lines);
+        for (row, start) in scene.rows.iter().zip(&f.row_starts) {
+            if row.project && row.has_kids {
+                let arrow = column_of(&plain[*start], "▾");
+                let below: Vec<char> = plain[start + 1].chars().collect();
+                // a branch into the first child, or the header's own wrapped
+                // line on the way down to it
+                assert!(matches!(below.get(arrow), Some('├' | '╰' | '│')), "{}:\n{}", row.name, plain[*start..start + 2].join("\n"));
+                assert!(below[..arrow].iter().all(|c| *c == ' '), "{below:?}");
+            }
+        }
+    }
+
+    // ── one row per piece, two fixed columns ────────────────────────
+
+    /// The run-like trace at `w`: each row's key with its plain lines.
+    fn trace_blocks(w: usize) -> Vec<(model::Row, Vec<String>)> {
+        let doc: Doc = serde_json::from_value(run_like_doc()).unwrap();
+        let (f, scene) = frame(&doc, w);
+        let plain = plain_lines(&f.lines);
+        let mut ends = f.row_starts[1..].to_vec();
+        ends.push(f.row_end);
+        scene.rows.iter().cloned().zip(f.row_starts.iter().zip(ends).map(|(a, b)| plain[*a..b].to_vec())).collect()
+    }
+
+    fn pieces(w: usize) -> Vec<(model::Row, Vec<String>)> {
+        trace_blocks(w).into_iter().filter(|(r, _)| !r.project).collect()
+    }
+
+    fn status_text(row: &model::Row) -> String {
+        row.status.iter().map(|s| s.0.as_str()).collect::<String>().trim().to_string()
+    }
+
+    #[test]
+    fn status_and_model_sit_in_two_fixed_columns_on_the_title_row() {
+        for w in [68usize, 75, 76, 87, 120] {
+            let mut status_starts = std::collections::BTreeSet::new();
+            for (row, lines) in pieces(w) {
+                let head = &lines[0];
+                let status = status_text(&row);
+                let word = status.split_whitespace().next().unwrap();
+                assert!(head.contains(&row.name) && head.contains(word), "w={w}: {lines:#?}");
+                status_starts.insert(column_of(head, word));
+                if w < 76 {
+                    assert!(row.model.is_empty() || !lines.iter().any(|l| l.contains(&row.model)), "w={w}: {lines:#?}");
+                } else if !row.model.is_empty() {
+                    assert!(head.ends_with(&row.model), "w={w}: the model ends the title row: {lines:#?}");
+                    assert_eq!(head.width(), w - 1, "w={w}: one column of padding: {head:?}");
+                }
+                for line in &lines[1..] {
+                    assert!(!line.contains(&row.model) || row.model.is_empty(), "w={w}: {lines:#?}");
+                }
+                assert!(!lines.iter().any(|l| l.contains("demo-")), "w={w}: no session name in the tree: {lines:#?}");
+                assert!(!lines.iter().any(|l| l.contains('…')), "w={w}: {lines:#?}");
+            }
+            assert_eq!(status_starts.len(), 1, "w={w}: status column: {status_starts:?}");
+        }
+    }
+
+    #[test]
+    fn a_piece_is_one_title_block_and_one_note_hung_two_columns_in() {
+        for w in [48usize, 68, 87] {
+            for (row, lines) in pieces(w) {
+                let title = row.title.split_whitespace().next().unwrap().to_string();
+                let title_x = column_of(&lines[0], &format!("{} {title}", row.name)) + row.name.width() + 1;
+                let body = |l: &String| l.chars().take_while(|c| " │├╰┄─▍".contains(*c)).count();
+                let indents: Vec<usize> = lines[1..].iter().map(body).collect();
+                // title continuation lines first, then the note block
+                let note_at = indents.iter().position(|&x| x == title_x + 2).unwrap_or(indents.len());
+                assert!(indents[..note_at].iter().all(|&x| x == title_x), "w={w} {}: {lines:#?}", row.name);
+                assert!(indents[note_at..].iter().all(|&x| x == title_x + 2), "w={w} {}: {lines:#?}", row.name);
+                assert_eq!(note_at < indents.len(), !row.chips.is_empty() || !row.status_note.is_empty(), "w={w} {}: {lines:#?}", row.name);
+            }
+        }
+    }
+
+    #[test]
+    fn a_long_status_keeps_its_word_in_the_column_and_the_rest_in_the_note() {
+        for w in [37usize, 68, 87] {
+            let (row, lines) = pieces(w).into_iter().find(|(r, _)| r.task_id == "B1").unwrap();
+            assert!(lines[0].contains("blocked"), "w={w}: {lines:#?}");
+            assert!(!lines[0].contains('→'), "w={w}: {lines:#?}");
+            assert_eq!(status_text(&row), "blocked");
+            assert!(flowing(&lines).contains("→ owner decides whether guests may search too"), "w={w}: {lines:#?}");
+        }
+    }
+
+    #[test]
+    fn narrow_panes_leave_the_model_to_the_details_and_never_cut() {
+        for w in [20usize, 28, 37, 47] {
+            for (row, lines) in pieces(w) {
+                let text = flowing(&lines).replace(' ', "");
+                let status = status_text(&row);
+                for want in row.title.split_whitespace().chain(status.split_whitespace()) {
+                    assert!(text.contains(want), "w={w}: {want:?} missing: {lines:#?}");
+                }
+                assert!(row.model.is_empty() || !text.contains(&row.model), "w={w}: {lines:#?}");
+                assert!(lines.iter().all(|l| l.width() < w && !l.contains('…')), "w={w}: {lines:#?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_title_under_its_id_is_never_drawn_over_by_the_columns() {
+        let title = "Pick a basket of ripe plums";
+        let words: Vec<&str> = title.split(' ').collect();
+        // top level and ever deeper in groups: the title starts further right
+        for depth in 0..=40 {
+            let projects: Vec<_> = (0..depth)
+                .map(|i| serde_json::json!({"id": format!("G{i}"), "title": "Jam",
+                    "parent": (i > 0).then(|| format!("G{}", i - 1))}))
+                .collect();
+            let mut task = serde_json::json!({"id": "T1", "title": title, "state": "working", "deps": [],
+                "attempts": [{"id": "T1·a1", "n": 1, "state": "working", "actor": "w-b",
+                    "model": "sonnet5.5-long-context"}]});
+            if depth > 0 {
+                task["project"] = format!("G{}", depth - 1).into();
+            }
+            let doc: Doc = serde_json::from_value(serde_json::json!({"dagr": 3, "run": {"id": "jam"},
+                "projects": projects, "team": [{"role": "Writer B", "agent": "w-b"}], "tasks": [task]}))
+            .unwrap();
+            let scene = model::build(&doc, None, None, None, &model::ViewOpts::default());
+            for w in 20..=200 {
+                let lines = plain_lines(&drawn(&scene, "T1·a1", w, false));
+                let text = flowing(&lines).replace('·', " ");
+                let read: Vec<&str> = text.split_whitespace().filter(|t| words.contains(t)).collect();
+                assert_eq!(read, words, "depth={depth} w={w}: {lines:#?}");
+            }
+        }
+    }
+
+    // ── canceled ink and readable greys ─────────────────────────────
+
+    /// Every visible cell of a painted line: (char, fg, faint, struck).
+    fn inked(line: &str) -> Vec<(char, Option<u8>, bool, bool)> {
+        let (mut fg, mut faint, mut struck) = (None, false, false);
+        let mut out = Vec::new();
+        let mut chars = line.chars();
+        while let Some(c) = chars.next() {
+            if c != '\x1b' {
+                out.push((c, fg, faint, struck));
+                continue;
+            }
+            let code: String =
+                chars.by_ref().skip(1).take_while(|c| !c.is_ascii_alphabetic()).collect();
+            match code.as_str() {
+                "0" => (fg, faint, struck) = (None, false, false),
+                "2" => faint = true,
+                "22" => faint = false,
+                "9" => struck = true,
+                "29" => struck = false,
+                "39" => fg = None,
+                c => {
+                    if let Some(n) = c.strip_prefix("38;5;") {
+                        fg = n.parse::<u8>().ok();
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// The unbroken stretches of struck-through text, in frame order.
+    fn struck_runs(lines: &[String]) -> Vec<String> {
+        let mut runs = Vec::new();
+        for line in lines {
+            let mut run = String::new();
+            for (c, _, _, struck) in inked(line) {
+                if struck {
+                    run.push(c);
+                } else if !run.is_empty() {
+                    runs.push(std::mem::take(&mut run));
+                }
+            }
+            if !run.is_empty() {
+                runs.push(run);
+            }
+        }
+        runs
+    }
+
+    fn struck_words(lines: &[String]) -> String {
+        struck_runs(lines).join(" ").split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+
+    /// Three phases: all canceled, done mixed with canceled, and live.
+    fn canceled_doc() -> Doc {
+        serde_json::from_value(serde_json::json!({
+            "dagr": 2,
+            "run": {"id": "cx", "title": "Canceled ink", "purpose": "Show what was dropped."},
+            "projects": [
+                {"id": "OLD", "title": "Price List", "description": "We price each dish."},
+                {"id": "MIX", "title": "Mixed", "description": "Done and dropped."},
+                {"id": "NOW", "title": "Now"}
+            ],
+            "tasks": [
+                {"id": "T1", "title": "unit cost", "kind": "impl", "owner": "dev", "project": "OLD",
+                 "state": "canceled", "note": "dropped by owner", "criteria": "costs add up",
+                 "deps": [], "attempts": []},
+                {"id": "T2", "title": "tax rounding", "kind": "impl", "owner": "dev", "project": "OLD",
+                 "state": "canceled", "deps": [], "attempts": []},
+                {"id": "D1", "title": "shipped", "kind": "impl", "owner": "dev", "project": "MIX",
+                 "state": "done", "deps": [], "attempts": []},
+                {"id": "X1", "title": "extra", "kind": "impl", "owner": "dev", "project": "MIX",
+                 "state": "canceled", "deps": [], "attempts": []},
+                {"id": "W1", "title": "building", "kind": "impl", "owner": "dev", "project": "NOW",
+                 "state": "working", "deps": [], "attempts": []},
+                {"id": "Q1", "title": "next", "kind": "impl", "owner": "dev", "project": "NOW",
+                 "state": "queued", "deps": ["W1"], "attempts": []}
+            ]
+        }))
+        .unwrap()
+    }
+
+    fn canceled_scene(folded: &[&str]) -> model::Scene {
+        let folded: std::collections::HashSet<String> =
+            folded.iter().map(|k| k.to_string()).collect();
+        let opts = model::ViewOpts { zoom: None, folded: Some(&folded), ..Default::default() };
+        model::build(&canceled_doc(), None, None, None, &opts)
+    }
+
+    fn row_of<'a>(scene: &'a model::Scene, key: &str) -> &'a Row {
+        scene.rows.iter().find(|r| r.key == key).unwrap_or_else(|| panic!("no row {key}"))
+    }
+
+    #[test]
+    fn canceled_task_rows_are_struck_through_and_no_other_state_is() {
+        let scene = canceled_scene(&[]);
+        let wide = |key| struck_runs(&drawn(&scene, key, 140, false));
+        // the words, never the rail, the glyph, the state word or padding
+        assert_eq!(wide("T1"), ["T1", "unit cost"]);
+        assert_eq!(wide("T2"), ["T2", "tax rounding"]);
+        assert_eq!(wide("X1"), ["X1", "extra"]);
+        for key in ["D1", "W1", "Q1"] {
+            assert_eq!(wide(key), Vec::<String>::new(), "{key}");
+        }
+        assert_eq!(struck_words(&drawn(&scene, "T2", 80, false)), "T2 tax rounding");
+        // a narrow pane, selected or not, keeps the line through every part
+        for (w, selected) in [(18usize, false), (30, false), (24, true)] {
+            let wrapped = drawn(&scene, "T1", w, selected);
+            assert!(wrapped.len() > 1, "w={w} wraps");
+            assert_eq!(struck_words(&wrapped), "T1 unit cost", "w={w}");
+        }
+        // the note, shown at the most detail, is struck with its task
+        let opts = model::ViewOpts { detail: model::Detail::More, ..Default::default() };
+        let more = model::build(&canceled_doc(), None, None, None, &opts);
+        assert_eq!(struck_runs(&drawn(&more, "T1", 140, false)), ["T1", "unit cost", "dropped by owner"]);
+    }
+
+    #[test]
+    fn only_an_all_canceled_project_row_is_struck_folded_or_open() {
+        let open = canceled_scene(&[]);
+        let shut = canceled_scene(&["project:OLD", "project:MIX", "project:NOW"]);
+        let runs = |scene: &model::Scene, key, w| struck_runs(&drawn(scene, key, w, false));
+        assert_eq!(runs(&shut, "project:OLD", 140), ["Price List"]);
+        assert_eq!(runs(&open, "project:OLD", 140), ["Price List"]);
+        for w in [24usize, 40] {
+            assert_eq!(
+                struck_words(&drawn(&shut, "project:OLD", w, false)),
+                "Price List",
+                "w={w}"
+            );
+        }
+        // MIX reads `canceled` as its strongest signal, but one task is done
+        assert_eq!(row_of(&shut, "project:MIX").state, "canceled");
+        for scene in [&open, &shut] {
+            for key in ["project:MIX", "project:NOW"] {
+                assert_eq!(runs(scene, key, 140), Vec::<String>::new(), "{key}");
+            }
+        }
+    }
+
+    #[test]
+    fn no_grey_text_is_drawn_faint() {
+        let states: Doc =
+            serde_json::from_str(include_str!("../samples/states.json")).unwrap();
+        let mut lines = Vec::new();
+        for w in [40usize, 80, 120, 200] {
+            lines.extend(frame(&states, w).0.lines);
+            lines.extend(frame(&canceled_doc(), w).0.lines);
+            lines.extend(team_frame(&team_doc(), &Live::default(), w, InspectorMode::Compact, None).lines);
+        }
+        let mut grey = 0usize;
+        for line in &lines {
+            for (c, fg, faint, _) in inked(line) {
+                if c != ' ' && fg.is_none_or(|n| n >= 232) {
+                    grey += 1;
+                    assert!(!faint, "faint {fg:?} {c:?} in {line:?}");
+                }
+            }
+        }
+        assert!(grey > 1000, "the frames carry grey text: {grey}");
+    }
+
+    /// The recipe-box run with a sixth phase that nothing has started.
+    pub(crate) fn phased_doc() -> Doc {
+        let mut v = run_like_doc();
+        v["projects"].as_array_mut().unwrap().push(serde_json::json!(
+            {"id": "launch", "title": "6 Launch", "description": "We open search to every cook once the owner agrees."}
+        ));
+        v["tasks"].as_array_mut().unwrap().push(serde_json::json!(
+            {"id": "L1", "title": "Announce search", "kind": "impl", "project": "launch",
+             "state": "queued", "deps": ["B1"], "attempts": [], "owner": "demo-lead"}
+        ));
+        serde_json::from_value(v).unwrap()
+    }
+
+    /// A browse frame as the view first shows it, with these view choices.
+    fn viewed(doc: &Doc, w: usize, opts: model::ViewOpts) -> Vec<String> {
+        let chip = crate::stats::header_chip(doc);
+        let scene = model::build(doc, None, None, chip.as_deref(), &opts);
+        let input = FrameInput {
+            doc,
+            scene: &scene,
+            selected: None,
+            banner: None,
+            flash: None,
+            stale_min: None,
+            watching: false,
+            herdr: None,
+            herdr_link: None,
+            prompt: None,
+            messages: &[],
+        };
+        plain_lines(&compose_with_inspector(&input, w, InspectorMode::Compact).lines)
+    }
+
+    /// The browse frame of `doc`, its plain lines and the toolbar's hits.
+    fn toolbar_of(doc: &Doc, w: usize, detail: model::Detail) -> (Vec<String>, Option<usize>, Vec<(usize, usize, &'static str)>) {
+        let scene = model::build(doc, None, None, None, &model::ViewOpts { detail, ..Default::default() });
+        let input = FrameInput {
+            doc,
+            scene: &scene,
+            selected: None,
+            banner: None,
+            flash: None,
+            stale_min: None,
+            watching: false,
+            herdr: None,
+            herdr_link: None,
+            prompt: None,
+            messages: &[],
+        };
+        let frame = compose_with_inspector(&input, w, InspectorMode::Compact);
+        let hits = frame
+            .hits
+            .iter()
+            .filter(|h| Some(h.line) == frame.toolbar)
+            .map(|h| {
+                let name = match h.target {
+                    HitTarget::OpenAll => "open all",
+                    HitTarget::CloseAll => "close all",
+                    HitTarget::Less => "less",
+                    HitTarget::More => "more",
+                    _ => "other",
+                };
+                (h.x0, h.x1, name)
+            })
+            .collect();
+        (plain_lines(&frame.lines), frame.toolbar, hits)
+    }
+
+    fn two_ends(left: &str, right: &str, w: usize) -> String {
+        format!("{left}{}{right}", " ".repeat(w - 1 - left.width() - right.width()))
+    }
+
+    #[test]
+    fn the_row_above_the_first_phase_opens_closes_and_sets_the_detail() {
+        let doc = phased_doc();
+        let labelled = " ▾▾ open all  ▸▸ close all";
+        let icons = " ▾▾  ▸▸";
+        for (w, left, right) in [
+            (160, labelled, "detail normal [−] [+]"),
+            (68, labelled, "detail normal [−] [+]"),
+            (44, labelled, "normal [−] [+]"),
+            (40, icons, "detail normal [−] [+]"),
+            (28, icons, "normal [−] [+]"),
+            (20, icons, "[−] [+]"),
+        ] {
+            let (lines, at, hits) = toolbar_of(&doc, w, model::Detail::Normal);
+            let at = at.expect("a toolbar");
+            assert_eq!(lines[at], two_ends(left, right, w), "w={w}");
+            assert!(lines[at + 1].starts_with(" ▾ 1 Survey"), "w={w}: {:?}", lines[at + 1]);
+            assert_eq!(lines[at - 1], "", "w={w}");
+            let (open, close) = if left == labelled { ((0, 13), (13, 27)) } else { ((0, 4), (4, 8)) };
+            assert_eq!(
+                hits,
+                [
+                    (open.0, open.1, "open all"),
+                    (close.0, close.1, "close all"),
+                    (w - 9, w - 4, "less"),
+                    (w - 4, w, "more"),
+                ],
+                "w={w}"
+            );
+        }
+        for (detail, word) in [(model::Detail::Less, "less"), (model::Detail::More, "more")] {
+            let (lines, at, _) = toolbar_of(&doc, 68, detail);
+            assert_eq!(lines[at.unwrap()], two_ends(labelled, &format!("detail {word} [−] [+]"), 68));
+        }
+    }
+
+    #[test]
+    fn a_run_without_phases_has_only_the_detail_buttons_and_focus_has_no_row() {
+        let flat: Doc = serde_json::from_value(serde_json::json!({
+            "dagr": 3,
+            "run": {"id": "flat"},
+            "tasks": [{"id": "A", "title": "One task", "state": "queued", "deps": [], "attempts": []}]
+        }))
+        .unwrap();
+        let (lines, at, hits) = toolbar_of(&flat, 68, model::Detail::Normal);
+        assert_eq!(lines[at.unwrap()], two_ends("", "detail normal [−] [+]", 68));
+        assert_eq!(hits.iter().map(|h| h.2).collect::<Vec<_>>(), ["less", "more"]);
+
+        let doc = phased_doc();
+        let scene = model::build(&doc, Some("W1"), None, None, &model::ViewOpts::default());
+        let input = FrameInput {
+            doc: &doc,
+            scene: &scene,
+            selected: Some("W1"),
+            banner: None,
+            flash: None,
+            stale_min: None,
+            watching: false,
+            herdr: None,
+            herdr_link: None,
+            prompt: None,
+            messages: &[],
+        };
+        let focus = compose_with_inspector(&input, 68, InspectorMode::Focus);
+        assert_eq!(focus.toolbar, None);
+        assert!(!plain_lines(&focus.lines).iter().any(|l| l.contains("[−]")));
+    }
+
+    fn phase_line(arrow: char, title: &str, counts: &str, w: usize) -> String {
+        let head = format!(" {arrow} {title}");
+        let pad = (w - 1).saturating_sub(head.width() + counts.width());
+        format!("{head}{}{counts}", " ".repeat(pad))
+    }
+
+    #[test]
+    fn the_header_is_the_title_the_clock_and_the_purpose_in_one_flow() {
+        let doc = phased_doc();
+        let none = std::collections::HashSet::new();
+        let lines = viewed(&doc, 68, model::ViewOpts { opened: Some(&none), ..Default::default() });
+        assert_eq!(lines[0], " Recipe box release 5: add search over recipes and shopping lists");
+        assert_eq!(lines[1], " started 13:25 · running 23h 10m · 2 working · 1 blocked · eta ~60m");
+        assert_eq!(lines[2], " Add search so cooks can find a dish by its name or by an");
+        let text = lines.join("\n");
+        for gone in ["recipes-run-v3", "wip", "blk", "now +", "rework", "COMPLETE", "CURRENT", "RETIRED", "WAITING"] {
+            assert!(!text.contains(gone), "{gone}: {text}");
+        }
+    }
+
+    #[test]
+    fn each_phase_is_one_section_that_opens_by_where_it_stands() {
+        let doc = phased_doc();
+        let none = std::collections::HashSet::new();
+        let w = 68;
+        let lines = viewed(&doc, w, model::ViewOpts { opened: Some(&none), ..Default::default() });
+        let at = |line: &str| lines.iter().position(|l| l == line).unwrap_or_else(|| panic!("{line:?}\n{lines:#?}"));
+        let first = at(&phase_line('▸', "1 Survey", "1 done", w));
+        // finished and canceled phases are one line each
+        assert_eq!(lines[first + 1], phase_line('▸', "2 Index", "3 done", w));
+        assert_eq!(lines[first + 2], phase_line('▸', "3 Verify", "2 done", w));
+        assert_eq!(lines[first + 3], phase_line('▸', "4 Pantry Sync", "2 canceled", w));
+        // the current one is open, its explanation at the task id column
+        assert_eq!(lines[first + 4], phase_line('▾', "5 Beta kitchen", "1 blocked · 2 working · 1 waiting", w));
+        assert_eq!(lines[first + 5], " │   A few home cooks search from their own kitchens for one week");
+        assert_eq!(lines[first + 6], " │   and tell us what they missed.");
+        assert!(lines[first + 7].starts_with(" ├ "), "{lines:#?}");
+        assert_eq!(lines[first + 7].chars().position(|c| c == 'W'), Some(5), "{lines:#?}");
+        // one not started is folded and still explains itself
+        let launch = at(&phase_line('▸', "6 Launch", "not started · 1 waiting", w));
+        assert_eq!(lines[launch + 1], "     We open search to every cook once the owner agrees.");
+        let text = lines.join("\n");
+        for gone in ["survey ·", "Cooks tell us", "Every recipe gets", "The search page marks", "P2 ", "L1 ", "hidden"] {
+            assert!(!text.contains(gone), "{gone}: {text}");
+        }
+    }
+
+    #[test]
+    fn an_opened_phase_shows_its_explanation_and_a_canceled_one_keeps_it_in_the_details() {
+        let doc = phased_doc();
+        let opened: std::collections::HashSet<String> =
+            ["project:index", "project:sync"].map(String::from).into();
+        let text = viewed(&doc, 87, model::ViewOpts { opened: Some(&opened), ..Default::default() }).join("\n");
+        assert!(text.contains(" ▾ 2 Index"), "{text}");
+        assert!(text.contains(" │   Every recipe gets a list"), "{text}");
+        assert!(text.contains("P2 "), "{text}");
+        assert!(text.contains(" ▾ 4 Pantry Sync"), "{text}");
+        assert!(text.contains("Share pantry records"), "{text}");
+        assert!(!text.contains("The search page marks"), "{text}");
+    }
+
+    #[test]
+    fn the_detail_level_decides_how_much_the_view_shows() {
+        let doc = phased_doc();
+        let opened: std::collections::HashSet<String> = ["project:index"].map(String::from).into();
+        let at = |detail| {
+            viewed(&doc, 87, model::ViewOpts { opened: Some(&opened), detail, ..Default::default() }).join("\n")
+        };
+        let less = at(model::Detail::Less);
+        for gone in ["Add search so cooks", "A few home cooks search", "Every recipe gets", "We open search", "after ", "R1 review notes"] {
+            assert!(!less.contains(gone), "{gone}: {less}");
+        }
+        assert!(less.contains("Recipe box release 5") && less.contains("started 13:25"), "{less}");
+        assert!(less.contains("Port the query parser") && less.contains("5 Beta kitchen"), "{less}");
+        let normal = at(model::Detail::Normal);
+        assert!(normal.contains("Every recipe gets") && !normal.contains("R1 review notes"), "{normal}");
+        assert!(!normal.contains("after "), "{normal}");
+        let more = at(model::Detail::More);
+        assert!(more.contains("R1 review notes applied (abc1234)"), "{more}");
+        assert!(more.contains("after P2"), "{more}");
+        assert!(more.contains("Superseded by") == false, "a folded phase stays folded: {more}");
     }
 }

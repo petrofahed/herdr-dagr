@@ -218,7 +218,7 @@ pub fn lines(st: &State, w: usize) -> (Vec<String>, Option<usize>) {
         }
         let mark = if here { paint("▸", Style::bold(style::ACCENT)) } else { " ".into() };
         let label = trunc(&it.label, w.saturating_sub(14));
-        let ink = if here { Style::fg(style::TEXT) } else { Style::dim(style::TEXT) };
+        let ink = if here { Style::fg(style::TEXT) } else { Style::fg(style::MUTED) };
         let mut line = format!(" {mark} {}", paint(&label, ink));
         if it.recent {
             line += &paint("  · recent", Style::dim(style::MUTED));
