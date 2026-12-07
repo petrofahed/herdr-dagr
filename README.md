@@ -464,6 +464,8 @@ Cargo is required only when building from source.
 
 ## Status
 
+**v0.4.4** (this fork). Test-only: the alert lease tests no longer fail now and then on Linux, where a child process started by another test briefly kept the lease file locked. The program is the same as v0.4.3.
+
 **v0.4.3** (this fork). Several `--alert-lead` views of one run share the alerts through a lease file beside `messages.jsonl`: one view sends, the others wait (`alerts held by another view (pid N)`) and take over when it stops, so the Lead gets each alert once. The team panel ends a timed-out git call and, on Windows, the real git behind a launcher and its children; on unix each pane's folder comes over the socket link again. The footer key hints wrap onto more lines instead of shrinking, and `⟂ herdr` also lights when the `--herdr-session` CLI poll reads Herdr (on Windows the socket link does not run). Text is measured and wrapped by grapheme cluster: a ZWJ family emoji such as 👨‍👩‍👧 counts 2 columns, matching Herdr's grapheme-joining terminal; a terminal that does not join ZWJ sequences may draw it wider.
 
 **v0.4.2** (this fork). The Windows installer checks the release checksum and unpacks the archive with .NET instead of `Get-FileHash` and `Expand-Archive`, so `herdr plugin install` and `update` also work when Herdr runs inside PowerShell 7, whose module path Windows PowerShell 5.1 would otherwise inherit.
