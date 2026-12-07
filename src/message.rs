@@ -743,13 +743,20 @@ pub fn journal_alert_cleared(run_path: &Path, run_id: Option<&str>, key: &str) -
 // ── the alert lease: one sending `--alert-lead` view per run ─────────
 
 /// How often the view holding the alert lease renews it.
-pub const LEASE_RENEW: Duration = Duration::from_secs(3);
+pub const LEASE_RENEW: Duration = Duration::from_secs(2);
 /// A lease not renewed for longer than this is stale: another view may
-/// take it over. Over 3× the renew time and over the 5 s delivery limit.
+/// take it over. Over 3× the renew time.
 pub const LEASE_TIMEOUT: Duration = Duration::from_secs(10);
 /// A holder that could not renew for this long (the file stayed locked by
-/// another view) stops sending until it renews again.
-pub const LEASE_HOLD: Duration = Duration::from_secs(7);
+/// another view) stops sending until it renews again. A delivery it starts
+/// just before that (up to the 5 s prompt limit) still ends before its lease
+/// can go stale: `LEASE_HOLD + PROMPT_TIMEOUT < LEASE_TIMEOUT`.
+pub const LEASE_HOLD: Duration = Duration::from_secs(4);
+const _: () = {
+    assert!(LEASE_RENEW.as_millis() < LEASE_HOLD.as_millis());
+    assert!(LEASE_TIMEOUT.as_millis() >= 3 * LEASE_RENEW.as_millis());
+    assert!(LEASE_HOLD.as_millis() + crate::herdr::PROMPT_TIMEOUT.as_millis() < LEASE_TIMEOUT.as_millis());
+};
 static LEASE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 /// The alert lease of run `run_id`, beside `messages.jsonl`: one file per
@@ -811,13 +818,14 @@ fn open_lease(path: &Path, create: bool) -> std::io::Result<std::fs::File> {
     options.open(path)
 }
 
-/// Replace the whole lease content through the locked handle.
+/// Replace the whole lease content through the locked handle. No fsync:
+/// other views read it through the same OS cache, and after a crash a lost
+/// heartbeat only makes the lease stale sooner.
 fn write_lease(file: &mut std::fs::File, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Seek;
     file.set_len(0)?;
     file.seek(std::io::SeekFrom::Start(0))?;
-    file.write_all(bytes)?;
-    file.sync_data()
+    file.write_all(bytes)
 }
 
 impl AlertLease {
