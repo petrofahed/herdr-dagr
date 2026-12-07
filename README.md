@@ -446,6 +446,8 @@ Cargo is required only when building from source.
 
 ## Status
 
+**Unreleased.** The footer key hints wrap onto more lines instead of shrinking, and `⟂ herdr` also lights when the `--herdr-session` CLI poll reads Herdr (on Windows the socket link does not run). Text is measured and wrapped by grapheme cluster: a ZWJ family emoji such as 👨‍👩‍👧 counts 2 columns, matching Herdr's grapheme-joining terminal; a terminal that does not join ZWJ sequences may draw it wider.
+
 **v0.4.2** (this fork). The Windows installer checks the release checksum and unpacks the archive with .NET instead of `Get-FileHash` and `Expand-Archive`, so `herdr plugin install` and `update` also work when Herdr runs inside PowerShell 7, whose module path Windows PowerShell 5.1 would otherwise inherit.
 
 **v0.4.1** (this fork). `dagr view` wraps long text onto the next lines instead of cutting it with "…": the run title and meta, the purpose and phase lines, task titles, notes and criteria (rows stack in narrow panes), the team section and the inspector. Each block keeps its row budget; only the footer key hints are still shortened. Records that fit at wide widths render exactly as in v0.4.0.
