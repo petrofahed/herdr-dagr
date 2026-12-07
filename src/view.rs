@@ -2717,6 +2717,9 @@ mod tests {
         assert_eq!(link_indicator(Some(true), Some(&quiet)), Some(true), "the socket link, poll paused");
         assert_eq!(link_indicator(Some(true), None), Some(true));
         assert_eq!(link_indicator(Some(false), Some(&failing)), Some(false));
+        // outside Herdr with no --herdr-session, a team with panes polls
+        // `herdr agent list`; after two failed reads (`record_only`) the
+        // footer says "⟂ herdr off" where it used to show nothing
         assert_eq!(link_indicator(None, Some(&failing)), Some(false));
         assert_eq!(link_indicator(Some(false), None), Some(false));
         assert_eq!(link_indicator(Some(false), Some(&quiet)), Some(false));

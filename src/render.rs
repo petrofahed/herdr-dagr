@@ -3334,6 +3334,7 @@ fn footer_wrapped(f: &Footer<'_>, keys: &str, herdr: Option<(&str, Style)>, w: u
         if let Some(head) = wrapped.next() {
             if !cur.is_empty() {
                 cur.push(Seg("  ".to_string(), Style::plain()));
+                cur_w += 2;
             }
             cur_w += seg_width(&head);
             cur.extend(head);
@@ -5139,6 +5140,28 @@ pub(crate) mod tests {
                             let last = lines.last().unwrap();
                             assert!(last.ends_with(txt) && last.width() == w - 1, "w={w}:\n{dump}");
                         }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_herdr_mark_keeps_two_spaces_from_the_text_before_it() {
+        for focus in [false, true] {
+            for flash in ["copied T20", "copied T07 to the clipboard: run the reviewer"] {
+                for on in [true, false] {
+                    let txt = if on { "⟂ herdr" } else { "⟂ herdr off" };
+                    for w in 20..=200usize {
+                        let f = Footer { focus, watching: true, flash: Some(flash), herdr: Some(on) };
+                        let lines = footer_plain(&f, w);
+                        let dump = lines.join("\n");
+                        for l in &lines {
+                            assert!(l.width() < w, "w={w}: {l:?}\n{dump}");
+                        }
+                        let last = lines.last().unwrap();
+                        let before = last.strip_suffix(txt).unwrap_or_else(|| panic!("w={w}:\n{dump}"));
+                        assert!(before.is_empty() || before.ends_with("  "), "w={w}: {last:?}\n{dump}");
                     }
                 }
             }
