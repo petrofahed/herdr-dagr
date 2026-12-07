@@ -81,6 +81,10 @@ fn installers_are_exact_release_checksum_verified_atomic_and_fallback_capable() 
     // build, never download a missing asset.
     assert!(!unix.contains("Darwin"), "Unix installer maps a macOS target");
     assert!(!unix.contains("apple-darwin"), "Unix installer names a macOS asset");
+    assert!(
+        unix.contains("install Rust (https://rustup.rs)"),
+        "Unix installer gives no Rust hint where no prebuilt exists"
+    );
     assert!(windows.contains("x86_64-pc-windows-msvc"));
     for installer in [&unix, &windows] {
         assert!(installer.contains("COMMIT"));

@@ -12,8 +12,9 @@ bin_dir="${DAGR_INSTALL_BIN_DIR:-$root/bin}"
 version="$(sed -nE 's/^version = "([^"]+)"/\1/p' "$root/herdr-plugin.toml" | head -1)"
 tag="v$version"
 
+platform="$(uname -s)-$(uname -m)"
 target=""
-case "$(uname -s)-$(uname -m)" in
+case "$platform" in
   Linux-aarch64 | Linux-arm64)  target="aarch64-unknown-linux-musl" ;;
   Linux-x86_64)                 target="x86_64-unknown-linux-musl" ;;
 esac
@@ -28,6 +29,7 @@ trap cleanup EXIT
 
 source_fallback() {
   reason="$1"
+  hint="${2:-install the released revision, or install Rust to build this source}"
   if command -v cargo >/dev/null 2>&1; then
     echo "$name: $reason; building this source with Cargo" >&2
     cleanup
@@ -35,11 +37,11 @@ source_fallback() {
     exec bash "$root/scripts/build.sh"
   fi
   echo "$name: $reason, and Cargo is not installed" >&2
-  echo "$name: install the released revision, or install Rust to build this source" >&2
+  echo "$name: $hint" >&2
   exit 1
 }
 
-[ -n "$target" ] || source_fallback "no prebuilt exists for $(uname -s)-$(uname -m)"
+[ -n "$target" ] || source_fallback "no prebuilt exists for $platform"   "no prebuilt binary is published for $platform; install Rust (https://rustup.rs) and install the plugin again"
 
 archive="$name-$target.tar.gz"
 checksum="$name-$target.sha256"
