@@ -13,7 +13,7 @@
 //! screen — so what you copy is what you saw, including the help overlay
 //! and a confirm gate's argv.
 
-use unicode_width::UnicodeWidthChar;
+use unicode_segmentation::UnicodeSegmentation;
 
 /// A press-drag in frame coordinates: `(line index in the composed frame,
 /// terminal column)`. Frame lines, not screen rows: the viewport can move
@@ -66,16 +66,17 @@ impl Sel {
     }
 }
 
-/// One piece of a painted line: a printable cell at a display column, or
-/// an escape sequence that occupies no columns at all.
+/// One piece of a painted line: a printable cell (one grapheme cluster)
+/// at a display column, or an escape sequence that occupies no columns at
+/// all.
 enum Piece<'a> {
-    Cell(usize, char),
+    Cell(usize, &'a str),
     Esc(&'a str),
 }
 
 /// Walk a painted line piece by piece. The one place that knows our lines
 /// are plain text sprinkled with CSI SGR codes.
-fn walk(line: &str, mut f: impl FnMut(Piece)) {
+fn walk<'a>(line: &'a str, mut f: impl FnMut(Piece<'a>)) {
     let mut chars = line.char_indices().peekable();
     let mut col = 0;
     while let Some((i, c)) = chars.next() {
@@ -92,12 +93,18 @@ fn walk(line: &str, mut f: impl FnMut(Piece)) {
             f(Piece::Esc(&line[i..end]));
             continue;
         }
-        let w = c.width().unwrap_or(0);
-        if w == 0 {
-            continue;
+        // the text up to the next escape, cluster by cluster
+        let end = line[i..].find('\x1b').map_or(line.len(), |n| i + n);
+        for g in line[i..end].graphemes(true) {
+            let w = crate::style::cluster_width(g);
+            if w > 0 {
+                f(Piece::Cell(col, g));
+                col += w;
+            }
         }
-        f(Piece::Cell(col, c));
-        col += w;
+        while chars.peek().is_some_and(|&(j, _)| j < end) {
+            chars.next();
+        }
     }
 }
 
@@ -107,8 +114,8 @@ fn walk(line: &str, mut f: impl FnMut(Piece)) {
 pub fn plain(line: &str) -> String {
     let mut out = String::new();
     walk(line, |p| {
-        if let Piece::Cell(_, c) = p {
-            out.push(c);
+        if let Piece::Cell(_, g) = p {
+            out.push_str(g);
         }
     });
     out
@@ -119,9 +126,9 @@ pub fn plain(line: &str) -> String {
 pub fn slice(line: &str, c0: usize, c1: usize) -> String {
     let mut out = String::new();
     walk(line, |p| {
-        if let Piece::Cell(col, c) = p {
+        if let Piece::Cell(col, g) = p {
             if col >= c0 && col < c1 {
-                out.push(c);
+                out.push_str(g);
             }
         }
     });
@@ -142,7 +149,7 @@ pub fn highlight(line: &str, c0: usize, c1: usize) -> String {
     let mut inside = false;
     let mut last = 0usize;
     walk(line, |p| match p {
-        Piece::Cell(col, c) => {
+        Piece::Cell(col, g) => {
             let want = col >= c0 && col < c1;
             if want && !inside {
                 out.push_str("\x1b[7m");
@@ -150,8 +157,8 @@ pub fn highlight(line: &str, c0: usize, c1: usize) -> String {
                 out.push_str("\x1b[27m");
             }
             inside = want;
-            out.push(c);
-            last = col + c.width().unwrap_or(1);
+            out.push_str(g);
+            last = col + crate::style::cluster_width(g);
         }
         Piece::Esc(seq) => {
             out.push_str(seq);

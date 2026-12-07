@@ -31,26 +31,37 @@ fn seg_put(line: &mut Line, mut x: usize, segs: &[Seg], limit: usize) -> usize {
 }
 
 fn seg_width(segs: &[Seg]) -> usize {
-    segs.iter().map(|Seg(s, _)| s.width()).sum()
+    segs.iter().map(|Seg(s, _)| style::text_width(s)).sum()
 }
 
 // ── wrapping ────────────────────────────────────────────────────────
 
-/// One styled cell of text, after `terminal_safe`.
-type Cell = (char, Style);
+/// One styled cell of text: a grapheme cluster after `terminal_safe`, so a
+/// ZWJ sequence, a skin tone or a flag is one cell and never split.
+type Cell<'a> = (&'a str, Style);
 
 fn cells_width(cells: &[Cell]) -> usize {
-    use unicode_width::UnicodeWidthChar;
-    cells.iter().map(|(c, _)| c.width().unwrap_or(0)).sum()
+    cells.iter().map(|(g, _)| style::cluster_width(g)).sum()
+}
+
+/// Segments as terminal-safe text, ready to be cut into cells.
+fn safe_segs(segs: &[Seg]) -> Vec<(String, Style)> {
+    segs.iter().map(|Seg(s, st)| (style::terminal_safe(s), *st)).collect()
+}
+
+/// The grapheme-cluster cells of terminal-safe segments.
+fn cells_of(safe: &[(String, Style)]) -> Vec<Cell<'_>> {
+    use unicode_segmentation::UnicodeSegmentation;
+    safe.iter().flat_map(|(s, st)| s.graphemes(true).map(move |g| (g, *st))).collect()
 }
 
 /// Group consecutive cells of one style back into segments.
 fn cells_to_segs(cells: &[Cell]) -> Vec<Seg> {
     let mut out: Vec<Seg> = Vec::new();
-    for &(c, st) in cells {
+    for &(g, st) in cells {
         match out.last_mut() {
-            Some(Seg(s, last)) if *last == st => s.push(c),
-            _ => out.push(Seg(c.to_string(), st)),
+            Some(Seg(s, last)) if *last == st => s.push_str(g),
+            _ => out.push(Seg(g.to_string(), st)),
         }
     }
     out
@@ -59,36 +70,30 @@ fn cells_to_segs(cells: &[Cell]) -> Vec<Seg> {
 /// A lone symbol (`⚠`, `⇠`, `·`, `—`, `+3`'s `+` …) never ends a line on its
 /// own: it stays with the word after it.
 fn is_glue(word: &[Cell]) -> bool {
-    word.len() == 1 && !word[0].0.is_alphanumeric()
+    word.len() == 1 && !word[0].0.chars().next().is_some_and(char::is_alphanumeric)
 }
 
 /// Word-wrap styled segments: the first line gets `first` columns, the
 /// others `rest`. Lines break at spaces; only a word wider than a whole line
-/// is broken, between characters (never inside a wide one). Spaces at a
-/// break are dropped; leading spaces of the first line are kept, so a line
-/// that fits comes back exactly as given.
+/// is broken, between grapheme clusters (never inside a wide glyph or an
+/// emoji sequence). Spaces at a break are dropped; leading spaces of the
+/// first line are kept, so a line that fits comes back exactly as given.
 pub(crate) fn wrap_segs(segs: &[Seg], first: usize, rest: usize) -> Vec<Vec<Seg>> {
-    use unicode_width::UnicodeWidthChar;
     let first = first.max(1);
     let rest = rest.max(1);
-    let cells: Vec<Cell> = segs
-        .iter()
-        .flat_map(|Seg(s, st)| {
-            let st = *st;
-            style::terminal_safe(s).chars().map(move |c| (c, st)).collect::<Vec<_>>()
-        })
-        .collect();
+    let safe = safe_segs(segs);
+    let cells = cells_of(&safe);
     // tokens: (leading spaces, word); a glue symbol takes the next word along
     let mut tokens: Vec<(Vec<Cell>, Vec<Cell>)> = Vec::new();
     let mut i = 0;
     while i < cells.len() {
         let mut spaces = Vec::new();
-        while i < cells.len() && cells[i].0 == ' ' {
+        while i < cells.len() && cells[i].0 == " " {
             spaces.push(cells[i]);
             i += 1;
         }
         let mut word = Vec::new();
-        while i < cells.len() && cells[i].0 != ' ' {
+        while i < cells.len() && cells[i].0 != " " {
             word.push(cells[i]);
             i += 1;
         }
@@ -106,7 +111,7 @@ pub(crate) fn wrap_segs(segs: &[Seg], first: usize, rest: usize) -> Vec<Vec<Seg>
     let mut cur: Vec<Cell> = Vec::new();
     let mut cur_w = 0usize;
     let mut limit = first;
-    let has_text = |cur: &[Cell]| cur.iter().any(|(c, _)| *c != ' ');
+    let has_text = |cur: &[Cell]| cur.iter().any(|(g, _)| *g != " ");
     for (spaces, word) in tokens {
         let at_start = lines.is_empty() && !has_text(&cur);
         let sp_w = cells_width(&spaces);
@@ -130,13 +135,13 @@ pub(crate) fn wrap_segs(segs: &[Seg], first: usize, rest: usize) -> Vec<Vec<Seg>
         }
         // hard break: the word alone is wider than the line
         for cell in word {
-            let cw = cell.0.width().unwrap_or(0);
+            let cw = style::cluster_width(cell.0);
             if cur_w + cw > limit && has_text(&cur) {
                 lines.push(std::mem::take(&mut cur));
                 cur_w = 0;
                 limit = rest;
             }
-            if cell.0 == ' ' && !has_text(&cur) && !lines.is_empty() {
+            if cell.0 == " " && !has_text(&cur) && !lines.is_empty() {
                 continue; // a glued word's space never starts a line
             }
             cur.push(cell);
@@ -149,7 +154,7 @@ pub(crate) fn wrap_segs(segs: &[Seg], first: usize, rest: usize) -> Vec<Vec<Seg>
     lines
         .into_iter()
         .map(|mut line| {
-            while line.last().is_some_and(|(c, _)| *c == ' ') {
+            while line.last().is_some_and(|(g, _)| *g == " ") {
                 line.pop();
             }
             cells_to_segs(&line)
@@ -163,21 +168,16 @@ fn ellipsize(line: &[Seg], width: usize) -> Vec<Seg> {
     if width == 0 {
         return Vec::new();
     }
-    let mut cells: Vec<Cell> = line
-        .iter()
-        .flat_map(|Seg(s, st)| {
-            let st = *st;
-            style::terminal_safe(s).chars().map(move |c| (c, st)).collect::<Vec<_>>()
-        })
-        .collect();
+    let safe = safe_segs(line);
+    let mut cells = cells_of(&safe);
     let st = cells.last().map(|(_, st)| *st).unwrap_or_else(|| Style::dim(style::MUTED));
     while !cells.is_empty() && cells_width(&cells) + 1 > width {
         cells.pop();
     }
-    while cells.last().is_some_and(|(c, _)| *c == ' ') {
+    while cells.last().is_some_and(|(g, _)| *g == " ") {
         cells.pop();
     }
-    cells.push(('…', st));
+    cells.push(("…", st));
     cells_to_segs(&cells)
 }
 
@@ -983,7 +983,7 @@ const MAX_FOCUS_BODY_ROWS: usize = 256;
 /// and hard-wrapping only when a token itself is wider than the card.
 /// Returns whether the explicit safety limit omitted a remaining tail.
 fn wrap_focus_text(text: &str, width: usize, max_lines: usize) -> (Vec<String>, bool) {
-    use unicode_width::UnicodeWidthChar;
+    use unicode_segmentation::UnicodeSegmentation;
 
     let safe = style::terminal_safe(text);
     if width == 0 || max_lines == 0 {
@@ -1001,15 +1001,15 @@ fn wrap_focus_text(text: &str, width: usize, max_lines: usize) -> (Vec<String>, 
         let mut word_break: Option<(usize, usize)> = None;
         let mut overflow = false;
 
-        for (idx, ch) in rest.char_indices() {
-            let char_width = ch.width().unwrap_or(0);
-            if used + char_width > width {
+        for (idx, g) in rest.grapheme_indices(true) {
+            let g_width = style::cluster_width(g);
+            if used + g_width > width {
                 overflow = true;
                 break;
             }
-            used += char_width;
-            hard_end = idx + ch.len_utf8();
-            if ch.is_whitespace() && idx > 0 {
+            used += g_width;
+            hard_end = idx + g.len();
+            if g.chars().next().is_some_and(char::is_whitespace) && idx > 0 {
                 word_break = Some((idx, hard_end));
             }
         }
@@ -1026,7 +1026,7 @@ fn wrap_focus_text(text: &str, width: usize, max_lines: usize) -> (Vec<String>, 
             } else {
                 // Defensive progress for a glyph wider than `width`. Focus
                 // cards currently have at least four inner columns.
-                let first_end = rest.chars().next().map(char::len_utf8).unwrap_or(0);
+                let first_end = rest.graphemes(true).next().map(str::len).unwrap_or(0);
                 (first_end, first_end)
             }
         });
@@ -3165,20 +3165,20 @@ pub fn compose_with_inspector(input: &FrameInput, w: usize, inspector: Inspector
         // The confirm gate's whole point is that the human inspects the
         // EXACT argv — so the prompt wraps across as many lines as it
         // needs; clipping could hide a trailing argument.
-        use unicode_width::UnicodeWidthChar;
+        use unicode_segmentation::UnicodeSegmentation;
         let avail = w.saturating_sub(2).max(8);
         let mut chunks = Vec::new();
         for logical in p.split('\n') {
             let mut chunk = String::new();
             let mut cw = 0usize;
-            for ch in logical.chars() {
-                let chw = ch.width().unwrap_or(1);
-                if cw + chw > avail && !chunk.is_empty() {
+            for g in logical.graphemes(true) {
+                let gw = style::text_width(&style::terminal_safe(g));
+                if cw + gw > avail && !chunk.is_empty() {
                     chunks.push(std::mem::take(&mut chunk));
                     cw = 0;
                 }
-                chunk.push(ch);
-                cw += chw;
+                chunk.push_str(g);
+                cw += gw;
             }
             if !chunk.is_empty() || logical.is_empty() {
                 chunks.push(chunk);
@@ -3269,7 +3269,7 @@ fn footer_one_line(f: &Footer<'_>, keys: &str, herdr: Option<(&str, Style)>, w: 
         x = l.put(x, "⟳ watching", Style::dim(style::WORKING));
     }
     if let Some(flash) = f.flash {
-        if x + 2 + style::terminal_safe(flash).width() > avail {
+        if x + 2 + style::text_width(&style::terminal_safe(flash)) > avail {
             return None;
         }
         seg_put(&mut l, x + 2, &[Seg(flash.to_string(), Style::bold(style::ACCENT))], avail);
@@ -3319,7 +3319,7 @@ fn footer_wrapped(f: &Footer<'_>, keys: &str, herdr: Option<(&str, Style)>, w: u
     let mut cur = lines.pop().unwrap_or_default();
     if let Some(flash) = f.flash {
         let seg = Seg(flash.to_string(), Style::bold(style::ACCENT));
-        let first_word = style::terminal_safe(flash).split(' ').next().unwrap_or("").width();
+        let first_word = style::text_width(style::terminal_safe(flash).split(' ').next().unwrap_or(""));
         let room = width.saturating_sub(cur_w + 2);
         let first = if cur.is_empty() {
             width
@@ -5029,6 +5029,79 @@ pub(crate) mod tests {
         scene.run_title = "Short".into();
         scene.run_meta = "run · blk 0".into();
         assert_eq!(plain_lines(&header_lines(&scene, None, 37)), vec![" Short   run · blk 0"]);
+    }
+
+    const FAMILY: &str = "👨\u{200D}👩\u{200D}👧";
+    /// A ZWJ family, VS16, a skin tone, a keycap, a flag, a combining accent.
+    const CLUSTERS: [&str; 6] =
+        [FAMILY, "❤\u{FE0F}", "👋\u{1F3FD}", "1\u{FE0F}\u{20E3}", "🇫🇷", "e\u{301}"];
+
+    #[test]
+    fn emoji_sequences_count_the_two_columns_a_terminal_draws() {
+        use unicode_segmentation::UnicodeSegmentation;
+        for (g, w) in CLUSTERS.iter().zip([2, 2, 2, 2, 2, 1]) {
+            assert_eq!(g.graphemes(true).count(), 1, "{g:?} is one cluster");
+            assert_eq!(style::cluster_width(g), w, "{g:?}");
+            assert_eq!(style::text_width(g), w, "{g:?}");
+        }
+        // two flags side by side stay two flags
+        assert_eq!(style::text_width("🇫🇷🇩🇪"), 4);
+        // a text-presentation selector never makes a wide emoji narrower
+        assert_eq!(style::cluster_width("⌚\u{FE0E}"), 2);
+        // a line holds the whole cluster and moves on by its width
+        let mut l = Line::new(12);
+        let x = l.put(0, &format!("{FAMILY}❤\u{FE0F}x"), Style::plain());
+        assert_eq!(x, 5);
+        assert_eq!(crate::select::plain(&l.render(None, false)), format!("{FAMILY}❤\u{FE0F}x"));
+        // truncation stops between clusters
+        assert_eq!(trunc(&FAMILY.repeat(3), 5), format!("{FAMILY}{FAMILY}…"));
+        assert_eq!(trunc(&"🇫🇷".repeat(3), 4), "🇫🇷…");
+    }
+
+    #[test]
+    fn hard_breaks_never_split_a_grapheme_cluster() {
+        use unicode_segmentation::UnicodeSegmentation;
+        for c in CLUSTERS {
+            let word = format!("ab{}cd", c.repeat(14));
+            for width in 2..=12 {
+                let lines = seg_text(&wrap_segs(&[Seg(word.clone(), Style::plain())], width, width));
+                let dump = format!("{c:?} width {width}: {lines:?}");
+                assert_eq!(lines.concat(), word, "nothing lost: {dump}");
+                assert!(lines.len() > 1, "{dump}");
+                for l in &lines {
+                    assert!(style::text_width(l) <= width, "{dump}");
+                    assert!(l.graphemes(true).all(|g| ["a", "b", "c", "d", c].contains(&g)), "split: {dump}");
+                }
+            }
+            // the capped block ends between clusters too
+            let capped = seg_text(&wrap_capped(&[Seg(word.clone(), Style::plain())], 9, 9, 1));
+            assert!(capped[0].ends_with('…') && style::text_width(&capped[0]) <= 9, "{capped:?}");
+            assert!(capped[0].trim_end_matches('…').graphemes(true).all(|g| ["a", "b", c].contains(&g)));
+        }
+    }
+
+    #[test]
+    fn emoji_records_and_long_words_stay_inside_every_width() {
+        let mut doc = wrap_doc();
+        let long = format!("{}_and_a_very_long_unbroken_identifier_{}", FAMILY.repeat(9), "🇫🇷".repeat(8));
+        let tasks = doc.tasks.as_mut().expect("tasks");
+        tasks[0].title = Some(format!("impl: {} {long}", "👋\u{1F3FD}".repeat(12)));
+        tasks[0].note = Some(format!("waits on {}", "1\u{FE0F}\u{20E3}".repeat(20)));
+        tasks[0].criteria = Some(format!("{} {long}", "🇯🇵".repeat(30)));
+        tasks[1].title = Some(format!("{} {long}", "❤\u{FE0F}".repeat(25)));
+        for w in 20..=60usize {
+            for mode in [InspectorMode::Full, InspectorMode::Compact, InspectorMode::Focus] {
+                // (focus mode always has a selection)
+                for sel in [None, Some("A1·a1")].into_iter().filter(|s| s.is_some() || mode != InspectorMode::Focus) {
+                    let frame = wrap_frame(&doc, w, mode, sel);
+                    for line in plain_text(&frame) {
+                        let line = line.trim_end();
+                        assert!(style::text_width(line) < w, "w={w} {mode:?}: {line:?}");
+                        assert!(!line.contains("\u{200D}\u{200D}"), "w={w}");
+                    }
+                }
+            }
+        }
     }
 
     fn footer_plain(f: &Footer<'_>, w: usize) -> Vec<String> {
