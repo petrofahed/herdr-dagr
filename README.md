@@ -501,6 +501,8 @@ Cargo is required only when building from source.
 
 ## Status
 
+**v0.4.6** (this fork). The live view is easier to read: one row per task with its own mark and status word, phases as sections that fold, a toolbar with three detail levels, a short details dock, a shorter team list, movement on working tasks, and a double-click to open or close. Inside Herdr, a view started with `--alert-lead` (or `DAGR_ALERT_LEAD=1`) also flashes a mark on the panes of working team members; the shipped open scripts do not pass `--alert-lead`. The contract adds the optional `tasks[].delivery`, `attempts[].assignment` and `attempts[].receipts`; `merged` and `live` appear only with delivery proof. A queued task with nothing to wait for that names only an `owner` or an attempt `actor` now reads `unclaimed` instead of `ready` (a `question` reads `waits you`). A record that already used `tasks[].delivery` for something else can now fail `dagr check` with E196: when it is not an object, or its `needs`, `merged` or `installed` has another form. The Windows installer can now install a release binary over an existing `dagr.exe`; before, it stopped with an error.
+
 **v0.4.5** (this fork). Releases no longer include macOS binaries; on macOS the installer builds from source with Cargo. Without Cargo, it says that no prebuilt binary is published for the platform and points to https://rustup.rs.
 
 **v0.4.4** (this fork). Test-only: the alert lease tests no longer fail now and then on Linux, where a child process started by another test briefly kept the lease file locked. The program is the same as v0.4.3.
