@@ -381,26 +381,31 @@ An alert counts as sent only once a message holding it was delivered (its
 condition is delivered once, also across a restart of the view and across a
 lease takeover (but see the edges below): a delivered alert whose key is
 still open (no later `alert_cleared`) is not sent again, and the journal is
-re-read just before each send. A view does not adopt an open entry no newer
-than a clear it saw itself, also one it saw while waiting for the lease.
-Once a condition clears, its return is a new alert. Alerts due together
-share one message of at most 32 KiB (more go in the next message; a line
-over 1 KiB is cut). A failed delivery, including a Herdr prompt call over 5
-s, leaves its alerts undelivered: each retries 30 s and 60 s later, then
-every 5 minutes, while its condition lasts, and a restarted view re-sends
-it; the heading shows `alerts: N undelivered (error)`. A clear drops a
-pending alert, and an alert backing off never delays a new one, which goes
-in the next message. Only one `--alert-lead` view per run sends: the holder
-of the run's alert lease, a file beside `messages.jsonl` named `alerts-<16
-hex digits>.lock`. The digits are a hash of `run.id`, so sibling runs do not
-share a lease; the exact hash is an implementation detail. Its content is
-one JSON object `{holder, pid, run, heartbeat_ms}`; empty means free. Each
-lease step opens it, takes an OS file lock for that step only, reads,
-decides and writes, so two views starting at once never both win. The holder
-writes a new heartbeat every 3 s; a heartbeat older than 10 s is stale and
-another view may take the lease over. The holder is told by its token, not
-by its pid, which may be reused. A holder that finds the file locked by
-another view for 7 s after its last renewal stops sending until it renews. A
+re-read just before each send. A view does not adopt an open entry older
+than a clear it saw itself, also one it saw while waiting for the lease. A
+clear counts against an entry only when it was seen more than 2 s after the
+entry's onset: one view's Herdr read can trail another's by about a second,
+so an earlier clear may be a stale read. Once a condition clears, its return
+is a new alert. Alerts due together share one message of at most 32 KiB
+(more go in the next message; a line over 1 KiB is cut). A failed delivery,
+including a Herdr prompt call over 5 s, leaves its alerts undelivered: each
+retries 30 s and 60 s later, then every 5 minutes, while its condition
+lasts, and a restarted view re-sends it; the heading shows `alerts: N
+undelivered (error)`. A clear drops a pending alert, and an alert backing
+off never delays a new one, which goes in the next message. Only one
+`--alert-lead` view per run sends: the holder of the run's alert lease, a
+file beside `messages.jsonl` named `alerts-<16 hex digits>.lock`. The digits
+are a hash of `run.id`, so sibling runs do not share a lease; the exact hash
+is an implementation detail. Its content is one JSON object `{holder, pid,
+run, heartbeat_ms}`; empty means free. Each lease step opens it, takes an OS
+file lock for that step only, reads, decides and writes, so two views
+starting at once never both win. The holder writes a new heartbeat every 2
+s; a heartbeat older than 10 s is stale and another view may take the lease
+over. The holder is told by its token, not by its pid, which may be reused.
+A holder that finds the file locked by another view for 4 s after its last
+renewal stops sending until it renews, and its heading says `alerts: waiting
+for the lease`; 4 s plus the 5 s prompt limit stays under the 10 s timeout,
+so a delivery it started still ends before another view can take over. A
 clean exit empties the file, so the next view takes over at once, except
 while a delivery is in flight: then the lease is kept until it goes stale.
 After a run switch in the picker the receipt lands first; after a quit the
@@ -408,17 +413,18 @@ alert has no receipt and the next view sends it again. A view without the
 lease draws and watches as usual (onsets and clears) but sends and journals
 nothing, and its team heading says `alerts held by another view (pid N)`. A
 view that takes the lease over continues from the journal: delivered open
-alerts are not resent, undelivered ones are, and an open entry no newer than
-a clear it saw is not adopted, so a return it saw while waiting is sent.
-Known edges: a view that quits, or a holder that hangs for over 10 s, while
-a delivery is in flight can have that alert sent again by the view that
-takes over. A forward jump of the wall clock (sleep or resume) can make a
-live holder look stale, so an alert in flight may be sent twice. dagr views
-from before the lease ignore it and send as before. A restarted view sends
-again an alert whose latest `alert_queued` entry has no receipt: the receipt
-was not written, or the `message_delivered` receipt names an older onset
-than a later `alert_queued` for the same condition. A Herdr that accepts a
-prompt after the 5 s limit receives it again on the retry.
+alerts are not resent, undelivered ones are, and an open entry older than a
+clear it saw is journaled as cleared and not adopted, so a return it saw
+while waiting is sent. Known edges: a view that quits, or a holder that
+hangs for over 10 s, while a delivery is in flight can have that alert sent
+again by the view that takes over. A forward jump of the wall clock (sleep
+or resume) can make a live holder look stale, so an alert in flight may be
+sent twice. dagr views from before the lease ignore it and send as before. A
+restarted view sends again an alert whose latest `alert_queued` entry has no
+receipt: the receipt was not written, or the `message_delivered` receipt
+names an older onset than a later `alert_queued` for the same condition. A
+Herdr that accepts a prompt after the 5 s limit receives it again on the
+retry.
 Without `run.orchestrator` nothing is sent and the team heading says
 `alerts: no orchestrator`; otherwise it shows `alerts on · N sent · last …`.
 Delivery refuses any target other than the record's current orchestrator,

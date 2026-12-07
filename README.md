@@ -284,26 +284,28 @@ then every 5 minutes, for as long as its condition lasts (a restarted view
 sends it too), and the heading shows `alerts: N undelivered (error)`. A
 failed alert never holds up a new one. Only one `--alert-lead` view per run
 sends: the first one takes the run's alert lease (a `.lock` file beside
-`messages.jsonl`) and renews it every 3 s. Another view keeps drawing and
+`messages.jsonl`) and renews it every 2 s. Another view keeps drawing and
 watching, but sends and journals nothing; its team heading says `alerts held
 by another view (pid N)`. When the holder quits, the next view takes over at
 once; when it stops renewing for 10 s, the lease is stale and the next view
 takes over. A view that takes over continues from the journal: it does not
 resend delivered alerts, does send undelivered ones, and sends the return of
-a condition it saw clear and come back while it waited. A holder that cannot
-renew for 7 s stops sending. A view that switches runs during a delivery
-keeps the lease until it goes stale, so its receipt lands first. Known
-edges: a view that quits during a delivery leaves that alert without a
-receipt, and the next view sends it again once the lease is stale (10 s); so
-can a holder that hangs for over 10 s during a delivery. A forward jump of
-the wall clock (sleep or resume) can make a live holder look stale, so an
-alert in flight may be sent twice. dagr views from before the lease ignore
-it and send as before. A restarted view can also send an alert again when
-its last journal entry is still undelivered: a receipt that was not written,
-or a delivery receipt that names an older onset than a later entry for the
-same condition. A Herdr that takes a prompt after the 5 s limit gets it
-again on the retry. Alerts judge only live Herdr state, never a worker is
-messaged, and the run file is never written.
+a condition it saw clear and come back while it waited (a clear seen within
+2 s of an onset may be a late read, so it does not count). A holder that
+cannot renew for 4 s stops sending; its heading then says `alerts: waiting
+for the lease`. A view that switches runs during a delivery keeps the lease
+until it goes stale, so its receipt lands first. Known edges: a view that
+quits during a delivery leaves that alert without a receipt, and the next
+view sends it again once the lease is stale (10 s); so can a holder that
+hangs for over 10 s during a delivery. A forward jump of the wall clock
+(sleep or resume) can make a live holder look stale, so an alert in flight
+may be sent twice. dagr views from before the lease ignore it and send as
+before. A restarted view can also send an alert again when its last journal
+entry is still undelivered: a receipt that was not written, or a delivery
+receipt that names an older onset than a later entry for the same condition.
+A Herdr that takes a prompt after the 5 s limit gets it again on the retry.
+Alerts judge only live Herdr state, never a worker is messaged, and the run
+file is never written.
 The team heading shows `alerts on · 2 sent · last 22:10 stopped f7274e`, or
 `alerts: no orchestrator` when the run names none. Without the flag nothing
 changes.
