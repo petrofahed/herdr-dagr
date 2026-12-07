@@ -790,28 +790,29 @@ fn snapshot_renders_empty_doc() {
 }
 
 #[test]
-fn snapshot_draws_purpose_and_phase_band_under_the_title() {
+fn snapshot_draws_the_purpose_and_one_section_per_phase() {
     let doc = include_str!("../skills/dagr-producer/examples/09-purpose-phases-and-team.json");
     let (code, out) = run_snapshot(doc, &["--width", "72"]);
     assert_eq!(code, 0);
     let lines: Vec<String> = strip_ansi(&out).lines().map(|l| l.trim_end().to_string()).collect();
     assert!(lines[0].contains("example: purpose, phase sentences and team"), "{out}");
-    // the title's meta wraps onto a second line, then the purpose wraps
-    // instead of being cut with …
-    let at = lines.iter().position(|l| l.starts_with(" We add saved searches to the app")).expect("purpose");
-    assert!(at >= 1 && at <= 3, "{out}");
+    assert_eq!(lines[1], " started 09:00 · running 20m", "{out}");
+    let end = lines.iter().position(|l| l.is_empty()).expect("blank after the purpose");
     assert_eq!(
-        format!("{} {}", lines[at].trim(), lines[at + 1].trim()),
-        "We add saved searches to the app so people find their reports again in one click.",
+        lines[2..end].iter().map(|l| l.trim()).collect::<Vec<_>>().join(" "),
+        "We add saved searches to the app so people find their reports again in one click. \
+         The API lands first, then the UI, then one gate ships both.",
         "{out}"
     );
-    assert_eq!(lines[at + 2], " The API lands first, then the UI, then one gate ships both.");
-    assert!(lines[at + 3].starts_with(" 1. CURRENT   Phase 1: API — We store"), "{:?}", lines[at + 3]);
-    let phase2 = lines.iter().position(|l| l.starts_with(" 2. WAITING   Phase 2: UI · after 1 — We show")).expect("phase 2");
-    let spacer = lines.iter().position(|l| l.is_empty()).expect("spacer");
-    assert!(spacer > phase2, "{out}");
+    assert!(lines[end + 1].starts_with(" ▾▾ open all  ▸▸ close all ") && lines[end + 1].ends_with("detail normal [−] [+]"), "{out}");
+    assert!(lines[end + 2].starts_with(" ▾ Phase 1: API ") && lines[end + 2].ends_with("1 waiting · 1 unclaimed"), "{out}");
+    assert_eq!(lines[end + 3], " │   We store saved searches and serve them to the app.", "{out}");
+    let phase2 = lines.iter().position(|l| l.starts_with(" ▸ Phase 2: UI ")).expect("phase 2 starts folded");
+    assert!(lines[phase2].ends_with("not started · 1 waiting"), "{out}");
+    assert!(lines[phase2 + 1].starts_with("     We show saved searches"), "{out}");
+    let spacer = phase2 + lines[phase2..].iter().position(|l| l.is_empty()).expect("spacer");
     for line in &lines[..spacer] {
-        assert!(line.chars().count() <= 71, "band line overruns 72 columns: {line:?}");
+        assert!(line.chars().count() <= 71, "line overruns 72 columns: {line:?}");
         assert!(!line.contains('…'), "nothing is cut at 72 columns: {line:?}");
     }
 }
@@ -819,31 +820,19 @@ fn snapshot_draws_purpose_and_phase_band_under_the_title() {
 #[test]
 fn snapshot_draws_the_team_from_the_record() {
     let doc = include_str!("../skills/dagr-producer/examples/09-purpose-phases-and-team.json");
-    let team = [
-        " team  3 sessions",
-        " Lead  lead-1  IDLE  Dispatching the API writer",
-        " Writer  api-writer  IDLE  Reading the brief",
-        " Reviewer  reviewer  IDLE  Waiting for A1",
-    ];
+    let team = " team  idle: Lead, Writer, Reviewer";
     // cockpit: a section under the trace
     let (code, out) = run_snapshot(doc, &["--width", "72"]);
     assert_eq!(code, 0);
     let lines: Vec<String> = strip_ansi(&out).lines().map(|l| l.trim_end().to_string()).collect();
-    let at = lines.iter().position(|l| l == team[0]).unwrap_or_else(|| panic!("no team:\n{out}"));
-    assert_eq!(lines[at..at + 4], team, "{out}");
+    let at = lines.iter().position(|l| l == team).unwrap_or_else(|| panic!("no team:\n{out}"));
     assert!(lines[..at].iter().any(|l| l.contains("SHIP")), "the team follows the trace");
-    for line in &lines[at..at + 4] {
-        assert!(line.chars().count() <= 71, "line overruns 72 columns: {line:?}");
-    }
     // sidecar: a panel under the attention queue
     let (code, out) = run_snapshot(doc, &["--width", "160"]);
     assert_eq!(code, 0);
     let lines: Vec<String> = strip_ansi(&out).lines().map(|l| l.trim_end().to_string()).collect();
-    let at = lines.iter().position(|l| l.ends_with(team[0])).unwrap_or_else(|| panic!("no team:\n{out}"));
-    for (line, want) in lines[at..at + 4].iter().zip(team) {
-        assert!(line.ends_with(want), "{line:?} should end with {want:?}");
-        assert!(line.chars().count() <= 159, "line overruns 160 columns: {line:?}");
-    }
+    let line = lines.iter().find(|l| l.ends_with(team)).unwrap_or_else(|| panic!("no team:\n{out}"));
+    assert!(line.chars().count() <= 159, "line overruns 160 columns: {line:?}");
 }
 
 #[test]
@@ -866,20 +855,12 @@ fn compact_snapshot_matches_the_interactive_browse_inspector() {
     let full = strip_ansi(&full);
     let compact = strip_ansi(&compact);
     assert!(
-        full.contains("┌─ G1 · WAITING"),
+        full.contains("┌─ G1 · waiting"),
         "legacy full snapshot changed:\n{full}"
     );
     assert!(
-        compact.lines().any(|line| {
-            line.starts_with('╭') && line.contains("G1") && line.contains("○ WAITING")
-        }),
-        "compact snapshot did not use the browse inspector:\n{compact}"
-    );
-    assert!(
-        compact
-            .lines()
-            .any(|line| line.starts_with('╰') && line.ends_with('╯')),
-        "compact metadata border missing:\n{compact}"
+        compact.lines().any(|line| line.starts_with("── G1")),
+        "compact snapshot did not use the browse dock:\n{compact}"
     );
     assert!(
         !compact.contains("┌─ G1 · WAITING"),
@@ -935,11 +916,11 @@ fn state_matrix_renders_inside_every_width() {
 }
 
 #[test]
-fn working_glyph_uses_bullseye_with_explicit_ascii_fallback() {
+fn working_glyph_is_the_star_with_an_explicit_ascii_fallback() {
     let (_, normal) = run_snapshot(STATES, &["--width", "200"]);
     let (_, ascii) =
         run_snapshot_with_working_glyph(STATES, &["--width", "200"], Some("*"));
-    assert!(strip_ansi(&normal).contains("◎ T2"), "default working glyph is ◎");
+    assert!(strip_ansi(&normal).contains("✻ T2"), "default working glyph is ✻");
     assert!(strip_ansi(&ascii).contains("* T2"), "explicit fallback is ASCII *");
 }
 
@@ -947,14 +928,15 @@ fn working_glyph_uses_bullseye_with_explicit_ascii_fallback() {
 fn blocked_and_review_outrank_working_attempts() {
     let (_, out) = run_snapshot(STATES, &["--width", "200"]);
     let plain = strip_ansi(&out);
-    let t4 = plain.lines().find(|l| l.contains("T4  ")).expect("T4 row");
-    assert!(t4.contains('■') && t4.contains("BLOCKED"), "task blocked must outrank attempt working: {t4:?}");
-    let t3 = plain.lines().find(|l| l.contains("T3  ")).expect("T3 row");
-    assert!(t3.contains('◈') && t3.contains("review"), "task review must outrank attempt working: {t3:?}");
+    let row = |mark: &str| plain.lines().find(|l| l.trim_start_matches(['▍', ' ']).starts_with(mark));
+    let t4 = row("■ T4 ").expect("T4 row");
+    assert!(t4.contains('■') && t4.contains("blocked"), "task blocked must outrank attempt working: {t4:?}");
+    let t3 = row("○ T3 ").expect("T3 row");
+    assert!(t3.contains("waits review"), "task review must outrank attempt working: {t3:?}");
 
     let (_, selected) = run_snapshot(STATES, &["--width", "150", "--select", "T4"]);
     assert!(
-        strip_ansi(&selected).contains("T4·a1 · attempt 1 · BLOCKED"),
+        strip_ansi(&selected).contains("T4·a1 · attempt 1 · blocked"),
         "focus card must use the same effective state as the row:\n{selected}"
     );
 }
@@ -965,7 +947,7 @@ fn canceled_renders_as_terminal_task_truth() {
     let plain = strip_ansi(&out);
     let row = plain.lines().find(|l| l.contains("× T11")).expect("canceled row");
     assert!(row.contains("canceled"), "{row:?}");
-    assert!(plain.contains("T11 · CANCELED"), "focus card agrees with row:\n{plain}");
+    assert!(plain.contains("T11 · canceled"), "focus card agrees with row:\n{plain}");
 }
 
 #[test]
@@ -973,23 +955,19 @@ fn stubs_are_earned_not_ambient() {
     let (_, out) = run_snapshot(STATES, &["--width", "200"]);
     let plain = strip_ansi(&out);
     assert!(plain.contains("rescope after block"), "blocked task with working attempt earns its future");
-    assert!(plain.contains("» T5"), "attempt-less blocked task earns its future");
+    assert!(!plain.contains("» T5"), "a link to another task is not a row under this one");
     assert!(!plain.contains("phantom future"), "queued task must not speculate");
 }
 
 #[test]
-fn gates_show_state_bearing_joins_with_and_without_attempts() {
+fn gates_show_their_own_state_like_any_task() {
     let (_, out) = run_snapshot(STATES, &["--width", "200"]);
     let plain = strip_ansi(&out);
-    let g1 = plain.lines().find(|l| l.contains("◎ G1")).expect("G1 row");
-    let g2 = plain.lines().find(|l| l.contains("◎ G2")).expect("G2 row");
-    assert!(g1.contains("●◎?→◎ G1"), "G1 shows ordered done/working/lost inputs:\n{g1}");
-    assert!(g2.contains("●→◎ G2"), "attempted G2 keeps the join:\n{g2}");
+    for gate in ["G1", "G2"] {
+        let row = plain.lines().find(|l| l.contains(&format!(" {gate} "))).expect("gate row");
+        assert!(!row.contains('◎') && !row.contains("●→"), "no join strip:\n{row}");
+    }
     assert!(plain.contains("waits T2"), "unmet gate names its blocker");
-}
-
-fn seven_lane_join_doc() -> String {
-    seven_lane_join_doc_at_depth(4, "G")
 }
 
 fn seven_lane_join_doc_at_depth(root_depth: usize, gate_id: &str) -> String {
@@ -1058,62 +1036,20 @@ fn in_nested_project(doc: &str, depth: usize) -> String {
 }
 
 #[test]
-fn join_strip_degrades_from_inputs_to_counts_to_total() {
-    let doc = in_nested_project(&seven_lane_join_doc(), 4);
-    let (_, wide) = run_snapshot(&doc, &["--width", "78"]);
-    let (_, compact) = run_snapshot(&doc, &["--width", "28"]);
-    let (_, tiny) = run_snapshot(&doc, &["--width", "20"]);
-    assert!(strip_ansi(&wide).contains("○○○○○○○→◎ G"), "wide strip:\n{wide}");
-    // at 28 columns the gate row stacks: its status moves to its own line,
-    // which leaves room for the whole per-input strip
-    assert!(strip_ansi(&compact).contains("○○○○○○○→◎ G"), "stacked strip:\n{compact}");
-    assert!(strip_ansi(&tiny).contains("7→1 ◎ G"), "tiny strip:\n{tiny}");
-}
-
-#[test]
-fn deep_scope_milestones_keep_the_join_and_useful_identity() {
-    let compact_doc = in_nested_project(&seven_lane_join_doc_at_depth(1, "GATE-LONG"), 10);
-    let (_, tiny) = run_snapshot(&compact_doc, &["--width", "20"]);
-    let plain = strip_ansi(&tiny);
-    let gate = plain.lines().find(|line| line.contains("◎ GATE")).expect("gate row");
-    assert!(plain.lines().any(|line| line.contains("▾ ○ P9")), "deep project node and identity survive:\n{plain}");
-    assert!(gate.contains("7→1 ◎ GATE"), "join and useful id prefix survive:\n{gate}");
-
-    let full_doc = in_nested_project(&seven_lane_join_doc_at_depth(1, "GATE-LONG"), 30);
-    let (_, full) = run_snapshot(&full_doc, &["--width", "96"]);
-    let plain = strip_ansi(&full);
-    let gate = plain.lines().find(|line| line.contains("◎ GATE")).expect("gate row");
-    assert!(plain.lines().any(|line| line.contains("▾ ○ P29")), "deep project node and identity survive:\n{plain}");
-    assert!(
-        gate.contains("○7→◎ GATE-LONG"),
-        "counted join and useful id survive the deep full layout:\n{gate}"
-    );
-}
-
-#[test]
-fn join_identity_survives_narrow_normal_and_deep_snapshots_in_both_glyph_modes() {
-    let doc = in_nested_project(&seven_lane_join_doc_at_depth(1, "GATE-LONG"), 12);
-    for (fallback, glyph) in [(None, '◎'), (Some("*"), '*')] {
-        for width in [20usize, 96, 200] {
-            let (code, output) = run_snapshot_with_working_glyph(
-                &doc,
-                &["--width", &width.to_string()],
-                fallback,
-            );
-            assert_eq!(code, 0, "width={width} fallback={fallback:?}");
+fn a_wide_fan_in_names_every_input_it_waits_for_at_any_width_and_depth() {
+    for (depth, widths) in [(4, [20usize, 68, 96]), (12, [20, 96, 200])] {
+        let doc = in_nested_project(&seven_lane_join_doc_at_depth(1, "GATE-LONG"), depth);
+        for width in widths {
+            let (code, output) = run_snapshot(&doc, &["--width", &width.to_string()]);
+            assert_eq!(code, 0, "width={width}");
             let plain = strip_ansi(&output);
-            let gate = plain
-                .lines()
-                .find(|line| line.contains(&format!("{glyph} GATE")))
-                .unwrap_or_else(|| panic!("gate identity missing at width={width}:\n{plain}"));
-            let expected = match width {
-                20 => format!("7→1 {glyph} GATE"),
-                96 | 200 => format!("○○○○○○○→{glyph} GATE-LONG"),
-                _ => unreachable!(),
-            };
-            assert!(gate.contains(&expected), "width={width}: expected {expected:?}: {gate}");
+            assert!(plain.contains("○ GATE"), "width={width}:\n{plain}");
+            let flowing: String = plain.chars().filter(|c| !" \n│├╰▍".contains(*c)).collect();
+            for lane in 1..=7 {
+                assert!(flowing.contains(&format!("STREAM{lane}")), "width={width}:\n{plain}");
+            }
             assert!(
-                plain.lines().any(|line| line.contains("P11")),
+                flowing.contains(&format!("Level{}", depth - 1)),
                 "deep project identity missing at width={width}:\n{plain}"
             );
         }
@@ -1149,24 +1085,20 @@ fn snapshot_escapes_terminal_controls_and_rejects_oversized_geometry() {
 }
 
 #[test]
-fn off_tree_annotations_render() {
+fn links_are_a_status_not_a_place_in_the_tree() {
     let (_, out) = run_snapshot(STATES, &["--width", "200"]);
     let plain = strip_ansi(&out);
-    assert!(plain.contains("⇠ T3") && plain.contains("⇠ T7"), "extra deps beyond the rail get ⇠ chips");
-    assert!(plain.contains("⇠ resync@G1"), "the task note is ink, not dead data");
-
-    let (_, compact) = run_snapshot(STATES, &["--width", "94"]);
-    assert!(
-        strip_ansi(&compact).contains("⇠"),
-        "compact rows preserve relational ink when space exists:\n{compact}"
-    );
+    assert!(!plain.contains("⇠ T3") && !plain.contains("⇠ T7"), "no extra-dep chips:\n{plain}");
+    assert!(!plain.contains("resync@G1"), "a note is not a row:\n{plain}");
+    let (_, out) = run_snapshot(STATES, &["--width", "200", "--select", "T10"]);
+    assert!(strip_ansi(&out).contains("note resync@G1"), "the note is in the details");
 }
 
 #[test]
-fn selected_gate_unrolls_its_fanin() {
+fn a_selected_gate_adds_no_rows() {
     let (_, out) = run_snapshot(STATES, &["--width", "200", "--select", "G1"]);
     let plain = strip_ansi(&out);
-    assert!(plain.contains("holds"), "the unmet input is named as holding the gate:\n{plain}");
+    assert!(!plain.contains("holds"), "inputs are lit and listed, not unrolled:\n{plain}");
 }
 
 #[test]
@@ -1362,4 +1294,58 @@ fn the_view_renders_documents_with_descriptive_fields() {
     d["run"]["purpose"] = serde_json::json!(5);
     let (code, _) = run_snapshot(&d.to_string(), &["--width", "120"]);
     assert_eq!(code, 0, "wrong descriptive types do not break the view");
+}
+
+#[test]
+fn a_delivery_with_its_proof_is_clean_and_every_part_is_optional() {
+    for delivery in [
+        serde_json::json!({}),
+        serde_json::json!({"needs": "approval"}),
+        serde_json::json!({"needs": "merge"}),
+        serde_json::json!({"needs": "install", "merged": "PR #1"}),
+        serde_json::json!({"merged": "abc1234", "installed": "1.2.0"}),
+        serde_json::Value::Null,
+    ] {
+        let mut d = base();
+        d["tasks"][0]["delivery"] = delivery.clone();
+        let (code, findings) = run_check(&d.to_string());
+        assert_eq!((code, findings.len()), (0, 0), "{delivery}: {findings:?}");
+    }
+}
+
+#[test]
+fn a_malformed_delivery_is_e196() {
+    for delivery in [
+        serde_json::json!("merged"),
+        serde_json::json!({"needs": "review"}),
+        serde_json::json!({"merged": 401}),
+        serde_json::json!({"installed": " "}),
+    ] {
+        let mut d = base();
+        d["tasks"][0]["delivery"] = delivery.clone();
+        let (code, findings) = run_check(&d.to_string());
+        assert_eq!(code, 1, "{delivery}");
+        assert_eq!(codes(&findings), ["E196"], "{delivery}: {findings:?}");
+    }
+}
+
+#[test]
+fn a_delivery_that_contradicts_itself_is_w211() {
+    for (state, delivery) in [
+        ("done", serde_json::json!({"needs": "merge", "merged": "PR #1"})),
+        ("done", serde_json::json!({"needs": "install"})),
+        ("done", serde_json::json!({"needs": "install", "merged": "PR #1", "installed": "1.0"})),
+        ("working", serde_json::json!({"merged": "PR #1"})),
+    ] {
+        let mut d = base();
+        if state == "working" {
+            d["tasks"][0]["state"] = serde_json::json!("working");
+            d["tasks"][0]["attempts"][0] = serde_json::json!({"id": "A·a1", "n": 1, "state": "working",
+                "locator": {"pane": "w1:p1"}, "liveness": {"prompt_acknowledged": true}});
+        }
+        d["tasks"][0]["delivery"] = delivery.clone();
+        let (code, findings) = run_check(&d.to_string());
+        assert_eq!(code, 0, "{delivery}: {findings:?}");
+        assert_eq!(codes(&findings), ["W211"], "{delivery}: {findings:?}");
+    }
 }

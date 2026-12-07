@@ -72,12 +72,15 @@ on, or what a retry loop is about to spawn. And when an agent says
 
 - **Shows the whole run at a glance.** Every task, attempt, gate, and
   loop, one line per attempt, drawn like `git log --graph`.
-- **Keeps large programs legible.** Recursive project rows pair a fold caret
-  with an aggregate-state node aligned to their child rail, while dependencies
-  remain free to cross projects.
-- **Shows what can move next.** Queued rows derive `waits ID`, `ready`,
-  `unassigned`, or `needs answer` from ordinary task facts; canceled work
-  stays visible without blocking the rest of the view.
+- **Keeps large programs legible.** Recursive project rows are a fold arrow
+  and a name, with their children's rail hanging from the arrow and their
+  state tallied on the right, while dependencies remain free to cross
+  projects.
+- **Says one thing per task.** `waits A, B` · `unclaimed` · `waits reply` ·
+  `working` · `waits review` · `waits you` · `done` · `merged` · `live` ·
+  `blocked` · `failed` · `canceled`, with the role where someone holds it.
+  `merged` and `live` appear only when the record carries the proof
+  (CONTRACT.md, "Status words").
 - **Keeps history honest.** A retry is a new row with a recorded cause
   (who sent it back, why). Nothing moves backward or repaints.
 - **Separates "the agent said done" from "verified".** Every completion
@@ -86,9 +89,9 @@ on, or what a retry loop is about to spawn. And when an agent says
 - **Shows the future, marked as future.** Work a loop policy will emit
   is drawn in dotted ink, declared by the producer, never guessed by
   the renderer.
-- **Makes gates read like milestones.** A local gate stays with its project;
-  a gate joining workstreams moves to their shared project or the run root,
-  with a state-bearing `N→1 ⋈` join instead of hiding under one input lane.
+- **Keeps gates where they belong.** A local gate stays with its project; a
+  gate joining workstreams moves to their shared project or the run root
+  instead of hiding under one input lane.
 - **Lets you steer from the pane.** One editable message goes to the
   orchestrator through Herdr. Three defaults—Use judgment, Get guidance,
   Snooze—stay flexible, and explicit authority says whether to return a
@@ -148,114 +151,124 @@ happened, in a schema that can't blur "the agent said done" into
 ## The grammar in one screen
 
 ```
-├─● L3 contract freeze        done ◆ verified   12m
-├─✗ L4·a1 impl: gate schema   sent back        10m  builder-2  ✗ operator "err paths untested"
-├↩● L4·a2 impl: gate schema   done ◇ reported   7m  builder-2
-├─◎ L5 impl: renderer core    working          14m  builder-1
-│ ╰┄○ L5r review              (future: on done)
-├─●◎●→⋈ G2 integration gate   waits L5r
+ ▾ 2 Gate schema                        1 working · 1 waiting · 2 done
+ ├ ● L3  contract freeze                done
+ ├ ● L4  gate schema                    done
+ │ ╰↩● try 2 error paths untested       done
+ ├ ✻ L5  renderer core                  working · Writer
+ ╰ ○ G2  integration gate               waits L5
 ```
 
-Gate rows carry state-bearing joins (`●◎●→⋈ G2`) in declared input order;
-narrow panes collapse them to counts and then `N→1`. A gate is a project
-milestone, never a child of whichever input ran last. Moving the cursor
-reveals exact input ids and highlights the edges that justify the selected
-row. Projects recurse through foldable aggregate-state nodes; a cross-project
-dependency stays visible as `⇠` ink without duplicating the task.
+Indent means "belongs to": a group, then its tasks in dependency order, and a
+retry under its task. The mark is the task's own: `●` the work is finished,
+`✻` working, `○` not finished and not being worked, `■` blocked, `✗` failed,
+`×` canceled. A gate is a project milestone, never a child of whichever input
+ran last. Moving the cursor highlights the tasks the selected one takes from
+and feeds. Projects recurse through foldable headers, and a cross-project
+dependency does not duplicate the task.
 
-If a terminal font renders `◎` unevenly, set `DAGR_WORKING_GLYPH=*` for the
-single-cell ASCII working mark.
+In the live view only what is working moves: a working task's mark cycles
+through `· ✢ ✶ ✻ ✽` in the working blue, and the fold arrow of every group
+that holds working work alternates between that blue and its own grey. The
+view redraws at that pace only while such a mark is on screen. `--snapshot`
+draws one fixed frame with `✻`.
+
+If a terminal font renders these unevenly, set `DAGR_WORKING_GLYPH=*` for the
+single-cell ASCII working mark; it also turns the animation off.
 
 ## Layout
 
-One responsive pane with a stable selected-item inspector below the graph:
+One responsive pane with a short selected-item dock below the graph:
 
 - **Below ~146 columns** (the cockpit shown at the top): a full-width trace.
   tig's grammar.
 - **At ~146 columns and up** (the sidecar shown below): trace left and a
   compact attention queue right. lazygit's grammar.
 
-At either width, cursor movement updates a fixed-height inspector without
-moving the graph: four lines from 64 columns up, six below that and eight
-below 40 (title and summary wrap inside it; its height depends on the pane
-width only, never on the selected task). Its rounded, state-colored frame is deliberately distinct
-from graph rails: identity and status live in the top border, task content and
-the most useful operational signal occupy the body, and actor/timing plus
-`model·thinking` live in the bottom border:
+At either width, the dock names the selection on a titled rule (id, actor,
+times) and lists what its row lacks: why it waits or is blocked, progress, the
+note, proof, the model on a narrow pane, and what it comes after and unlocks.
+Text wraps and is never cut. In the live view the dock takes at most a quarter
+of the pane and says `↓ d shows the rest`; `d` shows everything about the
+selection:
 
 ```
-╭─ BUILD·a1 ─────────────────────────────────────────────── ◎ WORKING ─╮
-│ build the API                                                        │
-│ progress 3/7 · handlers                                              │
-╰─ api-dev ────────────────────── 30m… ─────── [sol5.6·max] ───────────╯
+── L5r·a1 · l5-rev · since 15:24 · 38m ─────────────────────────────────
+   progress 2/5 · defaults audit
+   model opus5·max
+   after L5d
+   unlocks G2
 ```
 
-Footer anchors depend only on pane width. A longer duration consumes rail to
-the left without moving `m`, a longer model consumes rail to the right without
-moving its column, and one final rail cell keeps `╯` visibly connected. At
-very narrow widths optional timing disappears before identity or geometry.
+**Header and phases.** Under the title are the start time, the running time,
+the counts that are not zero (working, blocked), rework and ETA, then
+`run.purpose` as one reflowed paragraph. Each top-level project is a phase:
+one section with a fold arrow, its title and its counts, and its
+`description` under the title. The current phase starts open. Finished,
+canceled and not-started phases start folded; a not-started one still shows its
+description and reads `not started · N waiting`. A header whose purpose takes
+at most a third of the pane stays pinned while the graph scrolls; a taller one
+scrolls with the graph, and the first row brings it back (`g` goes to the very
+top; `k` or the wheel there scrolls further up when the purpose fills the
+pane). With details open the purpose shows only when it fits whole. `p` hides
+or shows the purpose and the phase descriptions, also while details are open.
 
-A run that carries `run.purpose` or top-level project descriptions gets a
-summary band under the title: the purpose in one or two lines, then one line
-per phase (top-level project) such as `2. WAITING   Phase 2: UI · after 1 —
-We show saved searches in the sidebar.` The state comes from the same tally
-as the project row: COMPLETE (all done, or done and canceled), RETIRED (all
-canceled), CURRENT (something working, in review, blocked, lost, unverified,
-needing an answer, failed or rejected; or nothing like that, but a task is
-ready or unassigned and every phase it depends on is finished), WAITING
-(nothing like that is happening, and a phase it depends on is unfinished,
-even when some of its own tasks are ready, or none of its open tasks is
-ready or unassigned), EMPTY (no tasks). The band takes at most a third of
-the pane and stays pinned under the title while the graph scrolls; on a
-short pane the purpose goes first, then the phases fold into one line, then
-the band goes, before the graph loses a row. `p` hides or shows it, also
-while details are open.
+**The row above the first phase.** `▾▾` opens every phase and `▸▸` closes
+every phase (keys `e` and `c`). At the right, `[−]` and `[+]` (keys `-` and
+`+` or `=`) step the detail level, which starts at *normal*:
 
-A run that lists its `team` gets a team section: one block per session, in
-record order. An active member (Herdr says working or blocked, or the record
-has a working or review task or attempt for it) shows `role  agent  STATE
-doing`, then `Goal: …`, then `worktree · branch`; the others take one line
-with what they are doing (or their task's description or title). STATE is
-WORKING, BLOCKED, IDLE, DONE or UNKNOWN, from the member's `pane` in Herdr;
-without a live match the record decides. `⚠ record says working` marks a
-member the record shows working while Herdr says idle or done; `⚠ not in
-record` marks a pane Herdr shows working with no working or review task for
-it (never the orchestrator: the member on `run.orchestrator.pane`, else a
-role with the word "lead"). When a member names no `branch`, dagr asks git
-for the branch of its worktree (or of the folder Herdr reports), on its own
-thread, every ten seconds at most. Each git call has a 0.8 s limit; a
-timed-out call ends git. On Windows, where `git` is often a launcher, it
-also ends the real git and anything else git started, through a job object
-where Windows allows one (otherwise only the direct child). On unix the
-folder comes over the socket link: from Herdr's session snapshot, then from
-its pane-updated events when a pane moves. At wide widths the team is a panel under
-the attention queue; in the narrower cockpit it docks above the inspector,
-takes at most a third of the pane, and folds idle members first, then keeps
-one line per active member. It gives way to the detail view and an open
-prompt. `t` hides or shows it. Runs without `team` render as before and
-start no threads.
+- *less*: one entry per task, no phase descriptions, no `after` lines, no
+  purpose, and the team as one line of counts.
+- *normal*: the view described here.
+- *more*: also the description of every open phase, finished and canceled ones
+  included, `after` lines on every task with inputs, and each task's note.
+
+The row stays on screen while the graph scrolls. The level is not remembered
+across restarts.
+
+A run that lists its `team` gets a team section: first who works on what
+(`✻ Writer on A1`, or `Role: doing` for a member with no task, `■` and
+`· blocked` for a blocked one), then `idle: …` naming the rest. A member's
+goal, worktree and branch are in the details of its task. The state comes from
+the member's `pane` in Herdr; without a live match the record decides.
+`⚠ record says working` marks a member the record shows working while Herdr
+says idle or done; `⚠ not in record` marks a pane Herdr shows working with no
+working or review task for it (never the orchestrator: the member on
+`run.orchestrator.pane`, else a role with the word "lead"). When a member
+names no `branch`, dagr asks git for the branch of its worktree (or of the
+folder Herdr reports), on its own thread, every ten seconds at most. Each git
+call has a 0.8 s limit; a timed-out call ends git. On Windows, where `git` is
+often a launcher, it also ends the real git and anything else git started,
+through a job object where Windows allows one (otherwise only the direct
+child). On unix the folder comes over the socket link: from Herdr's session
+snapshot, then from its pane-updated events when a pane moves. At wide widths
+the team is a panel under the attention queue; in the narrower cockpit it docks
+above the inspector, takes at most a third of the pane, and shows counts
+(`2 working · 1 idle`) when the names do not fit. It gives way to the detail
+view and an open prompt. `t` hides or shows it. Runs without `team` render as
+before and start no threads.
 
 **Long text wraps.** dagr wraps text onto the next lines instead of cutting
 it with `…`, so it reads in a narrow, tall pane (a 37-column Herdr side
 column, say). Lines break at spaces; only a word wider than the line is
 broken, never inside a wide character. Continuation lines start under their
-field: a phase under its title, a member's work under the work text, `Goal:`
-text under itself, a task's title under the title. This covers the run
-title and meta line, the banner, the purpose and phase lines, the team
-heading (with the alert status), every member line and its `⚠` flag, task
-rows, attention-queue labels and the inspector. In the cockpit below 96 columns a task row that does
-not fit on one line stacks: id and title first, then its notes (`⇠ …`,
-`✓ …`), then `state · agent · model`, the tree rails carried down beside it.
-At full width a row keeps its columns and wraps a long title, note, model or
-agent inside its own column. The band, the team section and the inspector
-keep their row budgets: wrapping spends rows inside a budget, and only when a
-budget runs out does a line end with `…` (the band keeps the purpose and the
-CURRENT phase whole longest, the team its active members; the `⚠` flag and
-STATE words are never dropped). Each stacked task row also has a few lines
-per part. The key hints in the footer stay on one line and are shortened, not
-wrapped: they are hints, and `?` lists every key. In the sidecar a run with a
-team gets a right column of a third of the pane (at least 48 columns), so
-goals and paths have room.
+field: a phase's counts under its title, a task's title under the title. This
+covers the run title and figures, the banner, the purpose and phase
+descriptions, the team, task rows, attention-queue labels and the inspector.
+
+**One row per piece.** A task row is the rail, mark, id and title, with its
+status and model in two columns on the right. Title, status and model each
+wrap inside their own column; nothing is cut. A status also says what the
+state adds (`→ who unblocks it`, `12m silent`, `⚠ pane gone`). A working task
+names its finished inputs on a dim `after …` line under the title. Notes,
+criteria, estimates and evidence are in the details. Session names are not in
+the tree: a status names the team role. At 75 columns or less the model leaves
+the row for the details; below 28 the status moves under the title.
+
+The key hints in the footer wrap onto more lines when they do not fit on one; a
+narrower pane gets fewer of them, never a key without its label, and `?` lists
+every key. In the sidecar a run with a team gets a right column of a third of
+the pane (at least 48 columns).
 
 Live team state comes from Herdr's socket link where it is connected (unix).
 On Windows, and whenever the link is down, dagr runs `herdr agent list`
@@ -313,6 +326,22 @@ The team heading shows `alerts on · 2 sent · last 22:10 stopped f7274e`, or
 `alerts: no orchestrator` when the run names none. Without the flag nothing
 changes.
 
+**Pane names flash while their agent works.** The same view, and only while it
+holds the alert lease, renames each team pane whose member the team block
+shows as working: the label alternates about once a second between
+`🔵 T7 · <label>` and `⚫ T7 · <label>` (`T7` is the team entry's `task`;
+without one just the dot). Both dots are two columns wide, so nothing shifts.
+The exact label comes back as soon as the agent stops and when the view quits;
+a pane that had no label is cleared again. If someone else renames a flashing
+pane, that new label is the one kept. It uses `herdr pane list` once a tick,
+then one `herdr pane rename` per working pane, all off the drawing path; a
+tick is skipped, never queued, while Herdr is slow, and with nothing working
+there are no calls after the
+first `pane list`, which looks for marks left behind. A view that is killed (its pane closed) cannot restore:
+the next view holding the lease takes either dot off when it starts. Outside
+Herdr with no `--herdr-session`, without `--alert-lead` and in `--snapshot`,
+no pane is renamed.
+
 Press `d` for a focus-plus-context view of the selected node's
 direct inputs and outputs; the complete detail body scrolls independently below
 it. Press `d` or `esc` to return to the exact graph position.
@@ -342,7 +371,8 @@ The basics: `j/k` move (`g/G` jump to the ends, `ctrl-d/u` half-page),
 `tab` cycles the attention queue, `enter` focuses the selected
 attempt's herdr pane, `d` opens its causal neighborhood and full scrollable
 detail card, `m` opens the orchestrator message composer,
-`r` reloads, `p` hides or shows the purpose and phase band, `t` hides or
+`e` and `c` open and close every phase, `-` and `+` step the detail level,
+`r` reloads, `p` hides or shows the purpose and phase descriptions, `t` hides or
 shows the team, `?` opens help,
 and `q` quits. In the composer, `tab` cycles
 Use judgment / Get guidance / Snooze, `ctrl-t` changes authority, and all
@@ -350,15 +380,14 @@ text remains editable. An adjacent `actions.json` can replace or add a few
 prompt starters without code or onboarding. Model, reasoning, and multi-agent
 requests remain ordinary text.
 
-Big runs get noisy, so the tree folds and zooms. `←` replaces the branch
-under the cursor with one `▸ N items` aggregate row; it keeps blocked,
-lost, review, unverified, working, queued, failed, canceled, and done counts, so folding never
-buries an alarm. `→` unfolds, and on an open branch it zooms: the
-subtree takes over the pane with a breadcrumb up top, and anything
-outside that still needs eyes shows as a `+n need eyes outside`
-counter, so zooming can't hide trouble either. `z` folds everything
-that has settled, in one press. `esc` backs out of details, help, picker,
-search, and zoom before it ever quits.
+Big runs get noisy, so the tree folds and zooms. `←` folds the branch under
+the cursor into its title line, which keeps the counts of what is inside, so
+folding never buries an alarm. `→` unfolds, and on an open branch it zooms:
+the subtree takes over the pane with a breadcrumb up top, and anything outside
+that still needs eyes shows as a `+n need eyes outside` counter, so zooming
+can't hide trouble either. `z` folds everything that has settled, in one press.
+`esc` backs out of details, help, picker, search, and zoom before it ever
+quits.
 
 Finding things is quick too: `f` opens a file picker that lists your
 recent runs first and scans nearby folders in the background, so
@@ -366,12 +395,13 @@ switching runs is a few keystrokes, not a filesystem crawl. `/` filters
 rows by id, name, or agent as you type, `n/N` walk the matches, and `y`
 copies the selected row id to your clipboard.
 
-The mouse works too: click a trace row or a queue item to select it,
-click the inspector for details, click a `▸` chip to unfold it,
-double-click a row to zoom into it, scroll to move the cursor (or the open
-detail card), and drag across anything to select text,
-which lands on your clipboard when you let go. The message action in the
-focus card is clickable; Enter remains the deliberate submission step.
+The mouse works too. A click selects a trace row or a queue item. A
+double-click opens or closes what is under it (a phase its tasks, a task its
+details), and a second one reverses it. One click is enough on a fold arrow and
+on `▾▾`, `▸▸`, `[−]` and `[+]`. The mouse never zooms. Scroll to move the
+cursor (or the open detail card), and drag across anything to select text,
+which lands on your clipboard when you let go. The message action in the focus
+card is clickable; Enter remains the deliberate submission step.
 Legacy v1/v2 action data remains readable but has no key binding or execution
 path.
 

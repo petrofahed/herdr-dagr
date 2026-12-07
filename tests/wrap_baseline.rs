@@ -1,10 +1,12 @@
-//! Wrapping must not touch a frame where everything already fits: these
-//! records render byte-identical to v0.4.0 (b4f5cfd) at wide widths. The
-//! hashes are FNV-1a of `dagr view --snapshot --width N` output captured
-//! from b4f5cfd in CI, for every record × width (100, 120, 146, 160, 200)
-//! whose old frame had no `…`: 32 frames. Example 09 is left out (its team
-//! widens the sidecar by design), and so is `samples/states.json` (every
-//! one of its old frames cut something).
+//! Frames where everything fits are pinned, so a change to them is always
+//! deliberate: every record × width (100, 120, 146, 160, 200) whose v0.4.0
+//! frame had no `…`: 32 frames. Example 09 is left out (its team widens the
+//! sidecar by design), and so is `samples/states.json` (every one of its old
+//! frames cut something).
+//!
+//! The hashes are FNV-1a of the whole `dagr view --snapshot --width N` output,
+//! colour codes included. Re-pinned for the readable greys, and again for the
+//! piece rows (state and model in two right columns, no session name).
 
 use std::process::Command;
 
@@ -44,44 +46,44 @@ fn snapshot(doc: &str, width: usize) -> Vec<u8> {
     out.stdout
 }
 
-/// (record, width, FNV-1a of the v0.4.0 snapshot)
+/// (record, width, FNV-1a of the snapshot)
 const IDENTICAL: &[(&str, usize, u64)] = &[
-    ("01", 100, 0xf180f6b0e91e08bd),
-    ("01", 120, 0x875e1b0731f56af4),
-    ("01", 146, 0x85b18c676497eb34),
-    ("01", 160, 0xb0b16e95cd6fbba0),
-    ("01", 200, 0x3cc06c258383fd30),
-    ("02", 100, 0x23d331ecb8c181f2),
-    ("02", 120, 0x81db2a0cda879c7b),
-    ("02", 146, 0xf0147d66894398ef),
-    ("02", 160, 0x98b6f72494131ae7),
-    ("02", 200, 0xcefab15c8b3ece87),
-    ("03", 120, 0x662865fc7514ee83),
-    ("03", 146, 0x68362fbbe0a822c9),
-    ("03", 160, 0xd643714f74d29c51),
-    ("03", 200, 0x0e336cda186bd7f1),
-    ("04", 120, 0xbe299decde69ede0),
-    ("04", 146, 0x37e6911c84677e10),
-    ("04", 160, 0x256f69a86af04edc),
-    ("04", 200, 0xe5c8c5db617911ec),
-    ("05a", 120, 0x467605400b0fd24a),
-    ("05a", 146, 0x598ab7bf2a3948eb),
-    ("05a", 160, 0xec5e15c307e8367f),
-    ("05a", 200, 0x1079b0076d301b4f),
-    ("05b", 146, 0x371a5e63d27f930b),
-    ("05b", 160, 0x51c9b2171d33be0f),
-    ("05b", 200, 0x63f517a216ce911f),
-    ("06", 120, 0x5047627169194ed6),
-    ("07", 146, 0x27aaf43e08fb6f2e),
-    ("07", 160, 0x13c00aed83c4554a),
-    ("07", 200, 0xa0bbec3a92ac3d9a),
-    ("08", 120, 0xc0e6c24b2d4be870),
-    ("08", 200, 0x06957b34168f3724),
-    ("run", 120, 0xedf8d2263ca7cb90),
+    ("01", 100, 0x8afba3dca7c5875f),
+    ("01", 120, 0xde369a2ca65ea1c4),
+    ("01", 146, 0x40815917d96681da),
+    ("01", 160, 0x73ab903e12dfcc8a),
+    ("01", 200, 0x74eb9fdc3e6f6dca),
+    ("02", 100, 0x10f5dc25f107e2b1),
+    ("02", 120, 0x063bbb54e4c15716),
+    ("02", 146, 0xf0bd0e0a5c8f9bf5),
+    ("02", 160, 0x8d7a3955653ad571),
+    ("02", 200, 0x0bebd76764316761),
+    ("03", 120, 0xaccb4aeadc1eb0a4),
+    ("03", 146, 0x14f75f9e3b427ded),
+    ("03", 160, 0xfa6b41f619910211),
+    ("03", 200, 0x60cf3b3fb8129f21),
+    ("04", 120, 0x8c77b01ad70f5cc2),
+    ("04", 146, 0x3fc3a4ce2ded1f5d),
+    ("04", 160, 0x0e4904f129447589),
+    ("04", 200, 0x5e095c08f40d6df9),
+    ("05a", 120, 0xb0b00de2b72ac21e),
+    ("05a", 146, 0xe5be0a294fe60044),
+    ("05a", 160, 0xf75ff59f7059f99c),
+    ("05a", 200, 0x124d9ab1b439713c),
+    ("05b", 146, 0x8af54069d749af1d),
+    ("05b", 160, 0xb26d8c91c6d37171),
+    ("05b", 200, 0xbf929259e9ee3a81),
+    ("06", 120, 0x5fcf8ab166da9c37),
+    ("07", 146, 0x83213cd72b5c73da),
+    ("07", 160, 0xd0a010365816bf8a),
+    ("07", 200, 0x1ecbdb4ceeebf98a),
+    ("08", 120, 0xd97a7eaddb964898),
+    ("08", 200, 0xcc09b24276ed5c7e),
+    ("run", 120, 0x44592dd9f1f40079),
 ];
 
 #[test]
-fn frames_that_fit_render_byte_identical_to_v040() {
+fn frames_that_fit_render_byte_identical_to_the_baseline() {
     let mut changed = Vec::new();
     for (name, width, want) in IDENTICAL {
         let doc = RECORDS.iter().find(|(n, _)| n == name).expect("record").1;

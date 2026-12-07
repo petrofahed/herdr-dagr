@@ -186,8 +186,12 @@ common parent. Omit `project` only for genuinely run-level work.
 Start coarse: declare the useful project skeleton, immediate work, and
 meaningful gates. Add discovered tasks as they become relevant; publish
 operator-visible work, not every internal agent, tool, or runtime step.
-Dagr derives queued-row `waits`, `ready`, `unassigned`, and `needs answer`
-from `deps`, `owner`/`actor`, and `kind`; never encode those as extra fields.
+Dagr derives a queued row's `waits A, B`, `unclaimed`, `waits reply` and
+`waits you` from `deps`, `inputs`, `kind` and the attempt's `assignment` and
+`receipts`; never encode those words as states. What a finished task still
+needs goes in `delivery` (`needs: approval|merge|install`), and only
+`delivery.merged` (a PR or commit) or `delivery.installed` (a version) makes
+it read `merged` or `live` — write them when you have the proof, not before.
 
 ### Say what the run and each phase is for, and who is on the team
 
@@ -210,9 +214,9 @@ session working on the run:
 ]
 ```
 
-`dagr view` shows the purpose and one line per top-level project (number,
-derived state, title, description) under the title, and a team section
-with each member's live Herdr state, flagging where it and the record disagree.
+`dagr view` shows the purpose under the title, one section per top-level
+project (title, task counts, description) and a team section: who works on
+what, then who is idle, flagging where Herdr and the record disagree.
 
 Every member needs a `role`. `task` must name a task in this run, and two
 members never share a `pane`; leave `pane` out for a session without one.
@@ -310,17 +314,15 @@ differs from the dependency set:
 
 Declare gate inputs in the intentional human reading order, and keep the
 whole `tasks` array intentional too: dagr preserves declaration order for
-attempt-less siblings and for the gate's state-bearing join strip. Do not
+attempt-less siblings and for the inputs a gate's `waits` names. Do not
 rename ids for sorting, attach the gate to one lane as a layout workaround,
 or add a synthetic "join" task. Declare the truthful fan-in. A gate with
 `project` is a milestone in that project; without one, dagr places it at the
 nearest project shared by all inputs. Therefore a gate local to `API` stays
 inside `API`, a gate joining `API` and `UI` lives in their parent `APP`, and a
 gate joining unrelated top-level projects is a run-level milestone. Input
-attempt timestamps never choose its parent. Each direct input renders as
-`○` waiting, `◎` working, or `●` satisfied (plus the normal
-blocked/review/failure marks). On narrow panes it aggregates those marks; a
-selected gate still reveals the exact input ids.
+attempt timestamps never choose its parent. While it waits, a gate names
+every unfinished input; selecting it highlights them.
 
 Prefer an explicit `project` when the organizational ownership is known;
 omit it when inference from input homes is the truthful answer. Never add a
@@ -402,7 +404,7 @@ log; chat prose is not.
 
 ### Answer a question (settle a task by directive)
 
-A queued `question` whose dependencies are done appears as `needs answer` in
+A queued `question` whose dependencies are done appears as `waits you` in
 the attention queue; the producer declares no separate readiness field.
 A directive event alone cannot settle a task — task state is a
 projection over **attempts**, so the human's answer needs an

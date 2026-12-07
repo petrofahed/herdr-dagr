@@ -48,10 +48,10 @@ dependency edges cross project boundaries visibly.
 
 Project hierarchy answers “where is this shown?”; task dependencies answer
 “what does this block?”. They are deliberately orthogonal. A cross-project
-dependency is rendered as an off-tree `⇠` edge, not as false visual
-containment. Project rows carry an aggregate-state node aligned with the rail
-into their children, and summarize attention in their descendants. The
-adjacent fold caret is a scope control, not a task-state glyph.
+dependency never moves the task: it shows in the task's status, its `after`
+line and its details, not as false visual containment. A project row is a fold arrow and a name: the rail into its
+children hangs from the arrow, and the row summarizes attention in its
+descendants. The arrow is a scope control, not a task-state glyph.
 
 ### 1. Task — the work item
 
@@ -63,6 +63,11 @@ Stable identity, independent of any attempt at it.
 - `state` — projection over its attempts: `queued · working · review ·
   blocked · done · failed · rejected · canceled · settled_unverified`.
 - `deps` — see §3.
+- `delivery` — optional, separate from `state`: what a finished task still
+  needs and the proof of what it has. Every part is optional:
+  `{"needs": "approval" | "merge" | "install", "merged": "<PR or commit>",
+  "installed": "<version>"}`. See "Status words" below; dagr never infers
+  delivery from anything else.
 - Why: universal gap #1. Without this, "the agent finished" and "this
   attempt finished" are the same sentence. A retry must not move a task
   backward; it opens a new attempt.
@@ -90,6 +95,27 @@ attempt state exist, `blocked`/`review` on the task **outrank** the
 attempt's `working`/`queued` for display — a blocked task with a working
 attempt is blocked first.
 
+**Status words (normative).** Each task shows one of these:
+
+| shown | when |
+|---|---|
+| `waits A, B` | queued, with an input (`deps` and `inputs` alike) not `done`; every such input is named |
+| `unclaimed` | queued, can start, no assignment |
+| `waits reply · <Role>` | the latest attempt has an `assignment` that no receipt accepts |
+| `working · <Role>` | working, or queued with an accepted assignment |
+| `waits review · <Role>` | state `review`; the role is the task's `owner` |
+| `waits you` | state `review` owned by `owner` or `you`, a queued `question`, or `delivery.needs: "approval"` |
+| `done` | state `done`; `done · waits merge` with `delivery.needs: "merge"` |
+| `merged` | `done` with `delivery.merged`; `merged · waits install` with `delivery.needs: "install"` |
+| `live` | `done` with `delivery.installed`, and `needs` not `merge` or `install` |
+| `blocked`, `failed`, `canceled` | as the state says (`rejected` shows `failed`) |
+
+`lost` and `unverified` keep their own words. `<Role>` is the `team` member
+whose `agent` or `role` is the actor's name, else the member on the attempt's
+locator pane, else the name itself. The mark in front of a task is its own:
+`●` the work is finished (done, merged, live), `✻` working, `○` not finished
+and not being worked, `■` blocked, `✗` failed, `×` canceled, `?` lost.
+
 ### 2. Attempt — one try at a task
 
 - `id` — `task·aN` style; attempts are **records, not a counter**.
@@ -104,6 +130,11 @@ attempt is blocked first.
   studied all ended up hand-rolling duration analytics from timestamps
   retrofitted into prose).
 - `outcome` + `evidence` — see §4.
+- `assignment`, `receipts` — optional. `assignment` is the work as sent:
+  `{"id", "version", "delivery_id", "recipient": {"session_id"}}`. It is
+  accepted once `receipts[]` holds `{"accepts": true, "assignment_id",
+  "version", "delivery_id", "recipient_session"}` with exactly those four
+  values; a receipt for an earlier version or delivery does not count.
 - `progress` — optional sub-node progress (`3/7 files`, free-text step): in
   one studied orchestrator session a 35-minute stall was invisible because
   "working" was one opaque state with no intra-node progress at all.
@@ -113,25 +144,24 @@ attempt is blocked first.
 
 ### 3. Dependencies, gates, promotion
 
-- `deps` — list of task IDs (`»` forward references in the rail; extra-dep
-  `⇠` annotations off the primary tree).
-- **Readiness is derived, not authored.** A queued task renders `waits ID`
-  until every dependency is `done`; then it renders `ready` when assigned,
-  `unassigned` without an owner/actor, or `needs answer` when its kind is
-  `question`. A canceled dependency remains unmet; cancel or redirect its
+- `deps` — list of task IDs. The status names every unfinished one, and the
+  details list them all.
+- **Readiness is derived, not authored.** A queued task renders `waits A, B`
+  until every input is `done`; then `unclaimed`, until an assignment says who
+  was given it (an `owner` alone is not one), or `waits you` when its kind is
+  `question`. A canceled input remains unmet; cancel or redirect its
   dependents rather than treating withdrawal as success.
 - **True sequential work uses `deps`.** For attempt-less siblings with the
   same dependency position, task declaration order is the display tiebreak.
-- **Fan-in sets are first-class**: a gate's `inputs` carry per-input live
-  state so the gate row can render `●◎●→◎ G2` and name its blocker
-  (`waits L5`).
+- **Fan-in sets are first-class**: a gate waits on its `inputs` as well as
+  its `deps`, and its status names every one still unfinished.
 - **Gates are milestones, not lane children.** A gate with `project` is drawn
   at that project. Without one, its scope is the nearest project shared by
   all inputs; inputs from unrelated top-level projects place it at the run
-  root. An input's attempt history never changes this placement. The gate
-  row is a boundary with a state-bearing `N→1 ◎` join; selecting it reveals
-  exact inputs. A retry may follow an earlier attempt of the same gate, but
-  a gate never inherits ownership from whichever input ran last.
+  root. An input's attempt history never changes this placement. A gate row
+  reads like any task: its own mark and status. A retry may follow an earlier
+  attempt of the same gate, but a gate never inherits ownership from
+  whichever input ran last.
 - **Promotion is an event, not an inference**: the producer emits a
   `promoted` event naming the `task` when a fan-in completes (v1 carries
   the completing gate in `detail`; a typed `by_completion_of` field is a
@@ -288,7 +318,8 @@ sentence saying what this project or phase does). Parent edges must be acyclic.
 canceled|settled_unverified`) · `deps[]` (task ids) · `inputs[]` (gates: fan-in set,
 defaults to `deps`) · `unblock` (blocked: who) · `note` · `criteria` · `policy` ·
 `attempts[]` · `description` (one plain sentence saying what the assignment
-does, "in plain words").
+does, "in plain words") · `delivery {needs: approval|merge|install, merged,
+installed}` (§1).
 
 **Attempt** — `id*` (globally unique, `T·aN` style) · `n*` (1-based, unique
 in task) · `cause {type: initial|sent_back|gate_failed|followup|superseded,
@@ -299,7 +330,9 @@ done|failed|rejected|settled_unverified|lost`) · `started_at`/`ended_at` ·
 reason}` (required when state is terminal; `result` must equal `state`;
 missing `evidence` renders as `!`) · `progress {done, total, note}` ·
 `liveness {prompt_acknowledged, last_output_at, queued_input}` ·
-`chain_key` (optional chained content identity).
+`chain_key` (optional chained content identity) · `assignment {id, version,
+delivery_id, recipient {session_id}}` and `receipts[] {accepts,
+assignment_id, version, delivery_id, recipient_session}` (§2).
 
 **Policy** — `rounds_max` · `gate_cmd[]` (inert producer metadata) ·
 `futures[]`. **Future** — `on* (pass|fail)` · `streak` (default 1) ·
@@ -325,32 +358,30 @@ The descriptive fields (`run.purpose`, `projects[].description`,
 `tasks[].description`, `team`) are display text, never executed. They were
 in use before the contract named them, so a wrong JSON type in them is a
 specific finding (E190/E191/E194) rather than an E001 that loses the whole
-document. `null` reads as absent. When a run has `run.purpose` or a
-top-level project `description`, `dagr view` draws a summary band under the
-title: the purpose (two lines at most) and one line per top-level project,
-numbered in record order, with a state derived from its tasks (COMPLETE,
-RETIRED, CURRENT, WAITING, EMPTY) and its description. Runs without these
+document. `null` reads as absent. `dagr view` draws `run.purpose` under the
+title as one reflowed paragraph, and each top-level project as a phase: one
+section with its title, the counts of its tasks and its `description`.
+Finished, canceled and not-started phases start folded. Runs without these
 fields render as before.
 
-When a run has `team`, `dagr view` draws a team section: per member its
-role, agent, live state (WORKING, BLOCKED, IDLE, DONE, UNKNOWN), `doing`,
-and for an active member its `goal` and `worktree · branch`. Live state
-matches `team[].pane` to Herdr's agent panes: over the socket link on unix,
-and through a `herdr agent list` poller on Windows or when the link is down.
-Without a match the record decides: a member whose role or agent is the
-`actor` of a working attempt, or the `owner` of a working or review task
-with no working attempt, shows WORKING. The view flags `⚠ record says
-working` (the record says working, Herdr says idle or done) and `⚠ not in
-record` (Herdr says working, the record has no working or review task for
-the member; never for the orchestrator, the member on
-`run.orchestrator.pane`, else one whose role contains the word "lead").
-Like every Herdr hint, these never change task state. A missing `branch` is
-read from git for the member's `worktree` (or Herdr's folder for its pane),
-with a 0.8 s limit per call; a timed-out call ends git, and on Windows also
-every process it started (the real git behind a `git` launcher) through a
-job object where Windows allows one, otherwise only the direct child. Over
-the socket link that folder comes from the session snapshot and follows
-Herdr's `pane.updated` events.
+When a run has `team`, `dagr view` draws a team section: who works on what (the
+member's role and its task, else its `doing`), then the idle ones by name; a
+member's `goal` and `worktree · branch` are in the details of its task. Live
+state matches `team[].pane` to Herdr's agent panes: over the socket link on
+unix, and through a `herdr agent list` poller on Windows or when the link is
+down. Without a match the record decides: a member whose role or agent is the
+`actor` of a working attempt, or the `owner` of a working or review task with
+no working attempt, counts as working. The view flags `⚠ record says working`
+(the record says working, Herdr says idle or done) and `⚠ not in record` (Herdr
+says working, the record has no working or review task for the member; never
+for the orchestrator, the member on `run.orchestrator.pane`, else one whose
+role contains the word "lead"). Like every Herdr hint, these never change task
+state. A missing `branch` is read from git for the member's `worktree` (or
+Herdr's folder for its pane), with a 0.8 s limit per call; a timed-out call
+ends git, and on Windows also every process it started (the real git behind a
+`git` launcher) through a job object where Windows allows one, otherwise only
+the direct child. Over the socket link that folder comes from the session
+snapshot and follows Herdr's `pane.updated` events.
 
 **Alerts to the Lead (opt-in).** `dagr view --alert-lead` (or
 `DAGR_ALERT_LEAD=1`) makes the view a read-only PM for the orchestrator. It
@@ -436,6 +467,14 @@ the member whose agent is `run.orchestrator.agent`, or the Lead found by
 role). Alerts never reach a worker, and the run file is never written.
 `--snapshot` never sends.
 
+The lease holder also marks working panes: while the team section shows a
+member as working, its `team[].pane` label alternates between
+`🔵 <task> · <label>` and `⚫ <task> · <label>` (the member's `task`, omitted
+when it has none), through `herdr pane rename`. The previous label is restored
+when the member stops and when the view quits, and a pane found with either
+mark is cleaned when a holder starts. This is a Herdr display change only:
+nothing is written to the run.
+
 **v1/v2 migration:** none required for reading. Write `"dagr": 3` for new
 documents. Add `run.orchestrator` to enable messages, and omit legacy
 top-level `actions`; the pane never executes them in any readable version.
@@ -462,7 +501,8 @@ E181 attempt ends before it starts · E190 `team` is not an array · E191 team
 member is not an object · E192 team member without a nonblank `role` · E193
 team `task` names an unknown task · E194 a descriptive field (`run.purpose`,
 a `description`, a team member field) is not a string · E195 team `pane` is
-blank or terminal-unsafe.
+blank or terminal-unsafe · E196 `delivery` is not an object, a part of it is
+not a nonblank string, or `needs` is not `approval|merge|install`.
 
 Warnings (exit 0, or 1 with `--strict`): W100 no `generated_at` · W101
 `run.purpose` over two lines or 280 characters (line breaks not counted) ·
@@ -475,7 +515,9 @@ timestamps · W204 working attempt without locator · W205 blocked without
 unblock owner · W206 n>1 without cause · W207 events out of order · W208
 working attempt with no populated liveness field · W209 settled task
 with an attempt still working (unfenced stale attempt) · W210 `review`
-task with no attempts (reviewing nothing).
+task with no attempts (reviewing nothing) · W211 `delivery` contradicts
+itself (a merge still needed but proven, an install awaited without a merge
+proof or already proven, or proof on a task that is not `done`).
 
 ## Admission and display bounds
 
