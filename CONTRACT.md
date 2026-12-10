@@ -68,10 +68,12 @@ Stable identity, independent of any attempt at it.
   `{"needs": "approval" | "merge" | "install", "merged": "<PR or commit>",
   "installed": "<version>"}`. See "Status words" below; dagr never infers
   delivery from anything else.
-- `pr` — optional: the open pull request the task's work is in, `#<digits>`
-  or an `https://` URL. The view names it `PR #n` (a URL ending in
-  `/pull/<n>` shows as `#n`, any other as written) until `delivery.merged`
-  is set; the details always give it in full.
+- `pr` — optional: the open pull request the task's work is in, `#<n>`
+  or an `https://` URL; spaces around it are ignored. Rows and team lines
+  show a short label until `delivery.merged` is set: `PR #n` for `#<n>` and
+  for an `https://` URL whose path has `/pull/<n>` (then the end, `/`, `?`
+  or `#`; n > 0), else `PR ↗` (an `http://` URL too). The details always
+  give it in full.
 - Why: universal gap #1. Without this, "the agent finished" and "this
   attempt finished" are the same sentence. A retry must not move a task
   backward; it opens a new attempt.
@@ -119,9 +121,10 @@ whose `agent` or `role` is the actor's name, else the member on the attempt's
 locator pane, else the name itself. The mark in front of a task is its own:
 `●` the work is finished (done, merged, live), `✻` working, `○` not finished
 and not being worked, `■` blocked, `✗` failed, `×` canceled, `?` lost.
-A task with `pr` and no `delivery.merged` shows `· PR #n` after its words,
-on its own row only (not on its tries). It is the first part a narrow pane
-drops, together with the model column; the details keep it.
+A task with `pr` and no `delivery.merged` shows `· PR #n` (or `· PR ↗`)
+after its words, on its own row only (not on its tries). It is the first
+part a narrow pane drops, together with the model column; the details keep
+it.
 
 ### 2. Attempt — one try at a task
 
@@ -372,8 +375,9 @@ Finished, canceled and not-started phases start folded. Runs without these
 fields render as before.
 
 When a run has `team`, `dagr view` draws a team section: who works on what (the
-member's role and its task, else its `doing`, then `· PR #n` while the
-member's `task` has an unmerged `pr`: `Writer on W2 · PR #42`), then the idle
+member's role and its tasks, else its `doing`, then `· PR #n` when every
+task on the line has the same unmerged `pr`: `Writer on W2 · PR #42`; a
+pane too narrow for it on a row drops it here too), then the idle
 ones by name; a member's `goal` and `worktree · branch` are in the details of
 its task. Live state matches `team[].pane` to Herdr's agent panes: over the
 socket link on unix, and through a `herdr agent list` poller on Windows or
@@ -527,7 +531,8 @@ with an attempt still working (unfenced stale attempt) · W210 `review`
 task with no attempts (reviewing nothing) · W211 `delivery` contradicts
 itself (a merge still needed but proven, an install awaited without a merge
 proof or already proven, or proof on a task that is not `done`) · W212
-`pr` is neither `#<digits>` nor an `https://` URL (it is shown as written).
+`pr` is neither `#<n>` (n > 0, so `#0` warns) nor an `https://` URL (it is
+shown as `PR ↗`).
 
 ## Admission and display bounds
 

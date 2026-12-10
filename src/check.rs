@@ -526,7 +526,7 @@ pub fn check(doc: &Doc) -> Report {
             None | Some(serde_json::Value::Null) => {}
             Some(serde_json::Value::String(s)) if !s.trim().is_empty() => {
                 if !pr_shape_ok(s) {
-                    warn!("W212", format!("{tp}.pr"), "task {tid}: pr {:?} is neither #<digits> nor an https:// URL — shown as written", s);
+                    warn!("W212", format!("{tp}.pr"), "task {tid}: pr {:?} is neither #<n> nor an https:// URL — the row shows PR {PR_ELSEWHERE}, the details the text", s);
                 }
             }
             Some(serde_json::Value::String(_)) => err!("E197", format!("{tp}.pr"), "task {tid}: pr is blank — omit it or name the PR"),

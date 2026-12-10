@@ -1707,8 +1707,9 @@ fn queue_panel_lines(scene: &Scene, qw: usize, capped: bool) -> (Vec<String>, Ve
 const TEAM_INDENT: usize = 7;
 
 /// `✻ Writer on K1`, with what is wrong about it. A member the record gives
-/// no task says what it is doing instead.
-fn team_entry(m: &MemberView) -> Vec<Seg> {
+/// no task says what it is doing instead. The tasks' open PR follows where
+/// the pane is wide enough for it on a row too.
+fn team_entry(m: &MemberView, w: usize) -> Vec<Seg> {
     let (mark, color) = match m.state {
         "working" | "blocked" => (style::state_glyph(m.state), style::state_color(m.state)),
         // busy by the record only
@@ -1723,7 +1724,7 @@ fn team_entry(m: &MemberView) -> Vec<Seg> {
     } else if !m.work.is_empty() {
         segs.push(Seg(format!(": {}", m.work), Style::fg(style::MUTED)));
     }
-    if let Some(pr) = &m.pr {
+    if let Some(pr) = m.pr.as_ref().filter(|_| w >= PR_FROM) {
         segs.push(Seg(format!(" · PR {pr}"), Style::fg(style::MUTED)));
     }
     if m.state == "blocked" {
@@ -1792,7 +1793,7 @@ pub(crate) fn team_section(team: &TeamView, w: usize, budget: usize, less: bool)
         team.members.iter().filter(|m| !m.active).map(|m| m.role.as_str()).collect();
     let muted = |text: String| Seg(text, Style::dim(style::MUTED));
     if !less {
-        let mut items: Vec<Vec<Seg>> = active.iter().map(|m| team_entry(m)).collect();
+        let mut items: Vec<Vec<Seg>> = active.iter().map(|m| team_entry(m, w)).collect();
         let tail = team_tail(team);
         match items.first_mut() {
             Some(first) => *first = with_tail(std::mem::take(first), tail),
@@ -1809,7 +1810,7 @@ pub(crate) fn team_section(team: &TeamView, w: usize, budget: usize, less: bool)
     }
     let mut head = match active.as_slice() {
         [] => Vec::new(),
-        [only] => team_entry(only),
+        [only] => team_entry(only, w),
         many => {
             let flagged = many.iter().filter(|m| m.flag.is_some()).count();
             let mut segs = vec![Seg(format!("{} working", many.len()), Style::fg(style::TEXT))];
@@ -3596,8 +3597,65 @@ pub(crate) mod tests {
             [" team  ✻ Writer on W1 · PR #42", "       idle: Editor, Shipper"]
         );
         let pr = |role: &str| view.members.iter().find(|m| m.role == role).unwrap().pr.clone();
-        assert_eq!(pr("Editor").as_deref(), Some("#7"));
+        assert_eq!(pr("Editor"), None, "an idle line names no task, so no PR");
         assert_eq!(pr("Shipper"), None, "a merged task has no open PR");
+    }
+
+    #[test]
+    fn a_team_line_shows_only_the_pr_of_the_tasks_it_names() {
+        let working = |id: &str, actor: &str, pr: Option<&str>| {
+            let mut t = serde_json::json!({"id": id, "title": id, "kind": "impl", "state": "working",
+                "attempts": [{"id": format!("{id}·a1"), "n": 1, "state": "working", "actor": actor}]});
+            if let Some(pr) = pr {
+                t["pr"] = pr.into();
+            }
+            t
+        };
+        let doc: Doc = serde_json::from_value(serde_json::json!({
+            "dagr": 3,
+            "run": {"id": "names"},
+            "tasks": [
+                {"id": "T1", "title": "T1", "kind": "impl", "state": "queued", "pr": "#1"},
+                working("T2", "b-1", None),
+                working("T3", "c-1", Some("https://git.example.com/acme/demo/pull/3/files")),
+                working("T4", "c-1", Some("#3")),
+                working("T5", "d-1", Some("#5")),
+                working("T6", "d-1", Some("#6"))
+            ],
+            "team": [
+                {"role": "B", "agent": "b-1", "task": "T1"},
+                {"role": "C", "agent": "c-1"},
+                {"role": "D", "agent": "d-1"}
+            ]
+        }))
+        .unwrap();
+        let view = team::view(&doc, &Live::default()).unwrap();
+        assert_eq!(
+            plain_lines(&team_section(&view, 120, 9, false)),
+            [" team  ✻ B on T2", "       ✻ C on T3, T4 · PR #3", "       ✻ D on T5, T6"],
+            "B's own task T1 is not on its line; D's two tasks have two PRs"
+        );
+        // too narrow for a PR on a row, too narrow on the team line
+        let narrow = plain_lines(&team_section(&view, 30, 9, false)).join("\n");
+        assert!(narrow.contains("C on T3, T4") && !narrow.contains("PR"), "{narrow}");
+    }
+
+    #[test]
+    fn a_pr_without_a_number_takes_one_short_label_and_the_details_take_it_in_full() {
+        let mut raw = pr_raw();
+        raw["tasks"][0]["pr"] = " #42 ".into();
+        let doc: Doc = serde_json::from_value(raw).unwrap();
+        let scene = model::build(&doc, None, None, None, &model::ViewOpts::default());
+        let l1 = plain_lines(&drawn(&scene, &task_key(&scene, "L1"), 120, false));
+        assert_eq!(l1.len(), 1, "{l1:#?}");
+        assert!(l1[0].contains("unclaimed · PR ↗") && !l1[0].contains("git.example"), "{l1:#?}");
+        let (_, facts) = dock_of(&doc, &task_key(&scene, "L1"), 120);
+        let full = "PR https://git.example.com/acme/a-rather-long-repository-name/merge_requests/1234567";
+        assert!(facts.iter().any(|f| f == full), "{facts:?}");
+        // spaces around the value are not part of it
+        let (_, facts) = dock_of(&doc, &task_key(&scene, "W1"), 99);
+        assert!(facts.iter().any(|f| f == "PR #42"), "{facts:?}");
+        assert!(plain_lines(&drawn(&scene, &task_key(&scene, "W1"), 120, false)).join("\n").contains("PR #42"));
     }
 
     fn member(role: &str, active: bool) -> MemberView {

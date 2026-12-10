@@ -289,7 +289,8 @@ pub struct MemberView {
     pub goal: Option<String>,
     /// `folder · branch`, or whichever of the two is known.
     pub place: Option<String>,
-    /// The open PR of the member's `task` (`#42`), until it is merged.
+    /// The open PR of the tasks the line names (`on`), when they all have
+    /// the same one (`#42`).
     pub pr: Option<String>,
 }
 
@@ -412,12 +413,18 @@ pub fn view(doc: &Doc, live: &Live) -> Option<TeamView> {
             (work, None, None)
         };
         let on = if active { on_tasks(doc, m, state == "blocked") } else { Vec::new() };
-        let own = text(&m.task);
-        let pr = tasks
+        // the PR of the tasks the line names, when they all share one
+        let prs: Vec<Option<String>> = on
             .iter()
-            .find(|t| !own.is_empty() && t.id.as_deref() == Some(own))
-            .filter(|t| t.delivery().merged.is_none())
-            .and_then(Task::pr_label);
+            .map(|id| {
+                tasks
+                    .iter()
+                    .find(|t| t.id.as_deref() == Some(id.as_str()))
+                    .filter(|t| t.delivery().merged.is_none())
+                    .and_then(Task::pr_label)
+            })
+            .collect();
+        let pr = prs.first().cloned().flatten().filter(|first| prs.iter().all(|p| p.as_ref() == Some(first)));
         out.push(MemberView {
             on,
             role: text(&m.role).to_string(),

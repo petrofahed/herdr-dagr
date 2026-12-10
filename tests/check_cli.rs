@@ -1402,3 +1402,16 @@ fn the_sample_run_passes_strict_check() {
     assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stdout));
     assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "[]");
 }
+
+#[test]
+fn a_pr_is_read_without_its_spaces_and_pr_0_is_w212() {
+    let mut d = base();
+    d["tasks"][0]["pr"] = serde_json::json!(" #42 ");
+    let (code, findings) = run_check(&d.to_string());
+    assert_eq!((code, findings.len()), (0, 0), "{findings:?}");
+    for pr in ["#0", "#000", "https://"] {
+        d["tasks"][0]["pr"] = serde_json::json!(pr);
+        let (code, findings) = run_check(&d.to_string());
+        assert_eq!((code, codes(&findings)), (0, vec!["W212"]), "{pr}: {findings:?}");
+    }
+}
