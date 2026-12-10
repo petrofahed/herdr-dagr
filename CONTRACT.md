@@ -68,6 +68,12 @@ Stable identity, independent of any attempt at it.
   `{"needs": "approval" | "merge" | "install", "merged": "<PR or commit>",
   "installed": "<version>"}`. See "Status words" below; dagr never infers
   delivery from anything else.
+- `pr` — optional: the open pull request the task's work is in, `#<n>`
+  or an `https://` URL; spaces around it are ignored. Rows and team lines
+  show a short label until `delivery.merged` is set: `PR #n` for `#<n>` and
+  for an `https://` URL whose path has `/pull/<n>` (then the end, `/`, `?`
+  or `#`; n > 0), else `PR ↗` (an `http://` URL too). The details always
+  give it in full.
 - Why: universal gap #1. Without this, "the agent finished" and "this
   attempt finished" are the same sentence. A retry must not move a task
   backward; it opens a new attempt.
@@ -115,6 +121,10 @@ whose `agent` or `role` is the actor's name, else the member on the attempt's
 locator pane, else the name itself. The mark in front of a task is its own:
 `●` the work is finished (done, merged, live), `✻` working, `○` not finished
 and not being worked, `■` blocked, `✗` failed, `×` canceled, `?` lost.
+A task with `pr` and no `delivery.merged` shows `· PR #n` (or `· PR ↗`)
+after its words, on its own row only (not on its tries). It is the first
+part a narrow pane drops, together with the model column; the details keep
+it.
 
 ### 2. Attempt — one try at a task
 
@@ -319,7 +329,7 @@ canceled|settled_unverified`) · `deps[]` (task ids) · `inputs[]` (gates: fan-i
 defaults to `deps`) · `unblock` (blocked: who) · `note` · `criteria` · `policy` ·
 `attempts[]` · `description` (one plain sentence saying what the assignment
 does, "in plain words") · `delivery {needs: approval|merge|install, merged,
-installed}` (§1).
+installed}` (§1) · `pr` (`#<digits>` or an `https://` URL; §1).
 
 **Attempt** — `id*` (globally unique, `T·aN` style) · `n*` (1-based, unique
 in task) · `cause {type: initial|sent_back|gate_failed|followup|superseded,
@@ -365,11 +375,13 @@ Finished, canceled and not-started phases start folded. Runs without these
 fields render as before.
 
 When a run has `team`, `dagr view` draws a team section: who works on what (the
-member's role and its task, else its `doing`), then the idle ones by name; a
-member's `goal` and `worktree · branch` are in the details of its task. Live
-state matches `team[].pane` to Herdr's agent panes: over the socket link on
-unix, and through a `herdr agent list` poller on Windows or when the link is
-down. Without a match the record decides: a member whose role or agent is the
+member's role and its tasks, else its `doing`, then `· PR #n` when every
+task on the line has the same unmerged `pr`: `Writer on W2 · PR #42`; a
+pane too narrow for it on a row drops it here too), then the idle
+ones by name; a member's `goal` and `worktree · branch` are in the details of
+its task. Live state matches `team[].pane` to Herdr's agent panes: over the
+socket link on unix, and through a `herdr agent list` poller on Windows or
+when the link is down. Without a match the record decides: a member whose role or agent is the
 `actor` of a working attempt, or the `owner` of a working or review task with
 no working attempt, counts as working. The view flags `⚠ record says working`
 (the record says working, Herdr says idle or done) and `⚠ not in record` (Herdr
@@ -502,7 +514,8 @@ member is not an object · E192 team member without a nonblank `role` · E193
 team `task` names an unknown task · E194 a descriptive field (`run.purpose`,
 a `description`, a team member field) is not a string · E195 team `pane` is
 blank or terminal-unsafe · E196 `delivery` is not an object, a part of it is
-not a nonblank string, or `needs` is not `approval|merge|install`.
+not a nonblank string, or `needs` is not `approval|merge|install` · E197
+`pr` is not a string or is blank.
 
 Warnings (exit 0, or 1 with `--strict`): W100 no `generated_at` · W101
 `run.purpose` over two lines or 280 characters (line breaks not counted) ·
@@ -517,7 +530,9 @@ working attempt with no populated liveness field · W209 settled task
 with an attempt still working (unfenced stale attempt) · W210 `review`
 task with no attempts (reviewing nothing) · W211 `delivery` contradicts
 itself (a merge still needed but proven, an install awaited without a merge
-proof or already proven, or proof on a task that is not `done`).
+proof or already proven, or proof on a task that is not `done`) · W212
+`pr` is neither `#<n>` (n > 0, so `#0` warns) nor an `https://` URL (it is
+shown as `PR ↗`).
 
 ## Admission and display bounds
 

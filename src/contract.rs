@@ -182,6 +182,11 @@ pub struct Task {
     /// JSON so a wrong shape is a finding; read it through [`Task::delivery`].
     #[serde(default)]
     pub delivery: Option<serde_json::Value>,
+    /// The open pull request the work is in: `#<digits>` or an `https://`
+    /// URL. Raw JSON so a wrong type is a finding; read it through
+    /// [`Task::pr_text`] and [`Task::pr_label`].
+    #[serde(default)]
+    pub pr: Option<serde_json::Value>,
 }
 
 /// `tasks[].delivery`: separate from `state`. Every part is optional.
@@ -224,6 +229,50 @@ impl Task {
     pub fn description_text(&self) -> Option<&str> {
         text_of(&self.description)
     }
+
+    /// `pr` as written, without surrounding spaces. A wrong type or a blank
+    /// string reads as absent; `check` reports it.
+    pub fn pr_text(&self) -> Option<&str> {
+        text_of(&self.pr).map(str::trim).filter(|s| !s.is_empty())
+    }
+
+    /// How a row or team line names the PR, always short: `#n` for `#n`
+    /// and for an `https://` URL whose path has `/pull/<n>`, else
+    /// [`PR_ELSEWHERE`]. The details give the full text.
+    pub fn pr_label(&self) -> Option<String> {
+        let text = self.pr_text()?;
+        let number = pr_number(text.strip_prefix('#').unwrap_or("")).or_else(|| pull_number(text));
+        Some(number.map_or_else(|| PR_ELSEWHERE.to_string(), |n| format!("#{n}")))
+    }
+}
+
+/// The label of a PR that has no number dagr can read: the details have it.
+pub const PR_ELSEWHERE: &str = "↗";
+
+/// A PR number: digits, not all zeros.
+fn pr_number(digits: &str) -> Option<&str> {
+    let ok = !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) && digits.bytes().any(|b| b != b'0');
+    ok.then_some(digits)
+}
+
+/// The `<n>` of an `https://` URL whose path has `/pull/<n>`, followed by
+/// the end, `/`, `?` or `#`. Other schemes have no number.
+fn pull_number(text: &str) -> Option<&str> {
+    let rest = text.strip_prefix("https://")?;
+    rest.match_indices("/pull/").find_map(|(i, m)| {
+        let after = &rest[i + m.len()..];
+        let end = after.find(['/', '?', '#']).unwrap_or(after.len());
+        pr_number(&after[..end])
+    })
+}
+
+/// A `pr` of the expected shape, spaces around it aside: `#<n>` (n > 0) or
+/// an `https://` URL.
+pub fn pr_shape_ok(text: &str) -> bool {
+    let text = text.trim();
+    let number = text.strip_prefix('#').and_then(pr_number).is_some();
+    let url = text.strip_prefix("https://").is_some_and(|rest| !rest.is_empty() && !rest.contains(char::is_whitespace));
+    number || url
 }
 
 #[derive(Deserialize)]
@@ -374,5 +423,44 @@ mod tests {
 
         let shapeless: Doc = serde_json::from_str(r#"{"team": {}}"#).expect("a team object parses");
         assert!(shapeless.team_members().is_empty());
+    }
+
+    #[test]
+    fn a_pr_reads_as_its_number_where_it_has_one() {
+        let task = |pr: serde_json::Value| -> Task {
+            serde_json::from_value(serde_json::json!({"id": "T", "pr": pr})).expect("any pr type parses")
+        };
+        // (pr, its text, its label)
+        let url = "https://git.example.com/acme/demo/pull/42";
+        let other = "https://git.example.com/acme/a-rather-long-repository-name/merge_requests/1234567";
+        for (pr, text, label) in [
+            ("#42", "#42", "#42"),
+            (" #42 ", "#42", "#42"),
+            (url, url, "#42"),
+            ("https://git.example.com/acme/demo/pull/42/", "https://git.example.com/acme/demo/pull/42/", "#42"),
+            ("https://git.example.com/acme/demo/pull/42/files", "https://git.example.com/acme/demo/pull/42/files", "#42"),
+            ("https://git.example.com/acme/demo/pull/42#issuecomment-1", "https://git.example.com/acme/demo/pull/42#issuecomment-1", "#42"),
+            ("https://git.example.com/acme/demo/pull/42?w=1", "https://git.example.com/acme/demo/pull/42?w=1", "#42"),
+            // only an https:// URL has a number dagr reads
+            ("http://git.example.com/acme/demo/pull/42", "http://git.example.com/acme/demo/pull/42", PR_ELSEWHERE),
+            ("https://git.example.com/acme/demo/pull/42abc", "https://git.example.com/acme/demo/pull/42abc", PR_ELSEWHERE),
+            ("https://git.example.com/acme/demo/pull/0", "https://git.example.com/acme/demo/pull/0", PR_ELSEWHERE),
+            (other, other, PR_ELSEWHERE),
+            ("#0", "#0", PR_ELSEWHERE),
+            ("a draft with a long name", "a draft with a long name", PR_ELSEWHERE),
+        ] {
+            let t = task(serde_json::json!(pr));
+            assert_eq!((t.pr_text(), t.pr_label().as_deref()), (Some(text), Some(label)), "{pr:?}");
+        }
+        for absent in [serde_json::json!("  "), serde_json::json!(42), serde_json::Value::Null] {
+            let t = task(absent.clone());
+            assert_eq!((t.pr_text(), t.pr_label()), (None, None), "{absent}");
+        }
+        for ok in ["#1", "#42", " #42 ", "https://git.example.com/acme/demo/pull/42", "https://example.com/x"] {
+            assert!(pr_shape_ok(ok), "{ok}");
+        }
+        for odd in ["42", "#", "#0", "#00", "#4a", "PR 42", "http://example.com/pull/1", "https://", "https://a b"] {
+            assert!(!pr_shape_ok(odd), "{odd}");
+        }
     }
 }

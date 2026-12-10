@@ -43,6 +43,10 @@ pub struct Row {
     pub status: Vec<Seg>,
     /// What a state says beyond that, drawn in the row's note.
     pub status_note: Vec<Seg>,
+    /// The open PR the task's work is in (`#42`), on the row that stands
+    /// for the task until it is merged. Drawn after the status where the
+    /// pane has room.
+    pub pr: String,
     /// A fold control standing over a working task: the live view blinks it.
     pub holds_working: bool,
     /// The mark the animation puts in front of the id on this frame.
@@ -151,6 +155,7 @@ impl Row {
             model: String::new(),
             status: Vec::new(),
             status_note: Vec::new(),
+            pr: String::new(),
             holds_working: false,
             moving: None,
             agent: String::new(),
@@ -1912,6 +1917,8 @@ fn retry_row(
         row.state = "done".into();
     }
     row.status = status_words(ix, ti, n, &row.state, false);
+    // the PR belongs to the task, which its own row shows
+    row.pr.clear();
     if let Some(a) = ix.attempt(n) {
         row.name = format!("try {}", a.n.unwrap_or(1));
         row.title = a
@@ -1956,6 +1963,9 @@ fn node_row(
     row.glyph_color = style::state_color(mark);
     row.hot = matches!(signal.as_str(), "working" | "blocked" | "lost" | "review" | "needs_answer");
     row.status = status_words(ix, ti, n, &signal, ix.current_node(ti) == n);
+    if ix.current_node(ti) == n && task.delivery().merged.is_none() {
+        row.pr = task.pr_label().unwrap_or_default();
+    }
     row.title_dim = matches!(signal.as_str(), "failed" | "rejected" | "canceled");
     row.agent = match attempt {
         Some(a) => a.actor.clone().unwrap_or_default(),

@@ -16,7 +16,7 @@
 //! or git call never delays a redraw, and a slow git never delays a Herdr
 //! read. Nothing here writes to Herdr or git.
 
-use crate::contract::{Doc, TeamMember};
+use crate::contract::{Doc, Task, TeamMember};
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::process::{Child, Command, Stdio};
@@ -289,6 +289,9 @@ pub struct MemberView {
     pub goal: Option<String>,
     /// `folder · branch`, or whichever of the two is known.
     pub place: Option<String>,
+    /// The open PR of the tasks the line names (`on`), when they all have
+    /// the same one (`#42`).
+    pub pr: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -410,6 +413,18 @@ pub fn view(doc: &Doc, live: &Live) -> Option<TeamView> {
             (work, None, None)
         };
         let on = if active { on_tasks(doc, m, state == "blocked") } else { Vec::new() };
+        // the PR of the tasks the line names, when they all share one
+        let prs: Vec<Option<String>> = on
+            .iter()
+            .map(|id| {
+                tasks
+                    .iter()
+                    .find(|t| t.id.as_deref() == Some(id.as_str()))
+                    .filter(|t| t.delivery().merged.is_none())
+                    .and_then(Task::pr_label)
+            })
+            .collect();
+        let pr = prs.first().cloned().flatten().filter(|first| prs.iter().all(|p| p.as_ref() == Some(first)));
         out.push(MemberView {
             on,
             role: text(&m.role).to_string(),
@@ -420,6 +435,7 @@ pub fn view(doc: &Doc, live: &Live) -> Option<TeamView> {
             flag,
             goal,
             place,
+            pr,
         });
     }
     Some(TeamView { members: out, record_only: live.record_only && has_pane(&team), alerts: None })
@@ -1078,6 +1094,7 @@ pub(crate) mod tests {
                 flag: None,
                 goal: Some("Ship the change.".into()),
                 place: Some("F:/cwd/w1:p1 · main".into()),
+                pr: None,
             }
         );
         let w = member(&v, "Writer");

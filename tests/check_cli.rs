@@ -50,7 +50,7 @@ fn version_reports_the_current_contract_and_compatibility() {
         .expect("dagr runs");
     assert!(out.status.success());
     let version = String::from_utf8_lossy(&out.stdout);
-    assert!(version.contains("dagr 0.4.6 (contract v3; reads v1/v2)"), "{version}");
+    assert!(version.contains("dagr 0.4.7 (contract v3; reads v1/v2)"), "{version}");
 }
 
 /// A minimal valid document: one done task, one verified attempt.
@@ -1347,5 +1347,71 @@ fn a_delivery_that_contradicts_itself_is_w211() {
         let (code, findings) = run_check(&d.to_string());
         assert_eq!(code, 0, "{delivery}: {findings:?}");
         assert_eq!(codes(&findings), ["W211"], "{delivery}: {findings:?}");
+    }
+}
+
+#[test]
+fn an_open_pr_as_a_number_or_a_link_is_clean() {
+    for pr in [
+        serde_json::json!("#42"),
+        serde_json::json!("https://git.example.com/acme/demo/pull/42"),
+        serde_json::json!("https://git.example.com/acme/demo/merge_requests/7"),
+        serde_json::Value::Null,
+    ] {
+        let mut d = base();
+        d["tasks"][0]["pr"] = pr.clone();
+        let (code, findings) = run_check(&d.to_string());
+        assert_eq!((code, findings.len()), (0, 0), "{pr}: {findings:?}");
+    }
+}
+
+#[test]
+fn a_pr_that_is_not_a_nonblank_string_is_e197() {
+    for pr in [
+        serde_json::json!(""),
+        serde_json::json!("  "),
+        serde_json::json!(42),
+        serde_json::json!(["#42"]),
+        serde_json::json!({"number": 42}),
+    ] {
+        let mut d = base();
+        d["tasks"][0]["pr"] = pr.clone();
+        let (code, findings) = run_check(&d.to_string());
+        assert_eq!(code, 1, "{pr}");
+        assert_eq!(codes(&findings), ["E197"], "{pr}: {findings:?}");
+    }
+}
+
+#[test]
+fn a_pr_of_another_shape_is_w212() {
+    for pr in ["42", "PR 42", "#4a", "http://git.example.com/acme/demo/pull/42"] {
+        let mut d = base();
+        d["tasks"][0]["pr"] = serde_json::json!(pr);
+        let (code, findings) = run_check(&d.to_string());
+        assert_eq!(code, 0, "{pr}: a warning alone does not fail");
+        assert_eq!(codes(&findings), ["W212"], "{pr}: {findings:?}");
+    }
+}
+
+#[test]
+fn the_sample_run_passes_strict_check() {
+    let out = Command::new(env!("CARGO_BIN_EXE_dagr"))
+        .args(["check", concat!(env!("CARGO_MANIFEST_DIR"), "/samples/run.json"), "--strict", "--json"])
+        .output()
+        .expect("dagr runs");
+    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stdout));
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "[]");
+}
+
+#[test]
+fn a_pr_is_read_without_its_spaces_and_pr_0_is_w212() {
+    let mut d = base();
+    d["tasks"][0]["pr"] = serde_json::json!(" #42 ");
+    let (code, findings) = run_check(&d.to_string());
+    assert_eq!((code, findings.len()), (0, 0), "{findings:?}");
+    for pr in ["#0", "#000", "https://"] {
+        d["tasks"][0]["pr"] = serde_json::json!(pr);
+        let (code, findings) = run_check(&d.to_string());
+        assert_eq!((code, codes(&findings)), (0, vec!["W212"]), "{pr}: {findings:?}");
     }
 }
