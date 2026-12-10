@@ -192,6 +192,8 @@ Dagr derives a queued row's `waits A, B`, `unclaimed`, `waits reply` and
 needs goes in `delivery` (`needs: approval|merge|install`), and only
 `delivery.merged` (a PR or commit) or `delivery.installed` (a version) makes
 it read `merged` or `live` — write them when you have the proof, not before.
+While the work sits in an open pull request, name it in `pr` (`#42` or its
+`https://` URL); the row shows `PR #42` until `delivery.merged` is set.
 
 ### Say what the run and each phase is for, and who is on the team
 

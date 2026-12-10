@@ -182,6 +182,11 @@ pub struct Task {
     /// JSON so a wrong shape is a finding; read it through [`Task::delivery`].
     #[serde(default)]
     pub delivery: Option<serde_json::Value>,
+    /// The open pull request the work is in: `#<digits>` or an `https://`
+    /// URL. Raw JSON so a wrong type is a finding; read it through
+    /// [`Task::pr_text`] and [`Task::pr_label`].
+    #[serde(default)]
+    pub pr: Option<serde_json::Value>,
 }
 
 /// `tasks[].delivery`: separate from `state`. Every part is optional.
@@ -224,6 +229,34 @@ impl Task {
     pub fn description_text(&self) -> Option<&str> {
         text_of(&self.description)
     }
+
+    /// `pr` as written. A wrong type or a blank string reads as absent;
+    /// `check` reports it.
+    pub fn pr_text(&self) -> Option<&str> {
+        text_of(&self.pr).filter(|s| !s.trim().is_empty())
+    }
+
+    /// How a row names the PR: `#n` for a URL ending in `/pull/<n>`, else
+    /// the text as written (`#42` stays `#42`).
+    pub fn pr_label(&self) -> Option<String> {
+        let text = self.pr_text()?.trim();
+        let number = text
+            .trim_end_matches('/')
+            .rsplit_once("/pull/")
+            .map(|(_, n)| n)
+            .filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+        Some(match number {
+            Some(n) if text.starts_with("https://") => format!("#{n}"),
+            _ => text.to_string(),
+        })
+    }
+}
+
+/// A `pr` of the expected shape: `#<digits>` or an `https://` URL.
+pub fn pr_shape_ok(text: &str) -> bool {
+    let number = text.strip_prefix('#').is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+    let url = text.strip_prefix("https://").is_some_and(|rest| !rest.is_empty() && !rest.contains(char::is_whitespace));
+    number || url
 }
 
 #[derive(Deserialize)]
@@ -374,5 +407,35 @@ mod tests {
 
         let shapeless: Doc = serde_json::from_str(r#"{"team": {}}"#).expect("a team object parses");
         assert!(shapeless.team_members().is_empty());
+    }
+
+    #[test]
+    fn a_pr_reads_as_its_number_where_it_has_one() {
+        let task = |pr: serde_json::Value| -> Task {
+            serde_json::from_value(serde_json::json!({"id": "T", "pr": pr})).expect("any pr type parses")
+        };
+        // (pr, its text, its label)
+        let url = "https://git.example.com/acme/demo/pull/42";
+        let other = "https://git.example.com/acme/demo/merge_requests/7";
+        for (pr, text, label) in [
+            (serde_json::json!("#42"), Some("#42"), Some("#42")),
+            (serde_json::json!(url), Some(url), Some("#42")),
+            (serde_json::json!(format!("{url}/")), Some("https://git.example.com/acme/demo/pull/42/"), Some("#42")),
+            (serde_json::json!(other), Some(other), Some(other)),
+            (serde_json::json!("draft"), Some("draft"), Some("draft")),
+            (serde_json::json!("  "), None, None),
+            (serde_json::json!(42), None, None),
+            (serde_json::Value::Null, None, None),
+        ] {
+            let t = task(pr.clone());
+            assert_eq!(t.pr_text(), text, "{pr}");
+            assert_eq!(t.pr_label().as_deref(), label, "{pr}");
+        }
+        for ok in ["#1", "#42", "https://git.example.com/acme/demo/pull/42", "https://example.com/x"] {
+            assert!(pr_shape_ok(ok), "{ok}");
+        }
+        for odd in ["42", "#", "#4a", "PR 42", "http://example.com/pull/1", "https://", "https://a b", " #42"] {
+            assert!(!pr_shape_ok(odd), "{odd}");
+        }
     }
 }

@@ -6,7 +6,8 @@
 //!
 //! The hashes are FNV-1a of the whole `dagr view --snapshot --width N` output,
 //! colour codes included. Re-pinned for the readable greys, and again for the
-//! piece rows (state and model in two right columns, no session name).
+//! piece rows (state and model in two right columns, no session name). `run`
+//! at 120 re-pinned once more when the sample's L5d gained `pr` (`done · PR #42`).
 
 use std::process::Command;
 
@@ -79,7 +80,7 @@ const IDENTICAL: &[(&str, usize, u64)] = &[
     ("07", 200, 0x1ecbdb4ceeebf98a),
     ("08", 120, 0xd97a7eaddb964898),
     ("08", 200, 0xcc09b24276ed5c7e),
-    ("run", 120, 0x44592dd9f1f40079),
+    ("run", 120, 0x3e26243c56374d4d),
 ];
 
 #[test]

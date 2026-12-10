@@ -521,6 +521,17 @@ pub fn check(doc: &Doc) -> Report {
             }
             Some(other) => err!("E196", format!("{tp}.delivery"), "task {tid}: delivery must be an object, not {}", json_kind(other)),
         }
+        // the open pull request the work is in
+        match &t.pr {
+            None | Some(serde_json::Value::Null) => {}
+            Some(serde_json::Value::String(s)) if !s.trim().is_empty() => {
+                if !pr_shape_ok(s) {
+                    warn!("W212", format!("{tp}.pr"), "task {tid}: pr {:?} is neither #<digits> nor an https:// URL — shown as written", s);
+                }
+            }
+            Some(serde_json::Value::String(_)) => err!("E197", format!("{tp}.pr"), "task {tid}: pr is blank — omit it or name the PR"),
+            Some(other) => err!("E197", format!("{tp}.pr"), "task {tid}: pr must be a nonblank string, not {}", json_kind(other)),
+        }
         if state.is_empty() {
             err!("E111", format!("{tp}.state"), "task {tid} missing state");
         } else if !TASK_STATES.contains(&state) {

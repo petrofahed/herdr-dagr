@@ -1349,3 +1349,56 @@ fn a_delivery_that_contradicts_itself_is_w211() {
         assert_eq!(codes(&findings), ["W211"], "{delivery}: {findings:?}");
     }
 }
+
+#[test]
+fn an_open_pr_as_a_number_or_a_link_is_clean() {
+    for pr in [
+        serde_json::json!("#42"),
+        serde_json::json!("https://git.example.com/acme/demo/pull/42"),
+        serde_json::json!("https://git.example.com/acme/demo/merge_requests/7"),
+        serde_json::Value::Null,
+    ] {
+        let mut d = base();
+        d["tasks"][0]["pr"] = pr.clone();
+        let (code, findings) = run_check(&d.to_string());
+        assert_eq!((code, findings.len()), (0, 0), "{pr}: {findings:?}");
+    }
+}
+
+#[test]
+fn a_pr_that_is_not_a_nonblank_string_is_e197() {
+    for pr in [
+        serde_json::json!(""),
+        serde_json::json!("  "),
+        serde_json::json!(42),
+        serde_json::json!(["#42"]),
+        serde_json::json!({"number": 42}),
+    ] {
+        let mut d = base();
+        d["tasks"][0]["pr"] = pr.clone();
+        let (code, findings) = run_check(&d.to_string());
+        assert_eq!(code, 1, "{pr}");
+        assert_eq!(codes(&findings), ["E197"], "{pr}: {findings:?}");
+    }
+}
+
+#[test]
+fn a_pr_of_another_shape_is_w212() {
+    for pr in ["42", "PR 42", "#4a", "http://git.example.com/acme/demo/pull/42"] {
+        let mut d = base();
+        d["tasks"][0]["pr"] = serde_json::json!(pr);
+        let (code, findings) = run_check(&d.to_string());
+        assert_eq!(code, 0, "{pr}: a warning alone does not fail");
+        assert_eq!(codes(&findings), ["W212"], "{pr}: {findings:?}");
+    }
+}
+
+#[test]
+fn the_sample_run_passes_strict_check() {
+    let out = Command::new(env!("CARGO_BIN_EXE_dagr"))
+        .args(["check", concat!(env!("CARGO_MANIFEST_DIR"), "/samples/run.json"), "--strict", "--json"])
+        .output()
+        .expect("dagr runs");
+    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stdout));
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "[]");
+}

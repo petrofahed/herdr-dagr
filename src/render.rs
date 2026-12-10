@@ -415,6 +415,30 @@ const STATUS_COLUMN_FROM: usize = 28;
 const MODEL_COLUMN_FROM: usize = 76;
 /// Fewer columns than this beside the id, and the title starts below it.
 const MIN_TITLE: usize = 8;
+/// Narrower than this, a task's open PR leaves its row for the details, with
+/// the model: it is the first thing the row gives up.
+const PR_FROM: usize = MODEL_COLUMN_FROM;
+
+/// `PR #42` for a row whose task has an open PR, where the pane has room.
+fn pr_segs(row: &Row, w: usize) -> Option<Vec<Seg>> {
+    (w >= PR_FROM && !row.pr.is_empty()).then(|| vec![Seg(format!("PR {}", row.pr), Style::fg(style::MUTED))])
+}
+
+/// The status column's lines: the status words wrapped in `width`, then the
+/// open PR, kept whole: beside the last word when it fits, else below.
+fn status_lines(row: &Row, width: usize, w: usize) -> Vec<Vec<Seg>> {
+    let mut lines = wrap_capped(&row.status, width, width, MAX_FOCUS_BODY_ROWS);
+    lines.retain(|l| !l.is_empty());
+    let Some(pr) = pr_segs(row, w) else { return lines };
+    match lines.last_mut() {
+        Some(last) if seg_width(last) + 3 + seg_width(&pr) <= width => {
+            last.push(Seg(" · ".into(), Style::fg(style::MUTED)));
+            last.extend(pr);
+        }
+        _ => lines.extend(wrap_capped(&pr, width, width, MAX_FOCUS_BODY_ROWS)),
+    }
+    lines
+}
 
 /// The column widths of a trace `w` wide. Dotted rows come and go with the
 /// selection, so they do not size the columns.
@@ -422,7 +446,8 @@ fn trace_columns(rows: &[Row], w: usize) -> Columns {
     let pieces = || rows.iter().filter(|r| !r.project && !r.dotted);
     let widest = |f: &dyn Fn(&Row) -> usize| pieces().map(f).max().unwrap_or(0);
     let name = widest(&|r| if r.retry { 0 } else { r.name.width().min(NAME_COLUMN) });
-    let status = widest(&|r| seg_width(&r.status)).min((w / 3).clamp(STATUS_COLUMN.0, STATUS_COLUMN.1));
+    let pr = |r: &Row| pr_segs(r, w).map_or(0, |pr| 3 + seg_width(&pr));
+    let status = widest(&|r| seg_width(&r.status) + pr(r)).min((w / 3).clamp(STATUS_COLUMN.0, STATUS_COLUMN.1));
     let model = widest(&|r| style::text_width(&style::terminal_safe(&r.model)));
     Columns {
         name,
@@ -456,7 +481,7 @@ fn piece_row(row: &Row, w: usize, selected: bool, cols: Columns) -> (Vec<String>
     let status_x = (cols.status > 0 && !row.status.is_empty() && head + 1 + cols.status <= status_end)
         .then(|| status_end - cols.status);
     let status_lines = match status_x {
-        Some(_) => wrap_capped(&row.status, cols.status, cols.status, MAX_FOCUS_BODY_ROWS),
+        Some(_) => status_lines(row, cols.status, w),
         None => Vec::new(),
     };
     let meta_style = Style::dim(style::MUTED).struck(row.struck);
@@ -571,6 +596,10 @@ fn piece_row(row: &Row, w: usize, selected: bool, cols: Columns) -> (Vec<String>
     };
     if status_x.is_none() {
         add(&row.status);
+        if let Some(pr) = pr_segs(row, w) {
+            add(&[Seg("·".into(), Style::fg(style::MUTED))]);
+            add(&pr);
+        }
     }
     add(&row.status_note);
     add(&row.chips);
@@ -818,6 +847,9 @@ fn proof_facts(task: &Task, attempt: Option<&Attempt>) -> Vec<(String, Style)> {
             }
             out.push((text, Style::fg(color)));
         }
+    }
+    if let Some(pr) = task.pr_text() {
+        out.push((format!("PR {pr}"), Style::fg(style::MUTED)));
     }
     let delivery = task.delivery();
     let proof: Vec<String> = [
@@ -1690,6 +1722,9 @@ fn team_entry(m: &MemberView) -> Vec<Seg> {
         segs.push(Seg(format!(" on {}", m.on.join(", ")), Style::fg(style::TEXT)));
     } else if !m.work.is_empty() {
         segs.push(Seg(format!(": {}", m.work), Style::fg(style::MUTED)));
+    }
+    if let Some(pr) = &m.pr {
+        segs.push(Seg(format!(" · PR {pr}"), Style::fg(style::MUTED)));
     }
     if m.state == "blocked" {
         segs.push(Seg(" · blocked".into(), Style::bold(style::BLOCKED)));
@@ -3446,6 +3481,125 @@ pub(crate) mod tests {
         assert!(wide.iter().all(|l| !l.contains('…')), "{wide:#?}");
     }
 
+    // ── a task's open PR ────────────────────────────────────────────
+
+    fn pr_raw() -> serde_json::Value {
+        serde_json::json!({
+            "dagr": 3,
+            "run": {"id": "prs", "title": "Pull requests"},
+            "tasks": [
+                {"id": "W1", "title": "Write the parser", "kind": "impl", "state": "working", "pr": "#42",
+                 "attempts": [{"id": "W1·a1", "n": 1, "state": "working", "actor": "w-1", "model": "m·high"}]},
+                {"id": "W2", "title": "Write the guide", "kind": "docs", "state": "done",
+                 "pr": "https://git.example.com/acme/demo/pull/7", "attempts": [
+                    {"id": "W2·a1", "n": 1, "state": "failed", "outcome": {"result": "failed", "evidence": "verified"}},
+                    {"id": "W2·a2", "n": 2, "state": "done",
+                     "cause": {"type": "followup", "ref": "W2·a1", "reason": "fix the links"},
+                     "outcome": {"result": "done", "evidence": "verified"}}]},
+                {"id": "M1", "title": "Ship the parser", "kind": "impl", "state": "done", "pr": "#9",
+                 "delivery": {"merged": "#9"}, "attempts": [
+                    {"id": "M1·a1", "n": 1, "state": "done", "outcome": {"result": "done", "evidence": "verified"}}]},
+                {"id": "L1", "title": "Tidy the examples", "kind": "docs", "state": "queued",
+                 "pr": "https://git.example.com/acme/a-rather-long-repository-name/merge_requests/1234567"}
+            ],
+            "team": [
+                {"role": "Writer", "agent": "w-1", "task": "W1"},
+                {"role": "Editor", "task": "W2"},
+                {"role": "Shipper", "task": "M1"}
+            ]
+        })
+    }
+
+    /// The key of the row that stands for task `id`.
+    fn task_key(scene: &model::Scene, id: &str) -> String {
+        scene.rows.iter().find(|r| r.task_id == id && !r.retry && !r.dotted).expect("task row").key.clone()
+    }
+
+    #[test]
+    fn a_task_row_shows_its_open_pr_after_the_status_until_merged() {
+        let doc: Doc = serde_json::from_value(pr_raw()).unwrap();
+        let scene = model::build(&doc, None, None, None, &model::ViewOpts::default());
+        let lines = |id: &str| plain_lines(&drawn(&scene, &task_key(&scene, id), 120, false));
+        let w1 = lines("W1");
+        let at = |needle: &str| w1.iter().find_map(|l| l.contains(needle).then(|| column_of(l, needle)));
+        assert!(at("working · Writer").is_some() && at("PR #42").is_some(), "{w1:#?}");
+        assert!(at("PR #42") >= at("working"), "the PR follows the status in its column: {w1:#?}");
+        assert!(lines("W2").join("\n").contains("PR #7"), "a link ending in /pull/<n> shows as #n");
+        let with_pr: Vec<&Row> = scene.rows.iter().filter(|r| r.task_id == "W2" && !r.pr.is_empty()).collect();
+        assert_eq!(with_pr.len(), 1, "the PR is on the task's own row, not on its tries");
+        assert!(!with_pr[0].retry);
+        let m1 = lines("M1").join("\n");
+        assert!(m1.contains("merged") && !m1.contains("PR"), "merged shows instead of the PR: {m1}");
+    }
+
+    #[test]
+    fn a_narrow_pane_drops_the_pr_first_and_keeps_the_row_whole() {
+        let doc: Doc = serde_json::from_value(pr_raw()).unwrap();
+        let scene = model::build(&doc, None, None, None, &model::ViewOpts::default());
+        let mut raw = pr_raw();
+        for task in raw["tasks"].as_array_mut().unwrap() {
+            task.as_object_mut().unwrap().remove("pr");
+        }
+        let bare: Doc = serde_json::from_value(raw).unwrap();
+        let bare = model::build(&bare, None, None, None, &model::ViewOpts::default());
+        let w1 = task_key(&scene, "W1");
+        for w in 20..=200 {
+            let cols = trace_columns(&scene.rows, w);
+            for row in &scene.rows {
+                let drawn = plain_lines(&trace_row(row, w, false, cols).0);
+                for line in &drawn {
+                    assert!(line.trim_end().width() < w, "w={w} {}: writes the last cell: {line:?}", row.key);
+                }
+                if row.key == w1 {
+                    let text = drawn.join("\n");
+                    assert!(text.contains("W1") && text.contains("working"), "w={w}: {text}");
+                    assert_eq!(text.contains("PR #42"), w >= PR_FROM, "w={w}: {text}");
+                }
+                if w < PR_FROM {
+                    let plain_row = bare.rows.iter().find(|r| r.key == row.key).unwrap();
+                    let without = plain_lines(&trace_row(plain_row, w, false, trace_columns(&bare.rows, w)).0);
+                    assert_eq!(drawn, without, "w={w} {}: too narrow for the PR, the row is as before", row.key);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_details_name_the_pr_in_full_and_keep_it_once_merged() {
+        let doc: Doc = serde_json::from_value(pr_raw()).unwrap();
+        let scene = model::build(&doc, None, None, None, &model::ViewOpts::default());
+        for (id, wants) in [
+            ("W1", &["PR #42"][..]),
+            ("W2", &["PR https://git.example.com/acme/demo/pull/7"][..]),
+            ("M1", &["PR #9", "merged #9"][..]),
+        ] {
+            let key = task_key(&scene, id);
+            let (_, facts) = dock_of(&doc, &key, 99);
+            let card = focus_card(&doc, &key, 90, None, &[], None)
+                .iter()
+                .map(|l| crate::select::plain(l))
+                .collect::<Vec<_>>()
+                .join("\n");
+            for want in wants {
+                assert!(facts.iter().any(|f| f == want), "{id}: {want:?} not in {facts:?}");
+                assert!(card.contains(want), "{id}: {want:?} not in the card:\n{card}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_team_line_names_the_open_pr_of_the_member_task() {
+        let doc: Doc = serde_json::from_value(pr_raw()).unwrap();
+        let view = team::view(&doc, &Live::default()).unwrap();
+        assert_eq!(
+            plain_lines(&team_section(&view, 120, 9, false)),
+            [" team  ✻ Writer on W1 · PR #42", "       idle: Editor, Shipper"]
+        );
+        let pr = |role: &str| view.members.iter().find(|m| m.role == role).unwrap().pr.clone();
+        assert_eq!(pr("Editor").as_deref(), Some("#7"));
+        assert_eq!(pr("Shipper"), None, "a merged task has no open PR");
+    }
+
     fn member(role: &str, active: bool) -> MemberView {
         MemberView {
             role: role.into(),
@@ -3457,6 +3611,7 @@ pub(crate) mod tests {
             flag: None,
             goal: active.then(|| "g".to_string()),
             place: active.then(|| "f · b".to_string()),
+            pr: None,
         }
     }
 

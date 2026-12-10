@@ -16,7 +16,7 @@
 //! or git call never delays a redraw, and a slow git never delays a Herdr
 //! read. Nothing here writes to Herdr or git.
 
-use crate::contract::{Doc, TeamMember};
+use crate::contract::{Doc, Task, TeamMember};
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::process::{Child, Command, Stdio};
@@ -289,6 +289,8 @@ pub struct MemberView {
     pub goal: Option<String>,
     /// `folder · branch`, or whichever of the two is known.
     pub place: Option<String>,
+    /// The open PR of the member's `task` (`#42`), until it is merged.
+    pub pr: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -410,6 +412,12 @@ pub fn view(doc: &Doc, live: &Live) -> Option<TeamView> {
             (work, None, None)
         };
         let on = if active { on_tasks(doc, m, state == "blocked") } else { Vec::new() };
+        let own = text(&m.task);
+        let pr = tasks
+            .iter()
+            .find(|t| !own.is_empty() && t.id.as_deref() == Some(own))
+            .filter(|t| t.delivery().merged.is_none())
+            .and_then(Task::pr_label);
         out.push(MemberView {
             on,
             role: text(&m.role).to_string(),
@@ -420,6 +428,7 @@ pub fn view(doc: &Doc, live: &Live) -> Option<TeamView> {
             flag,
             goal,
             place,
+            pr,
         });
     }
     Some(TeamView { members: out, record_only: live.record_only && has_pane(&team), alerts: None })
@@ -1078,6 +1087,7 @@ pub(crate) mod tests {
                 flag: None,
                 goal: Some("Ship the change.".into()),
                 place: Some("F:/cwd/w1:p1 · main".into()),
+                pr: None,
             }
         );
         let w = member(&v, "Writer");

@@ -98,6 +98,7 @@
     {
       "id": "L5d", "title": "impl: electron shell · preloads · defaults", "kind": "impl",
       "owner": "l5-plan", "state": "done", "deps": ["G1"],
+      "pr": "https://git.example.com/acme/shell/pull/42",
       "attempts": [
         {
           "id": "L5d·a1", "n": 1, "cause": {"type": "initial"},
