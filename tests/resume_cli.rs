@@ -1,7 +1,7 @@
 use serde_json::{json, Value};
 use std::fs;
 use std::path::PathBuf;
-use std::process::{Command, Output};
+use std::process::{Child, Command, Output, Stdio};
 
 const CODEX: &str = "7d1f7d3e-049a-4bff-91d4-9a900027e365";
 const CLAUDE: &str = "e89b7b5d-18b6-4b85-bbc4-9dd29ebc897b";
@@ -31,6 +31,16 @@ impl RunDir {
             .args([subcommand, name])
             .args(flags)
             .output()
+            .unwrap()
+    }
+
+    fn spawn_resume(&self, name: &str) -> Child {
+        Command::new(env!("CARGO_BIN_EXE_dagr"))
+            .current_dir(&self.0)
+            .args(["resume", name])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
             .unwrap()
     }
 
@@ -90,6 +100,7 @@ fn renders_the_commands_from_a_record_without_running_them() {
         assert!(narrow.contains(text), "missing {text:?}: {narrow}");
     }
     assert!(!dir.0.join("RESUME.txt").exists(), "check and snapshots are read-only");
+    assert!(!dir.0.join(".dagr-resume.lock").exists(), "readers do not create a lock");
 
     let guide = dir.resume(0, &doc);
     assert!(guide.contains("Go to Lead pane w1:p2."));
@@ -191,4 +202,63 @@ fn preserves_a_sidecar_for_another_record_and_invalidates_an_unreadable_source()
     let out = dir.command("resume", "run.json", &[]);
     assert_eq!(out.status.code(), Some(2), "{out:?}");
     assert!(!dir.sidecar().contains("herdr session attach"));
+}
+
+#[test]
+fn blocked_writer_reads_the_handover_after_acquiring_the_lock() {
+    let dir = RunDir::new();
+    let mut doc = record();
+    dir.resume(0, &doc);
+    let lock = publication_lock(&dir);
+
+    let mut pending = dir.spawn_resume("run.json");
+    std::thread::sleep(std::time::Duration::from_millis(250));
+    assert!(pending.try_wait().unwrap().is_none(), "writer ignored the publication lock");
+
+    doc["team"][0].as_object_mut().unwrap().remove("session_id");
+    dir.write("run.json", &doc);
+    drop(lock);
+
+    let out = pending.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let guide = dir.sidecar();
+    assert!(guide.contains("herdr session attach manual-team"));
+    assert!(guide.contains("Native resume unavailable"));
+    assert!(!guide.contains(CODEX));
+}
+
+#[test]
+fn simultaneous_first_writers_preserve_the_winning_records_copy() {
+    let dir = RunDir::new();
+    let mut first = record();
+    dir.write("first.json", &first);
+    first["run"]["herdr_session"] = json!("other-team");
+    dir.write("second.json", &first);
+    let lock = publication_lock(&dir);
+
+    let a = dir.spawn_resume("first.json");
+    let b = dir.spawn_resume("second.json");
+    drop(lock);
+
+    let a = a.wait_with_output().unwrap();
+    let b = b.wait_with_output().unwrap();
+    let guide = dir.sidecar();
+    match (a.status.code(), b.status.code()) {
+        (Some(0), Some(2)) => {
+            assert!(guide.contains("first.json"));
+            assert!(guide.contains("herdr session attach manual-team"));
+        }
+        (Some(2), Some(0)) => {
+            assert!(guide.contains("second.json"));
+            assert!(guide.contains("herdr session attach other-team"));
+        }
+        _ => panic!("expected one owner and one refusal: {a:?} {b:?}"),
+    }
+}
+
+fn publication_lock(dir: &RunDir) -> fs::File {
+    let lock = fs::OpenOptions::new().read(true).write(true).create(true).truncate(false)
+        .open(dir.0.join(".dagr-resume.lock")).unwrap();
+    lock.lock().unwrap();
+    lock
 }

@@ -422,7 +422,10 @@ or an invalid document, and 2 for usage or I/O. An interactive view writes it
 on load and refreshes it when the record changes. It invalidates a previous
 copy for the same source when metadata is removed or the record becomes
 unreadable. A sidecar generated for a different filename or owned by
-another writer is preserved. Use one recoverable run record per directory.
+another writer is preserved. Recovery writers coordinate through a persistent
+`.dagr-resume.lock` beside the record. If the disk copy cannot be written,
+the pane marks it unavailable and still shows the recorded recovery steps.
+Use one recoverable run record per directory.
 When publishing a handover without a live view, regenerate the copy with
 `dagr resume`. Snapshots and checks only read. Windows absolute drive and
 UNC paths get PowerShell commands; POSIX absolute paths get POSIX shell

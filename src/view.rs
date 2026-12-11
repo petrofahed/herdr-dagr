@@ -187,6 +187,8 @@ struct App {
     animating: bool,
     path: String,
     loaded: Loaded,
+    resume_disk_error: Option<String>,
+    resume_retry: Option<Instant>,
     selected: Option<String>,
     queue_pos: usize,
     flash: Option<(String, u8)>, // message, ticks-to-live
@@ -1280,7 +1282,7 @@ impl App {
         match load(&self.path) {
             Ok(l) => {
                 self.loaded = l;
-                self.refresh_resume();
+                self.refresh_resume(resume::opted_in(&self.loaded.doc));
                 let stale_message = match &self.mode {
                     Mode::Message { draft } => {
                         !message::unique_task_target(&self.loaded.doc, &draft.target)
@@ -1311,26 +1313,39 @@ impl App {
             }
             Err(e) => {
                 self.flash = Some((e, 20));
-                let recovery = resume::Recovery::unavailable(resume::INVALID_RUN);
-                let output = resume::save(std::path::Path::new(&self.path), &recovery, false);
-                if self.loaded.recovery.is_some() || matches!(output, Ok(Some(_))) {
-                    self.loaded.recovery = Some(recovery);
+                if self.loaded.recovery.is_some() {
+                    self.loaded.recovery = Some(resume::Recovery::unavailable(resume::INVALID_RUN));
                 }
-                if let Err(error) = output {
-                    self.flash = Some((format!("cannot invalidate RESUME.txt: {error}"), 20));
-                }
+                self.refresh_resume(false);
             }
         }
     }
 
-    fn refresh_resume(&mut self) {
-        let create = resume::opted_in(&self.loaded.doc);
-        let recovery = self.loaded.recovery.clone()
-            .unwrap_or_else(|| resume::Recovery::from_doc(&self.loaded.doc));
-        match resume::save(std::path::Path::new(&self.path), &recovery, create) {
-            Ok(Some(_)) => self.loaded.recovery = Some(recovery),
-            Ok(None) => {}
-            Err(error) => self.flash = Some((format!("cannot update RESUME.txt: {error}"), 20)),
+    fn refresh_resume(&mut self, opted_in_hint: bool) {
+        let mode = resume::UpdateMode::Interactive { opted_in_hint };
+        self.resume_retry = None;
+        match resume::update(&self.path, mode) {
+            Ok(updated) => {
+                self.resume_disk_error = None;
+                if let Some(updated) = updated {
+                    if self.loaded.recovery.is_some() || updated.output.is_some() {
+                        self.loaded.recovery = Some(updated.recovery);
+                    }
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                self.resume_disk_error = Some("Another recovery writer is updating it.".into());
+                if self.loaded.recovery.is_none() {
+                    self.loaded.recovery = Some(resume::Recovery::unavailable(resume::INVALID_RUN));
+                }
+                self.resume_retry = Some(Instant::now() + TICK);
+            }
+            Err(error) => {
+                self.resume_disk_error = Some(error.to_string());
+                if self.loaded.recovery.is_none() {
+                    self.loaded.recovery = Some(resume::Recovery::unavailable(resume::INVALID_RUN));
+                }
+            }
         }
     }
 }
@@ -1361,6 +1376,8 @@ fn interactive(args: &ViewArgs) -> Result<(), String> {
         animating: false,
         path: args.path.clone(),
         loaded,
+        resume_disk_error: None,
+        resume_retry: None,
         selected: args.select.clone(),
         queue_pos: 0,
         flash: None,
@@ -1398,7 +1415,7 @@ fn interactive(args: &ViewArgs) -> Result<(), String> {
         marker_source: marker::cli,
     };
     if initial_ok {
-        app.refresh_resume();
+        app.refresh_resume(resume::opted_in(&app.loaded.doc));
     } else {
         app.reload();
     }
@@ -1434,15 +1451,17 @@ fn interactive(args: &ViewArgs) -> Result<(), String> {
     result
 }
 
-fn run_stamp(path: &str) -> Option<(SystemTime, u64)> {
+type RunStamp = (SystemTime, Option<SystemTime>, u64);
+
+fn run_stamp(path: &str) -> Option<RunStamp> {
     let metadata = std::fs::metadata(path).ok()?;
-    Some((metadata.modified().ok()?, metadata.len()))
+    Some((metadata.modified().ok()?, metadata.created().ok(), metadata.len()))
 }
 
 fn event_loop(
     app: &mut App,
     stdout: &mut std::io::Stdout,
-    mut last_stamp: Option<(SystemTime, u64)>,
+    mut last_stamp: Option<RunStamp>,
 ) -> Result<(), String> {
     let mut watched_path = app.path.clone();
     let mut config_path = message::config_path(std::path::Path::new(&app.path));
@@ -1460,6 +1479,8 @@ fn event_loop(
         if stamp != last_stamp {
             last_stamp = stamp;
             app.reload();
+        } else if app.resume_retry.is_some_and(|at| Instant::now() >= at) {
+            app.refresh_resume(resume::opted_in(&app.loaded.doc));
         }
         app.poll_bg();
         app.poll_picker();
@@ -2132,7 +2153,7 @@ fn set_budgets(scene: &mut model::Scene, b: Budgets<'_>) {
     // browse mode draws a blank line above the footer; focus draws a rule
     let footer_rows = b.footer_rows + usize::from(!b.details_open);
     let resume_rows = scene.recovery.as_ref().map_or(0, |recovery| {
-        render::resume_lines(recovery, b.w).len() + 1
+        render::resume_lines(recovery, scene.recovery_disk_error.as_deref(), b.w).len() + 1
     });
     let purpose_rows = if b.band_on { render::band_height(scene, b.w) } else { 0 };
     // Keep the recovery section beside the purpose when there is space for
@@ -2399,7 +2420,7 @@ fn draw(app: &mut App, stdout: &mut std::io::Stdout) -> Result<(), String> {
     let frame = if let Mode::Resume { scroll } = &mut app.mode {
         let unavailable = resume::Recovery::unavailable(resume::INVALID_RUN);
         let recovery = app.loaded.recovery.as_ref().unwrap_or(&unavailable);
-        let mut lines = render::resume_lines(recovery, w);
+        let mut lines = render::resume_lines(recovery, app.resume_disk_error.as_deref(), w);
         let hint = "esc back · j/k scroll";
         let footer = style::trunc(hint, w);
         let body_size = h.saturating_sub(1);
@@ -2503,8 +2524,9 @@ fn draw(app: &mut App, stdout: &mut std::io::Stdout) -> Result<(), String> {
         )
         .len();
         scene.recovery = app.loaded.recovery.clone();
+        scene.recovery_disk_error = app.resume_disk_error.clone();
         let footer_rows = footer_rows + scene.recovery.as_ref().map_or(0, |recovery| {
-            render::resume_hint(recovery, w).len()
+            render::resume_hint(recovery, scene.recovery_disk_error.is_some(), w).len()
         });
         scene.anim = animation_step(style::state_glyph("working"), app.started.elapsed());
         set_budgets(
@@ -2682,10 +2704,41 @@ mod tests {
         assert!(std::fs::read_to_string(&sidecar).unwrap().contains("codex resume"));
 
         app.path = path.to_string_lossy().into_owned();
+        let lock = std::fs::OpenOptions::new().read(true).write(true)
+            .open(dir.join(".dagr-resume.lock")).unwrap();
+        lock.lock().unwrap();
+        doc["team"][0]["provider"] = serde_json::json!("claude");
+        std::fs::write(&path, doc.to_string()).unwrap();
+        app.reload();
+        assert!(app.resume_retry.is_some());
+        assert!(app.resume_disk_error.is_some());
+        assert!(std::fs::read_to_string(&sidecar).unwrap().contains("codex resume"));
+        assert!(app.loaded.recovery.as_ref().unwrap().lines().iter()
+            .any(|line| line.contains("claude --resume")));
+        drop(lock);
+        app.refresh_resume(true);
+        assert!(app.resume_disk_error.is_none());
+        let saved = std::fs::read_to_string(&sidecar).unwrap();
+        assert!(saved.contains("claude --resume"));
+
+        std::fs::write(&sidecar, "guide for another tool").unwrap();
+        app.reload();
+        assert_eq!(std::fs::read_to_string(&sidecar).unwrap(), "guide for another tool");
+        let recovery = app.loaded.recovery.as_ref().unwrap();
+        let disk_error = app.resume_disk_error.as_deref().unwrap();
+        let hint = render::resume_hint(recovery, true, 58).join("\n");
+        assert!(hint.contains("disk copy unavailable"));
+        assert!(!hint.contains("RESUME.txt"));
+        let lines = render::resume_lines(recovery, Some(disk_error), 90).join("\n");
+        assert!(lines.contains("Disk copy unavailable"));
+        assert!(lines.contains("claude --resume"));
+        assert!(app.resume_retry.is_none());
+        std::fs::write(&sidecar, saved).unwrap();
+
         doc["run"].as_object_mut().unwrap().remove("herdr_session");
         std::fs::write(&path, doc.to_string()).unwrap();
         app.reload();
-        assert!(!std::fs::read_to_string(&sidecar).unwrap().contains("codex resume"));
+        assert!(!std::fs::read_to_string(&sidecar).unwrap().contains("claude --resume"));
         assert!(matches!(app.loaded.recovery, Some(resume::Recovery::Unavailable { .. })));
 
         std::fs::remove_dir_all(dir).unwrap();
@@ -2710,6 +2763,8 @@ mod tests {
                 message_summaries: Vec::new(),
                 recovery: None,
             },
+            resume_disk_error: None,
+            resume_retry: None,
             selected: None,
             queue_pos: 0,
             flash: None,

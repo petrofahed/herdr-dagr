@@ -2102,9 +2102,13 @@ fn sidecar_width(scene: &Scene, w: usize) -> usize {
     }
 }
 
-pub(crate) fn resume_lines(recovery: &crate::resume::Recovery, w: usize) -> Vec<String> {
+pub(crate) fn resume_lines(recovery: &crate::resume::Recovery, disk_error: Option<&str>, w: usize) -> Vec<String> {
     let heading = [Seg("Resume".into(), Style::bold(style::ACCENT))];
     let mut lines = text_block(&heading, 1, 1, w, usize::MAX);
+    if let Some(error) = disk_error {
+        let notice = [Seg(format!("Disk copy unavailable. {error}"), Style::bold(style::ACCENT))];
+        lines.extend(text_block(&notice, 1, 1, w, usize::MAX));
+    }
     for text in recovery.lines() {
         lines.extend(text_block(
             &[Seg(text, Style::fg(style::TEXT))], 1, 1, w, usize::MAX,
@@ -2113,11 +2117,15 @@ pub(crate) fn resume_lines(recovery: &crate::resume::Recovery, w: usize) -> Vec<
     lines
 }
 
-pub(crate) fn resume_hint(recovery: &crate::resume::Recovery, w: usize) -> Vec<String> {
-    let hint = match recovery {
-        crate::resume::Recovery::Ready { .. } => "R Resume · RESUME.txt",
-        crate::resume::Recovery::Unavailable { attach: Some(_), .. } => "R Resume · attach only",
-        crate::resume::Recovery::Unavailable { .. } => "R Resume unavailable",
+pub(crate) fn resume_hint(recovery: &crate::resume::Recovery, disk_unavailable: bool, w: usize) -> Vec<String> {
+    let hint = if disk_unavailable {
+        "R Resume · disk copy unavailable"
+    } else {
+        match recovery {
+            crate::resume::Recovery::Ready { .. } => "R Resume · RESUME.txt",
+            crate::resume::Recovery::Unavailable { attach: Some(_), .. } => "R Resume · attach only",
+            crate::resume::Recovery::Unavailable { .. } => "R Resume unavailable",
+        }
     };
     text_block(&[Seg(hint.into(), Style::bold(style::ACCENT))], 1, 1, w, usize::MAX)
 }
@@ -2159,7 +2167,7 @@ pub fn compose_with_inspector(input: &FrameInput, w: usize, inspector: Inspector
     if scene.recovery_expanded {
         if let Some(recovery) = &scene.recovery {
             out.push(String::new());
-            out.extend(resume_lines(recovery, w));
+            out.extend(resume_lines(recovery, scene.recovery_disk_error.as_deref(), w));
         }
     }
     out.push(String::new()); // spacer
@@ -2309,7 +2317,7 @@ pub fn compose_with_inspector(input: &FrameInput, w: usize, inspector: Inspector
     if !input.watching {
         if let Some(recovery) = &scene.recovery {
             out.push(String::new());
-            out.extend(resume_lines(recovery, w));
+            out.extend(resume_lines(recovery, scene.recovery_disk_error.as_deref(), w));
         }
     }
     let team_end = out.len();
@@ -2382,7 +2390,7 @@ pub fn compose_with_inspector(input: &FrameInput, w: usize, inspector: Inspector
     }
     if input.watching {
         if let Some(recovery) = &scene.recovery {
-            out.extend(resume_hint(recovery, w));
+            out.extend(resume_hint(recovery, scene.recovery_disk_error.is_some(), w));
         }
     }
     out.extend(footer_lines(
