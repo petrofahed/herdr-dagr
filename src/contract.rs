@@ -123,10 +123,19 @@ pub struct Run {
     /// Where operator messages from the pane should be queued. This is a
     /// transport locator, not a second workflow engine.
     pub orchestrator: Option<Locator>,
+    /// The literal Herdr name. Preserve explicit null so check can flag it.
+    #[serde(default, deserialize_with = "present_json")]
+    pub herdr_session: Option<serde_json::Value>,
     /// What the run is for, in one or two plain lines. Raw JSON so a wrong
     /// type is a finding; read it through [`Run::purpose_text`].
     #[serde(default)]
     pub purpose: Option<serde_json::Value>,
+}
+
+fn present_json<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<serde_json::Value>, D::Error> {
+    serde_json::Value::deserialize(deserializer).map(Some)
 }
 
 impl Run {

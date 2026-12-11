@@ -165,6 +165,45 @@ available (or a stable Herdr agent target otherwise). This is where `m`
 queues operator messages; do not point it at a worker. No user onboarding
 step or extra controller is required.
 
+### Record manual Lead recovery
+
+For a Herdr team, record the actual Herdr session name, the current Lead's
+Herdr locator, and the Lead's verified native provider identity. For example:
+
+~~~json
+"run": {
+  "id": "run-myjob-v01",
+  "herdr_session": "example-team",
+  "orchestrator": {"agent": "lead", "pane": "w2:p1"}
+},
+"team": [{
+  "role": "Lead", "agent": "lead", "pane": "w2:p1",
+  "provider": "codex", "session_id": "7d1f7d3e-049a-4bff-91d4-9a900027e365",
+  "worktree": "/work/myjob"
+}]
+~~~
+
+The UUID is the provider's native session ID. Verify it at its source
+alongside the real worktree and Herdr locator; a Herdr agent ID, selected
+pane, latest session, or guessed folder cannot establish it. An external
+Lead sets `external: true`, and the same Herdr locator identifies the
+verified status pane. The operator checks that Lead directly and resumes
+it only in an external terminal after confirming exit.
+
+On handover, publish the new orchestrator locator and the single current
+Lead's recovery fields in the same candidate. Reassign the former Lead's
+role, and remove its live pane mapping when the pane is released or reused.
+If the new Lead's identity is pending, reflect that in the run immediately
+and leave the unknown values absent so Resume withholds the native command.
+A valid Herdr name still yields the attach command. During an incomplete
+handover, check the candidate with `dagr check <candidate> --json`. Publish
+the pending state if W213 is the only finding and describes the known missing
+recovery data. Restore the usual strict check once the current Lead is
+verified. Use one recoverable run file per directory. With no live dagr pane, run
+`dagr resume <run.json>` after publication to refresh the adjacent
+`RESUME.txt` even when recovery is incomplete. Attach comes first; if the
+Lead is still running or its exit is uncertain, stop.
+
 ### Shape projects and subprojects before tasks
 
 Use the smallest hierarchy that provides honest visual homes. Do not create

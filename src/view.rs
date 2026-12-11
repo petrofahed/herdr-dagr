@@ -4,7 +4,7 @@
 //! reference. The renderer never crashes on bad input: contract errors
 //! become a banner, and the last good scene stays up.
 
-use crate::{alert, check, contract::Doc, herdr, marker, message, model, picker, render, select, stats, style, team};
+use crate::{alert, check, contract::Doc, herdr, marker, message, model, picker, render, resume, select, stats, style, team};
 use crossterm::{
     cursor, event, execute, queue,
     terminal::{self, ClearType},
@@ -39,6 +39,7 @@ struct Loaded {
     message_starters: Vec<message::Starter>,
     message_config_path: std::path::PathBuf,
     message_summaries: Vec<message::Summary>,
+    recovery: Option<resume::Recovery>,
 }
 
 fn load(path: &str) -> Result<Loaded, String> {
@@ -74,6 +75,8 @@ fn load(path: &str) -> Result<Loaded, String> {
             Vec::new()
         }
     };
+    let recovery = (resume::opted_in(&doc) || doc.team.is_some())
+        .then(|| resume::Recovery::from_doc(&doc));
     Ok(Loaded {
         doc,
         banner,
@@ -82,6 +85,7 @@ fn load(path: &str) -> Result<Loaded, String> {
         message_starters: config.starters,
         message_config_path: config.path,
         message_summaries,
+        recovery,
     })
 }
 
@@ -135,6 +139,7 @@ fn snapshot(args: &ViewArgs) -> ExitCode {
     let mut scene = model::build(&loaded.doc, selected, None, loaded.chip.as_deref(), &opts);
     // The team from the record alone: live state is a live concern.
     scene.team = team::view(&loaded.doc, &team::Live::default());
+    scene.recovery = loaded.recovery;
     let input = render::FrameInput {
         doc: &loaded.doc,
         scene: &scene,
@@ -162,9 +167,10 @@ fn snapshot(args: &ViewArgs) -> ExitCode {
 
 // ── interactive ─────────────────────────────────────────────────────
 
-/// The only user-facing action is an editable contextual message.
+/// Modal navigation and the editable contextual message.
 enum Mode {
     Normal,
+    Resume { scroll: usize },
     /// `f` — the run-file picker (its own frame, like help).
     Picker(picker::State),
     /// `/` — incremental row search; the query lives on the bottom line.
@@ -1243,7 +1249,7 @@ impl App {
     /// The modal prompt line, if any (drawn above the footer).
     fn prompt_line(&self) -> Option<String> {
         match &self.mode {
-            Mode::Normal => None,
+            Mode::Normal | Mode::Resume { .. } => None,
             Mode::Message { draft } => {
                 let starter = self
                     .loaded
@@ -1274,6 +1280,7 @@ impl App {
         match load(&self.path) {
             Ok(l) => {
                 self.loaded = l;
+                self.refresh_resume();
                 let stale_message = match &self.mode {
                     Mode::Message { draft } => {
                         !message::unique_task_target(&self.loaded.doc, &draft.target)
@@ -1302,7 +1309,28 @@ impl App {
                 self.update_watch();
                 self.follow_team();
             }
-            Err(e) => self.flash = Some((e, 20)),
+            Err(e) => {
+                self.flash = Some((e, 20));
+                let recovery = resume::Recovery::unavailable(resume::INVALID_RUN);
+                let output = resume::save(std::path::Path::new(&self.path), &recovery, false);
+                if self.loaded.recovery.is_some() || matches!(output, Ok(Some(_))) {
+                    self.loaded.recovery = Some(recovery);
+                }
+                if let Err(error) = output {
+                    self.flash = Some((format!("cannot invalidate RESUME.txt: {error}"), 20));
+                }
+            }
+        }
+    }
+
+    fn refresh_resume(&mut self) {
+        let create = resume::opted_in(&self.loaded.doc);
+        let recovery = self.loaded.recovery.clone()
+            .unwrap_or_else(|| resume::Recovery::from_doc(&self.loaded.doc));
+        match resume::save(std::path::Path::new(&self.path), &recovery, create) {
+            Ok(Some(_)) => self.loaded.recovery = Some(recovery),
+            Ok(None) => {}
+            Err(error) => self.flash = Some((format!("cannot update RESUME.txt: {error}"), 20)),
         }
     }
 }
@@ -1311,6 +1339,7 @@ fn interactive(args: &ViewArgs) -> Result<(), String> {
     // A missing or malformed file is not fatal in the pane: start on an
     // empty scene with a banner and let the mtime watch pick the file up
     // when the producer writes it (graceful degradation).
+    let initial_stamp = run_stamp(&args.path);
     let loaded = load(&args.path);
     let initial_ok = loaded.is_ok();
     let loaded = loaded.unwrap_or_else(|e| Loaded {
@@ -1321,6 +1350,7 @@ fn interactive(args: &ViewArgs) -> Result<(), String> {
         message_starters: message::defaults(),
         message_config_path: message::config_path(std::path::Path::new(&args.path)),
         message_summaries: Vec::new(),
+        recovery: None,
     });
     if initial_ok {
         // seed the `f` picker's recent list — sibling panes see it too
@@ -1367,6 +1397,11 @@ fn interactive(args: &ViewArgs) -> Result<(), String> {
         markers: None,
         marker_source: marker::cli,
     };
+    if initial_ok {
+        app.refresh_resume();
+    } else {
+        app.reload();
+    }
     app.update_watch();
     app.tick_alerts();
     app.follow_team();
@@ -1385,7 +1420,7 @@ fn interactive(args: &ViewArgs) -> Result<(), String> {
         event::EnableMouseCapture
     )
     .map_err(|e| e.to_string())?;
-    let result = event_loop(&mut app, &mut stdout);
+    let result = event_loop(&mut app, &mut stdout, initial_stamp);
     let _ = execute!(
         stdout,
         event::DisableMouseCapture,
@@ -1399,10 +1434,16 @@ fn interactive(args: &ViewArgs) -> Result<(), String> {
     result
 }
 
-fn event_loop(app: &mut App, stdout: &mut std::io::Stdout) -> Result<(), String> {
-    let mut last_mtime: Option<SystemTime> = std::fs::metadata(&app.path)
-        .and_then(|m| m.modified())
-        .ok();
+fn run_stamp(path: &str) -> Option<(SystemTime, u64)> {
+    let metadata = std::fs::metadata(path).ok()?;
+    Some((metadata.modified().ok()?, metadata.len()))
+}
+
+fn event_loop(
+    app: &mut App,
+    stdout: &mut std::io::Stdout,
+    mut last_stamp: Option<(SystemTime, u64)>,
+) -> Result<(), String> {
     let mut watched_path = app.path.clone();
     let mut config_path = message::config_path(std::path::Path::new(&app.path));
     let mut journal_path = message::journal_path(std::path::Path::new(&app.path));
@@ -1412,6 +1453,14 @@ fn event_loop(app: &mut App, stdout: &mut std::io::Stdout) -> Result<(), String>
     let mut last_config_mtime = sidecar_mtime(&config_path);
     let mut last_journal_mtime = sidecar_mtime(&journal_path);
     loop {
+        // A deletion or an atomic replacement with an older timestamp is
+        // also a change. Invalidate recovery even when the graph retains
+        // the last parseable document.
+        let stamp = run_stamp(&app.path);
+        if stamp != last_stamp {
+            last_stamp = stamp;
+            app.reload();
+        }
         app.poll_bg();
         app.poll_picker();
         app.sync_team_source();
@@ -1438,11 +1487,27 @@ fn event_loop(app: &mut App, stdout: &mut std::io::Stdout) -> Result<(), String>
                             app.message_key(draft, k);
                             continue;
                         }
+                        Mode::Resume { scroll } => {
+                            let next = match k.code {
+                                Esc | Char('R') => continue,
+                                Char('q') => return Ok(()),
+                                Char('c') if k.modifiers.contains(event::KeyModifiers::CONTROL) => return Ok(()),
+                                Char('j') | Down => scroll.saturating_add(1),
+                                Char('k') | Up => scroll.saturating_sub(1),
+                                _ => scroll,
+                            };
+                            app.mode = Mode::Resume { scroll: next };
+                            continue;
+                        }
                         Mode::Normal => {}
                     }
                     let ctrl = k.modifiers.contains(event::KeyModifiers::CONTROL);
                     if k.code == Char('c') && ctrl {
                         return Ok(());
+                    }
+                    if k.code == Char('R') && !app.help && app.loaded.recovery.is_some() {
+                        app.mode = Mode::Resume { scroll: 0 };
+                        continue;
                     }
                     if app.details_open && !app.help {
                         match k.code {
@@ -1580,6 +1645,9 @@ fn event_loop(app: &mut App, stdout: &mut std::io::Stdout) -> Result<(), String>
                 event::Event::Mouse(m) => {
                     use event::{MouseButton, MouseEventKind};
                     let (col, row) = (m.column as usize, m.row as usize);
+                    if matches!(app.mode, Mode::Resume { .. }) {
+                        continue;
+                    }
                     let normal = matches!(app.mode, Mode::Normal);
                     match m.kind {
                         // press → drag → release IS the selection in every
@@ -1653,16 +1721,10 @@ fn event_loop(app: &mut App, stdout: &mut std::io::Stdout) -> Result<(), String>
             watched_path = app.path.clone();
             config_path = message::config_path(std::path::Path::new(&app.path));
             journal_path = message::journal_path(std::path::Path::new(&app.path));
-            last_mtime = std::fs::metadata(&app.path).and_then(|m| m.modified()).ok();
+            last_stamp = run_stamp(&app.path);
+            app.reload();
             last_config_mtime = sidecar_mtime(&config_path);
             last_journal_mtime = sidecar_mtime(&journal_path);
-        }
-        // watch: reload when the producer rewrites the file
-        if let Ok(m) = std::fs::metadata(&app.path).and_then(|m| m.modified()) {
-            if last_mtime.map(|t| m > t).unwrap_or(true) {
-                last_mtime = Some(m);
-                app.reload();
-            }
         }
         let config_mtime = sidecar_mtime(&config_path);
         let journal_mtime = sidecar_mtime(&journal_path);
@@ -2063,12 +2125,26 @@ struct Budgets<'a> {
 fn set_budgets(scene: &mut model::Scene, b: Budgets<'_>) {
     let banner_rows = b.banner.map_or(0, |text| render::banner_lines(text, b.w).len());
     let header_rows = render::header_lines(scene, b.stale, b.w).len().max(1);
-    let pane_rows = b.h.saturating_sub(1 + banner_rows + header_rows - 1);
+    let pane_rows = b.h.saturating_sub(banner_rows + header_rows);
     // the band is budgeted for the usual dock, so it does not pin and
     // unpin as the selection moves
     let inspector_rows = render::INSPECTOR_ROWS;
     // browse mode draws a blank line above the footer; focus draws a rule
     let footer_rows = b.footer_rows + usize::from(!b.details_open);
+    let resume_rows = scene.recovery.as_ref().map_or(0, |recovery| {
+        render::resume_lines(recovery, b.w).len() + 1
+    });
+    let purpose_rows = if b.band_on { render::band_height(scene, b.w) } else { 0 };
+    // Keep the recovery section beside the purpose when there is space for
+    // the graph, inspector, and team as well. R always opens the full text.
+    let graph_reserve = scene.rows.len().min(MIN_GRAPH_ROWS);
+    // Two rows separate the header and toolbar. Keep room for the team
+    // to dock with at least its heading where the graph has no sidecar.
+    let team_reserve = usize::from(scene.team.is_some() && b.w < render::FOLD_WIDTH) * 2;
+    let reserve = purpose_rows + graph_reserve + inspector_rows + footer_rows + 2 + team_reserve;
+    scene.recovery_expanded = b.normal && !b.details_open && resume_rows > 0
+        && pane_rows.saturating_sub(reserve) >= resume_rows;
+    let pane_rows = pane_rows.saturating_sub(if scene.recovery_expanded { resume_rows } else { 0 });
     let budget = band_budget(pane_rows, b.details_open, inspector_rows, footer_rows);
     scene.band_rows = Some(if !b.band_on || !b.normal {
         0
@@ -2299,7 +2375,7 @@ impl App {
                 self.search_matches,
                 es(self.search_matches)
             )),
-            (Mode::Picker(_), _) => None,
+            (Mode::Picker(_) | Mode::Resume { .. }, _) => None,
             (_, Some(q)) => Some(format!(
                 "/{q}  n/N cycles {} match{}",
                 self.search_matches,
@@ -2319,8 +2395,33 @@ impl App {
 fn draw(app: &mut App, stdout: &mut std::io::Stdout) -> Result<(), String> {
     let (w, h) = terminal::size().map_err(|e| e.to_string())?;
     let (w, h) = ((w as usize).min(crate::scale::MAX_FRAME_WIDTH), h as usize);
-    let main_view = !app.help && !matches!(app.mode, Mode::Picker(_));
-    let frame = if app.help {
+    let main_view = !app.help && matches!(app.mode, Mode::Normal | Mode::Search { .. } | Mode::Message { .. });
+    let frame = if let Mode::Resume { scroll } = &mut app.mode {
+        let unavailable = resume::Recovery::unavailable(resume::INVALID_RUN);
+        let recovery = app.loaded.recovery.as_ref().unwrap_or(&unavailable);
+        let mut lines = render::resume_lines(recovery, w);
+        let hint = "esc back · j/k scroll";
+        let footer = style::trunc(hint, w);
+        let body_size = h.saturating_sub(1);
+        *scroll = (*scroll).min(lines.len().saturating_sub(body_size));
+        lines = lines.into_iter().skip(*scroll).take(body_size).collect();
+        lines.push(footer);
+        render::Frame {
+            header_end: 0,
+            toolbar: None,
+            graph_end: lines.len(),
+            team_end: lines.len(),
+            detail_end: lines.len(),
+            lines,
+            sel_line: None,
+            sel_end: None,
+            row_starts: Vec::new(),
+            animated: Vec::new(),
+            row_end: 0,
+            column_end: 0,
+            hits: Vec::new(),
+        }
+    } else if app.help {
         let lines = render::help_lines(w);
         render::Frame {
             header_end: 0,
@@ -2401,6 +2502,10 @@ fn draw(app: &mut App, stdout: &mut std::io::Stdout) -> Result<(), String> {
             w,
         )
         .len();
+        scene.recovery = app.loaded.recovery.clone();
+        let footer_rows = footer_rows + scene.recovery.as_ref().map_or(0, |recovery| {
+            render::resume_hint(recovery, w).len()
+        });
         scene.anim = animation_step(style::state_glyph("working"), app.started.elapsed());
         set_budgets(
             &mut scene,
@@ -2441,7 +2546,7 @@ fn draw(app: &mut App, stdout: &mut std::io::Stdout) -> Result<(), String> {
     };
     let search = app.search_line();
     let visible = app.frame_height(h);
-    let layout_scroll = if app.help { 0 } else { app.scroll };
+    let layout_scroll = if app.help || matches!(app.mode, Mode::Resume { .. }) { 0 } else { app.scroll };
     let layout_details = main_view && app.details_open;
     let screen = screen_frame_lifted(
         &frame,
@@ -2517,6 +2622,75 @@ mod tests {
     use super::*;
     use event::{KeyCode, KeyModifiers};
 
+
+    #[test]
+    fn interactive_recovery_refreshes_on_reload_and_fits_a_normal_pane() {
+        let dir = std::env::temp_dir().join(format!("dagr-view-resume-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("run.json");
+        let sidecar = dir.join("RESUME.txt");
+        let mut doc = serde_json::json!({
+            "dagr": 3,
+            "run": {
+                "id": "resume", "purpose": "To verify manual recovery",
+                "herdr_session": "isolated",
+                "orchestrator": {"agent": "lead", "pane": "w1:p1"}
+            },
+            "generated_at": "2026-12-11T12:00:00Z",
+            "team": [{
+                "role": "Lead", "agent": "lead", "pane": "w1:p1", "provider": "codex",
+                "session_id": "7d1f7d3e-049a-4bff-91d4-9a900027e365",
+                "worktree": "C:/Example/worktrees/example-recovery/a long recovery worktree", "branch": "main"
+            }],
+            "tasks": [{
+                "id": "T1", "title": "Recovery test", "kind": "check", "state": "queued"
+            }]
+        });
+        std::fs::write(&path, doc.to_string()).unwrap();
+        let mut app = message_test_app();
+        app.path = path.to_string_lossy().into_owned();
+        app.reload();
+        assert!(std::fs::read_to_string(&sidecar).unwrap().contains("codex resume"));
+        for (w, h, full) in [(90, 30, true), (58, 29, true), (37, 20, false)] {
+            let mut scene = app.scene();
+            scene.recovery = app.loaded.recovery.clone();
+            scene.team = team::view(&app.loaded.doc, &team::Live::default());
+            set_budgets(&mut scene, Budgets {
+                banner: None, stale: None, h, w, band_on: true,
+                details_open: false, normal: true, footer_rows: 4,
+            });
+            assert_eq!(scene.recovery_expanded, full);
+            let frame = render::compose_with_inspector(&render::FrameInput {
+                doc: &app.loaded.doc, scene: &scene, selected: None, banner: None, flash: None,
+                stale_min: None, watching: true, herdr: None, herdr_link: None, prompt: None,
+                messages: &[],
+            }, w, render::InspectorMode::Compact);
+            let visible = screen_frame(&frame, h, w, 0);
+            assert_eq!(visible.lines.iter().any(|line| line.contains("herdr session attach")), full);
+            assert!(visible.lines.iter().any(|line| line.contains("R Resume")));
+            if w == 58 {
+                assert!(visible.lines.iter().any(|line| line.contains("C:/Example/worktrees/")));
+                assert!(visible.lines.iter().any(|line| line.contains("worktree")), "{:?}", visible.lines);
+                assert!(!visible.lines.iter().any(|line| line.contains('…')));
+            }
+        }
+
+        let other = dir.join("unrelated.json");
+        std::fs::write(&other, "{}").unwrap();
+        app.path = other.to_string_lossy().into_owned();
+        app.reload();
+        assert!(std::fs::read_to_string(&sidecar).unwrap().contains("codex resume"));
+
+        app.path = path.to_string_lossy().into_owned();
+        doc["run"].as_object_mut().unwrap().remove("herdr_session");
+        std::fs::write(&path, doc.to_string()).unwrap();
+        app.reload();
+        assert!(!std::fs::read_to_string(&sidecar).unwrap().contains("codex resume"));
+        assert!(matches!(app.loaded.recovery, Some(resume::Recovery::Unavailable { .. })));
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     fn message_test_app() -> App {
         let starters = message::defaults();
         App {
@@ -2534,6 +2708,7 @@ mod tests {
                 message_starters: starters,
                 message_config_path: "actions.json".into(),
                 message_summaries: Vec::new(),
+                recovery: None,
             },
             selected: None,
             queue_pos: 0,

@@ -863,6 +863,10 @@ pub fn check(doc: &Doc) -> Report {
         Some(other) => err!("E190", "team", "team must be an array of member objects, not {}", json_kind(other)),
     }
 
+    if let Some(reason) = crate::resume::warning(doc) {
+        warn!("W213", "run.herdr_session", "Resume unavailable — {reason}");
+    }
+
     // ── events ───────────────────────────────────────────────────────
     let mut prev_at: Option<&str> = None;
     let mut disordered = false;

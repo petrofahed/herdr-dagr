@@ -12,6 +12,7 @@ mod message;
 mod model;
 mod picker;
 mod render;
+mod resume;
 mod scale;
 mod select;
 mod stats;
@@ -30,7 +31,7 @@ USAGE:
   dagr view [run.json] [--snapshot [--compact]] [--width N] [--select ID]
             [--herdr-session NAME]
             [--alert-lead [--alert-grace SECS] [--alert-silent SECS]]
-      draw the run: interactive pane (j/k · tab · enter · m message · ? · q),
+      draw the run: interactive pane (j/k · tab · enter · m message · R resume · ? · q),
       watches the file for changes; --snapshot prints one frame to stdout;
       --compact gives that snapshot the normal four-row browse inspector.
       --herdr-session names the Herdr session the team's live state is
@@ -46,6 +47,8 @@ USAGE:
       Without a path: $DAGR_RUN, then .dagr/run.json / run.json under the
       herdr context cwd (waits for the file if none exists yet)
       Set DAGR_WORKING_GLYPH=* for the ASCII working-state fallback.
+  dagr resume <run.json>
+      write manual Lead recovery instructions to adjacent RESUME.txt
   dagr stats <run.json> [--json]
       flow analytics over per-attempt timestamps: age, time-in-state,
       rework rate, WIP, critical path + naive ETA
@@ -72,6 +75,7 @@ fn main() -> ExitCode {
     match args.first().map(String::as_str) {
         Some("check") => cmd_check(&args[1..]),
         Some("view") => cmd_view(&args[1..]),
+        Some("resume") => resume::run(&args[1..]),
         Some("stats") => stats::run(&args[1..]),
         Some("pane-cwd") => cmd_pane_cwd(),
         Some("--skill") => {
@@ -308,6 +312,12 @@ fn cmd_check(args: &[String]) -> ExitCode {
     }
 
     let report = check::check(&doc);
+    if !strict && !json_out && !resume::opted_in(&doc)
+        && doc.team.as_ref().and_then(serde_json::Value::as_array)
+            .is_some_and(|team| !team.is_empty())
+    {
+        eprintln!("advisory W214 run.herdr_session — {}", resume::NOT_CONFIGURED);
+    }
 
     if json_out {
         println!("{}", serde_json::to_string_pretty(&report.findings).expect("findings serialize"));
