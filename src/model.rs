@@ -206,6 +206,9 @@ pub struct Scene {
     /// the view and snapshots fill it, so records without a team draw as
     /// before.
     pub team: Option<crate::team::TeamView>,
+    pub recovery: Option<crate::resume::Recovery>,
+    pub recovery_expanded: bool,
+    pub recovery_disk_error: Option<String>,
     /// Rows the team section may use in the cockpit layout. `None` is
     /// unbounded (snapshots, and the sidecar panel, which scrolls).
     pub team_rows: Option<usize>,
@@ -1865,6 +1868,9 @@ pub fn build(
         band_rows: None,
         detail: opts.detail,
         team: None,
+        recovery: None,
+        recovery_expanded: false,
+        recovery_disk_error: None,
         team_rows: None,
         column_rows: None,
         anim: None,

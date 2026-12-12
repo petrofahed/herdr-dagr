@@ -248,6 +248,22 @@ above the inspector, takes at most a third of the pane, and shows counts
 view and an open prompt. `t` hides or shows it. Runs without `team` render as
 before and start no threads.
 
+**Resume.** The pane shows recovery separately from the run purpose. Press
+`R` to inspect it in a narrow or short pane. Attach to the named Herdr
+session first and check the Lead. If the Lead is still running, or you
+cannot confirm it exited, stop there. For a confirmed exit, use the recorded
+worktree and the exact native `codex resume <UUID>` or
+`claude --resume <UUID>` command. An external Lead's Herdr pane shows status
+only. Check the Lead directly and recover it in an external terminal.
+
+`dagr resume <run.json>` writes the same instructions to `RESUME.txt` beside
+the record, so they are available with the pane closed. Use one recoverable
+run record per directory. The interactive pane keeps that copy current;
+`--snapshot` and `dagr check` only read. Incomplete metadata gives a warning
+and withholds the native command. Follow the producer skill to record the
+verified identities and refresh recovery after a handover.
+[Producer skill](skills/dagr-producer/SKILL.md#record-manual-lead-recovery).
+
 **Long text wraps.** dagr wraps text onto the next lines instead of cutting
 it with `…`, so it reads in a narrow, tall pane (a 37-column Herdr side
 column, say). Lines break at spaces; only a word wider than the line is
@@ -480,7 +496,7 @@ Cargo is required only when building from source.
   unicode-width). `dagr check` lints a run file against the contract
   (`--json` for machine output, `--strict` to fail on warnings);
   `dagr view` is the pane (interactive watch mode, `--snapshot` for CI
-  capture); `dagr stats` reports flow analytics (age, WIP, rework,
+  capture); `dagr resume` writes a manual recovery guide; `dagr stats` reports flow analytics (age, WIP, rework,
   critical path, naive ETA) over per-attempt timestamps.
 - [`herdr-plugin.toml`](herdr-plugin.toml): the plugin manifest.
 - [`samples/run.json`](samples/run.json): canonical contract v1 sample.

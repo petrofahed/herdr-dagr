@@ -308,7 +308,7 @@ legacy flat shape that predates this contract; it is not part of v1.)
 ## Schema v3 — field reference
 
 Top level: `dagr` (int, `1|2|3`; producers should write `3`) ·
-`run {id*, title, purpose, started_at, orchestrator {pane, agent}}` ·
+`run {id*, title, purpose, started_at, herdr_session, orchestrator {pane, agent}}` ·
 `generated_at` (staleness anchor) · `projects[]` · `tasks[]*` · `events[]` ·
 `team[]` · `actions` (opaque v1/v2 compatibility data, §10).
 `run.purpose` says what the run is for in one or two plain lines (a line
@@ -362,7 +362,8 @@ ascending time.
 `agent` (agent name or id) · `pane` (Herdr pane id such as `w2:p3`; unique
 in the team; omit for a session without a pane) · `goal` · `doing` (what
 it is doing now) · `task` (id of a task in this run) · `worktree` ·
-`branch`. All strings; only `role` is required.
+`branch` · `provider` · `session_id` · `external` (boolean). Only `role` is
+required. All fields except `external` are strings.
 
 The descriptive fields (`run.purpose`, `projects[].description`,
 `tasks[].description`, `team`) are display text, never executed. They were
@@ -394,6 +395,41 @@ ends git, and on Windows also every process it started (the real git behind a
 `git` launcher) through a job object where Windows allows one, otherwise only
 the direct child. Over the socket link that folder comes from the session
 snapshot and follows Herdr's `pane.updated` events.
+
+**Manual Lead recovery.** Opt in with `run.herdr_session`, the literal
+Herdr session name (up to 255 ASCII letters, numbers, dots, underscores or
+hyphens, without a leading hyphen or the names `.` and `..`). Record exactly one
+current team member with role `Lead` (case-insensitive) whose `agent` and
+`pane` both equal `run.orchestrator` and whose pane identifies no other
+member. Keep historical members without a pane once released. The current
+Lead needs a `provider` of `codex` or `claude`, the verified native provider
+`session_id` as a non-nil UUID in hyphenated form, and the absolute
+`worktree` where it must be resumed. A Lead running outside Herdr sets
+`external: true`: its recorded Herdr pane is a status pane and the Lead
+must be checked directly and resumed in an external terminal. Otherwise
+the recorded pane is the Lead's own pane.
+
+The pane shows Resume independently of purpose; `R` opens the instructions.
+Attach first and resume only after confirming the Lead process exited. dagr
+derives text from the stored identities and executes none of the commands.
+When only the Herdr identity is available, Resume shows attach and
+withholds native recovery. If the Herdr identity is unavailable it prints
+a warning without commands. Legacy team records still render and validate.
+
+`dagr resume <run.json>` writes that plan to one reserved `RESUME.txt` beside
+the record. It exits 0 when both paths are ready, 1 for incomplete metadata
+or an invalid document, and 2 for usage or I/O. An interactive view writes it
+on load and refreshes it when the record changes. It invalidates a previous
+copy for the same source when metadata is removed or the record becomes
+unreadable. A sidecar generated for a different filename or owned by
+another writer is preserved. Recovery writers coordinate through a persistent
+`.dagr-resume.lock` beside the record. If the disk copy cannot be written,
+the pane marks it unavailable and still shows the recorded recovery steps.
+Use one recoverable run record per directory.
+When publishing a handover without a live view, regenerate the copy with
+`dagr resume`. Snapshots and checks only read. Windows absolute drive and
+UNC paths get PowerShell commands; POSIX absolute paths get POSIX shell
+commands. Copy complete command lines from disk when they wrap in the pane.
 
 **Alerts to the Lead (opt-in).** `dagr view --alert-lead` (or
 `DAGR_ALERT_LEAD=1`) makes the view a read-only PM for the orchestrator. It
@@ -532,11 +568,14 @@ task with no attempts (reviewing nothing) · W211 `delivery` contradicts
 itself (a merge still needed but proven, an install awaited without a merge
 proof or already proven, or proof on a task that is not `done`) · W212
 `pr` is neither `#<n>` (n > 0, so `#0` warns) nor an `https://` URL (it is
-shown as `PR ↗`).
+shown as `PR ↗`) · W213 incomplete Lead recovery in a run with
+`run.herdr_session` present. W214 advises teams without `run.herdr_session`
+to add recovery metadata in human-readable checks. Legacy `--strict` and
+`--json` checks omit that advisory.
 
 ## Admission and display bounds
 
-`dagr view`, `check`, and `stats` reject sources over 16 MiB and documents
+`dagr view`, `check`, `resume`, and `stats` reject sources over 16 MiB and documents
 over 4,096 combined project/task/attempt/future items, 32,768 events or 256
 team members.
 Snapshot width is capped at 4,096 columns. Producer text is retained in the

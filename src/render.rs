@@ -2102,6 +2102,34 @@ fn sidecar_width(scene: &Scene, w: usize) -> usize {
     }
 }
 
+pub(crate) fn resume_lines(recovery: &crate::resume::Recovery, disk_error: Option<&str>, w: usize) -> Vec<String> {
+    let heading = [Seg("Resume".into(), Style::bold(style::ACCENT))];
+    let mut lines = text_block(&heading, 1, 1, w, usize::MAX);
+    if let Some(error) = disk_error {
+        let notice = [Seg(format!("Disk copy unavailable. {error}"), Style::bold(style::ACCENT))];
+        lines.extend(text_block(&notice, 1, 1, w, usize::MAX));
+    }
+    for text in recovery.lines() {
+        lines.extend(text_block(
+            &[Seg(text, Style::fg(style::TEXT))], 1, 1, w, usize::MAX,
+        ));
+    }
+    lines
+}
+
+pub(crate) fn resume_hint(recovery: &crate::resume::Recovery, disk_unavailable: bool, w: usize) -> Vec<String> {
+    let hint = if disk_unavailable {
+        "R Resume · disk copy unavailable"
+    } else {
+        match recovery {
+            crate::resume::Recovery::Ready { .. } => "R Resume · RESUME.txt",
+            crate::resume::Recovery::Unavailable { attach: Some(_), .. } => "R Resume · attach only",
+            crate::resume::Recovery::Unavailable { .. } => "R Resume unavailable",
+        }
+    };
+    text_block(&[Seg(hint.into(), Style::bold(style::ACCENT))], 1, 1, w, usize::MAX)
+}
+
 pub fn compose(input: &FrameInput, w: usize) -> Frame {
     compose_with_inspector(input, w, InspectorMode::Full)
 }
@@ -2136,6 +2164,12 @@ pub fn compose_with_inspector(input: &FrameInput, w: usize, inspector: Inspector
     }
     let banded = !band.is_empty();
     out.extend(band);
+    if scene.recovery_expanded {
+        if let Some(recovery) = &scene.recovery {
+            out.push(String::new());
+            out.extend(resume_lines(recovery, scene.recovery_disk_error.as_deref(), w));
+        }
+    }
     out.push(String::new()); // spacer
     let mut hits: Vec<Hit> = Vec::new();
     // focus mode shows no phases to open and has no rows to spare
@@ -2149,7 +2183,7 @@ pub fn compose_with_inspector(input: &FrameInput, w: usize, inspector: Inspector
     });
     // Only a band within its budget pins the header: a taller one, like a
     // run without a band, scrolls with the graph.
-    let header_end = if banded && fits { out.len() } else { 0 };
+    let header_end = if (banded && fits) || scene.recovery_expanded { out.len() } else { 0 };
 
     let sel = input.selected;
     let mut animated: Vec<usize> = Vec::new();
@@ -2280,6 +2314,12 @@ pub fn compose_with_inspector(input: &FrameInput, w: usize, inspector: Inspector
             }
         }
     }
+    if !input.watching {
+        if let Some(recovery) = &scene.recovery {
+            out.push(String::new());
+            out.extend(resume_lines(recovery, scene.recovery_disk_error.as_deref(), w));
+        }
+    }
     let team_end = out.len();
     let card_w = w.saturating_sub(1);
     if inspector == InspectorMode::Compact {
@@ -2346,6 +2386,11 @@ pub fn compose_with_inspector(input: &FrameInput, w: usize, inspector: Inspector
             let mut l = Line::new(w);
             l.put(1, &c, Style::bold(style::ACCENT));
             out.push(l.render(None, false));
+        }
+    }
+    if input.watching {
+        if let Some(recovery) = &scene.recovery {
+            out.extend(resume_hint(recovery, scene.recovery_disk_error.is_some(), w));
         }
     }
     out.extend(footer_lines(
@@ -2554,6 +2599,7 @@ pub fn help_lines(w: usize) -> Vec<String> {
         ("y", "copy the selected row id to the clipboard"),
         ("r", "reload the run file now"),
         ("p", "hide or show the run purpose and the phase notes (also in details)"),
+        ("R", "show manual Lead recovery for this run"),
         ("t", "hide or show the team (who works on what, who is idle)"),
         (
             "mouse",
