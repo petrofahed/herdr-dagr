@@ -41,7 +41,7 @@ dependencies = [
 
 [[package]]
 name = "dagr"
-version = "0.4.7"
+version = "0.4.8"
 dependencies = [
  "crossterm",
  "serde",
